@@ -5,9 +5,9 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 支持 AD/飞书人员资产匹配授权、高危拦截与过程回放的多协议 MCP 安全管控平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 满足等保2.0哈希链防篡改审计、自定义RBAC、AD/飞书人员匹配、多因素认证与四眼复核审批的集中式 MCP 管控平台"
 
 DATA_DIR = os.getenv("BASTION_DATA_DIR", os.path.join(os.getcwd(), "data"))
 DB_PATH = os.getenv("BASTION_DB_PATH", os.path.join(DATA_DIR, "bastion.db"))
@@ -34,3 +34,8 @@ def get_fernet_key() -> bytes:
 def get_jwt_secret() -> str:
     """Derive JWT signing secret separated from credential encryption key."""
     return hashlib.sha256((RAW_MASTER_KEY + ":jwt-signing").encode("utf-8")).hexdigest()
+
+
+def get_audit_hmac_key() -> bytes:
+    """Derive dedicated HMAC-SHA256 signing key for MLPS 2.0 tamper-evident audit hash chain."""
+    return hashlib.sha256((RAW_MASTER_KEY + ":mlps20-audit-chain").encode("utf-8")).digest()

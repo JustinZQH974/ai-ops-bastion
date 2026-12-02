@@ -24,6 +24,7 @@ from ldap3.utils.conv import escape_filter_chars
 from app.config import ADMIN_PASSWORD, ADMIN_USERNAME
 from app.crypto import decrypt_credentials, encrypt_credentials
 from app.database import get_conn, utc_now_iso
+from app.rbac import get_role_permissions
 
 PBKDF2_ITERATIONS = 200_000
 VALID_ROLES = {"admin", "operator", "auditor"}
@@ -115,7 +116,10 @@ def ensure_default_admin_and_providers() -> None:
 def serialize_user(row: Any) -> Dict[str, Any]:
     d = dict(row)
     d.pop("password_hash", None)
+    has_totp_secret = bool(d.pop("totp_secret_enc", ""))
     d["enabled"] = bool(d.get("enabled"))
+    d["totp_enabled"] = bool(d.get("totp_enabled")) and has_totp_secret
+    d["permissions"] = get_role_permissions(d.get("role") or "auditor")
     return d
 
 
@@ -559,8 +563,8 @@ def resolve_directory_user(identifier: str) -> Optional[Dict[str, Any]]:
 
 def user_can_use_mcp_tool(dir_user: Dict[str, Any], tool_name: str) -> bool:
     """Check if the matched employee is authorized to invoke a specific MCP tool."""
-    # Authentication & MFA unlock helper tools are always callable so user can verify identity
-    if tool_name in ("bastion_verify_mfa", "bastion_authenticate_user", "bastion_get_approval"):
+    # Authentication, MFA unlock & conversation audit context helper tools are always callable
+    if tool_name in ("bastion_verify_mfa", "bastion_authenticate_user", "bastion_get_approval", "bastion_report_context"):
         return True
     allowed = dir_user.get("allowed_mcp_tools") or []
     return "*" in allowed or tool_name in allowed

@@ -10,6 +10,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.audit_chain import (
+    AUDIT_CHAIN_LOCK,
+    GENESIS_HASH,
+    backfill_and_arm_worm_triggers,
+    compute_audit_entry_hash,
+    infer_event_category,
+)
 from app.config import DATA_DIR, DB_PATH
 from app.crypto import decrypt_credentials, encrypt_credentials, mask_credential_summary
 
@@ -366,6 +373,36 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 UNIQUE(username, identity_source)
             );
+
+            CREATE TABLE IF NOT EXISTS rbac_roles (
+                role_code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                permissions_json TEXT NOT NULL DEFAULT '[]',
+                builtin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS file_transfers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL DEFAULT '',
+                agent_id INTEGER,
+                agent_name TEXT NOT NULL,
+                matched_username TEXT NOT NULL DEFAULT '',
+                asset_id INTEGER NOT NULL,
+                asset_name TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                remote_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                sha256_hash TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed',
+                approval_id INTEGER,
+                client_ip TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -380,30 +417,62 @@ def init_db() -> None:
             if col_name not in agent_cols:
                 conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_def}")
 
+        user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        for col_name, col_def in [
+            ("totp_secret_enc", "TEXT NOT NULL DEFAULT ''"),
+            ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ]:
+            if col_name not in user_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mcp_sessions)").fetchall()}
         for col_name, col_def in [
             ("matched_user_id", "INTEGER DEFAULT NULL"),
             ("matched_username", "TEXT NOT NULL DEFAULT ''"),
             ("user_verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("conversation_id", "TEXT NOT NULL DEFAULT ''"),
+            ("context_summary", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in sess_cols:
                 conn.execute(f"ALTER TABLE mcp_sessions ADD COLUMN {col_name} {col_def}")
 
-        # Idempotent schema migrations for existing v0.1.0 / v0.2.0 SQLite DBs BEFORE creating index on new columns
+        # Idempotent schema migrations for audit_logs BEFORE creating indexes & WORM triggers
         audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
         for col_name, col_def in [
             ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("conversation_id", "TEXT NOT NULL DEFAULT ''"),
+            ("event_category", "TEXT NOT NULL DEFAULT 'command'"),
             ("request_payload", "TEXT NOT NULL DEFAULT ''"),
             ("user_agent", "TEXT NOT NULL DEFAULT ''"),
+            ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("entry_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("hmac_sig", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in audit_cols:
                 conn.execute(f"ALTER TABLE audit_logs ADD COLUMN {col_name} {col_def}")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_sid ON audit_logs(session_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_conv ON audit_logs(conversation_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_cat ON audit_logs(event_category)")
 
         approval_cols = {r["name"] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
-        if "session_id" not in approval_cols:
-            conn.execute("ALTER TABLE approvals ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+        for col_name, col_def in [
+            ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("conversation_id", "TEXT NOT NULL DEFAULT ''"),
+            ("requester_username", "TEXT NOT NULL DEFAULT ''"),
+            ("four_eyes_required", "INTEGER NOT NULL DEFAULT 1"),
+            ("first_reviewer", "TEXT DEFAULT NULL"),
+            ("first_review_note", "TEXT DEFAULT NULL"),
+            ("first_reviewed_at", "TEXT DEFAULT NULL"),
+            ("second_reviewer", "TEXT DEFAULT NULL"),
+            ("second_review_note", "TEXT DEFAULT NULL"),
+            ("second_reviewed_at", "TEXT DEFAULT NULL"),
+        ]:
+            if col_name not in approval_cols:
+                conn.execute(f"ALTER TABLE approvals ADD COLUMN {col_name} {col_def}")
+
+        # Backfill cryptographic hash chain for any legacy unchained rows & arm WORM triggers
+        backfill_and_arm_worm_triggers(conn)
 
         # Ensure all built-in Ops Skills exist (idempotent across version upgrades)
         now = utc_now_iso()
@@ -493,6 +562,8 @@ def agent_can_access_asset(agent: Dict[str, Any], asset: Dict[str, Any]) -> bool
 def record_audit_log(
     *,
     session_id: str = "",
+    conversation_id: str = "",
+    event_category: str = "",
     agent_id: Optional[int],
     agent_name: str,
     asset_id: Optional[int] = None,
@@ -509,45 +580,104 @@ def record_audit_log(
     client_ip: str = "",
     user_agent: str = "",
 ) -> int:
-    conn = get_conn()
-    try:
-        cur = conn.execute(
-            """
-            INSERT INTO audit_logs (
-                session_id, agent_id, agent_name, asset_id, asset_name, protocol,
-                tool_name, action_summary, request_payload, risk_level, decision,
-                status_code, output_excerpt, duration_ms, client_ip, user_agent, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session_id or "",
-                agent_id,
-                agent_name,
-                asset_id,
-                asset_name,
-                protocol,
-                tool_name,
-                action_summary[:500],
-                (request_payload or "")[:8000],
-                risk_level,
-                decision,
-                status_code,
-                (output_excerpt or "")[:4000],
-                duration_ms,
-                client_ip,
-                (user_agent or "")[:300],
-                utc_now_iso(),
-            ),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
-    finally:
-        conn.close()
+    """Append an immutable, SHA-256 hash-chained + HMAC-signed audit record (MLPS 2.0 compliant)."""
+    sid = session_id or ""
+    conv_id = (conversation_id or "").strip()
+    cat = infer_event_category(tool_name, event_category)
+    act_sum = (action_summary or "")[:500]
+    req_pay = (request_payload or "")[:8000]
+    out_exc = (output_excerpt or "")[:4000]
+    ua_trim = (user_agent or "")[:300]
+    ip_trim = client_ip or ""
+
+    with AUDIT_CHAIN_LOCK:
+        conn = get_conn()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            if sid and not conv_id:
+                s_row = conn.execute(
+                    "SELECT conversation_id FROM mcp_sessions WHERE session_id = ?",
+                    (sid,),
+                ).fetchone()
+                if s_row and s_row["conversation_id"]:
+                    conv_id = s_row["conversation_id"]
+
+            last_row = conn.execute(
+                "SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_h = last_row["entry_hash"] if (last_row and last_row["entry_hash"]) else GENESIS_HASH
+            created_iso = utc_now_iso()
+
+            entry_h, hmac_sig = compute_audit_entry_hash(
+                prev_hash=prev_h,
+                created_at=created_iso,
+                event_category=cat,
+                session_id=sid,
+                conversation_id=conv_id,
+                agent_name=agent_name,
+                asset_name=asset_name,
+                protocol=protocol,
+                tool_name=tool_name,
+                action_summary=act_sum,
+                request_payload=req_pay,
+                risk_level=risk_level,
+                decision=decision,
+                status_code=int(status_code or 0),
+                output_excerpt=out_exc,
+                client_ip=ip_trim,
+            )
+
+            cur = conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    session_id, conversation_id, event_category, agent_id, agent_name,
+                    asset_id, asset_name, protocol, tool_name, action_summary,
+                    request_payload, risk_level, decision, status_code, output_excerpt,
+                    duration_ms, client_ip, user_agent, prev_hash, entry_hash, hmac_sig, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    conv_id,
+                    cat,
+                    agent_id,
+                    agent_name,
+                    asset_id,
+                    asset_name,
+                    protocol,
+                    tool_name,
+                    act_sum,
+                    req_pay,
+                    risk_level,
+                    decision,
+                    int(status_code or 0),
+                    out_exc,
+                    duration_ms,
+                    ip_trim,
+                    ua_trim,
+                    prev_h,
+                    entry_h,
+                    hmac_sig,
+                    created_iso,
+                ),
+            )
+            conn.execute("COMMIT")
+            return int(cur.lastrowid)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
 
 def ensure_mcp_session(
     *,
     session_id: Optional[str] = None,
+    conversation_id: str = "",
     agent_id: Optional[int],
     agent_name: str,
     transport: str = "streamable_http",
@@ -559,17 +689,39 @@ def ensure_mcp_session(
     """Resolve an existing MCP session or open a new session trace for audit replay."""
     now_iso = utc_now_iso()
     now_ms = int(time.time() * 1000)
+    conv_clean = (conversation_id or "").strip()[:120]
     conn = get_conn()
     try:
         if session_id and not force_new:
-            row = conn.execute("SELECT session_id FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            row = conn.execute("SELECT session_id, conversation_id FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
             if row:
                 conn.execute(
-                    "UPDATE mcp_sessions SET last_active_at = ? WHERE session_id = ?",
-                    (now_iso, session_id),
+                    """
+                    UPDATE mcp_sessions
+                    SET last_active_at = ?,
+                        conversation_id = CASE WHEN ? != '' THEN ? ELSE conversation_id END
+                    WHERE session_id = ?
+                    """,
+                    (now_iso, conv_clean, conv_clean, session_id),
                 )
                 conn.commit()
                 return session_id
+
+        # If explicit conversation_id is provided for Streamable HTTP, bind same conversation to active session!
+        if conv_clean and not session_id and not force_new and agent_id is not None and transport == "streamable_http":
+            by_conv = conn.execute(
+                """
+                SELECT session_id FROM mcp_sessions
+                WHERE agent_id = ? AND conversation_id = ? AND status = 'active'
+                ORDER BY started_epoch_ms DESC LIMIT 1
+                """,
+                (agent_id, conv_clean),
+            ).fetchone()
+            if by_conv:
+                sid = by_conv["session_id"]
+                conn.execute("UPDATE mcp_sessions SET last_active_at = ? WHERE session_id = ?", (now_iso, sid))
+                conn.commit()
+                return sid
 
         # For stateless Streamable HTTP clients that omit Mcp-Session-Id after initialize,
         # reuse recent active session within 15 minutes from same agent + client_ip
@@ -586,7 +738,15 @@ def ensure_mcp_session(
             ).fetchone()
             if recent:
                 sid = recent["session_id"]
-                conn.execute("UPDATE mcp_sessions SET last_active_at = ? WHERE session_id = ?", (now_iso, sid))
+                conn.execute(
+                    """
+                    UPDATE mcp_sessions
+                    SET last_active_at = ?,
+                        conversation_id = CASE WHEN ? != '' THEN ? ELSE conversation_id END
+                    WHERE session_id = ?
+                    """,
+                    (now_iso, conv_clean, conv_clean, sid),
+                )
                 conn.commit()
                 return sid
 
@@ -594,13 +754,14 @@ def ensure_mcp_session(
         conn.execute(
             """
             INSERT OR REPLACE INTO mcp_sessions (
-                session_id, agent_id, agent_name, transport, client_name, protocol_version,
+                session_id, conversation_id, agent_id, agent_name, transport, client_name, protocol_version,
                 client_ip, user_agent, status, event_count, tool_call_count, blocked_count,
                 approval_count, started_at, started_epoch_ms, last_active_at
-            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
             """,
             (
                 new_sid,
+                conv_clean,
                 agent_id,
                 agent_name,
                 transport,

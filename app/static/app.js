@@ -1,11 +1,14 @@
-/* Frontend Control Plane, Multi-Theme UI Engine & AD/Feishu User-Asset Matching for AI Ops Bastion v0.8.0 */
+/* Frontend Control Plane, MLPS 2.0 Hash-Chain Audit, Four-Eyes Approval & Custom RBAC for AI Ops Bastion v0.9.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
+let pendingPreauthToken = "";
 let currentTheme = localStorage.getItem("bastion_ui_theme") || "tactical-dark";
 let currentUser = null;
 let cachedAssets = [];
 let cachedSkills = [];
 let cachedUsers = [];
+let cachedRbacRoles = [];
+let cachedPermissions = [];
 let cachedDirectoryUsers = [];
 let cachedAgents = [];
 let cachedGrantableTools = [];
@@ -87,19 +90,35 @@ function closeModal() {
   document.getElementById("modal-backdrop").classList.add("hidden");
 }
 
-function logout() {
+function logout(notifyServer = false) {
   stopReplayTimer();
   if (dashboardTimer) {
     clearInterval(dashboardTimer);
     dashboardTimer = null;
   }
+  if (notifyServer && authToken) {
+    fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${authToken}` },
+    }).catch(() => {});
+  }
   authToken = "";
+  pendingPreauthToken = "";
   localStorage.removeItem("bastion_jwt");
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
+  cancelTotpLogin();
 }
 
-document.getElementById("logout-btn").addEventListener("click", logout);
+document.getElementById("logout-btn").addEventListener("click", () => logout(true));
+
+window.cancelTotpLogin = function () {
+  pendingPreauthToken = "";
+  document.getElementById("totp-login-form")?.classList.add("hidden");
+  document.getElementById("login-form")?.classList.remove("hidden");
+  const codeEl = document.getElementById("login-totp-code");
+  if (codeEl) codeEl.value = "";
+};
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -112,9 +131,38 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({ username, password, auth_source: "local" }),
     });
+    if (res.mfa_required && res.preauth_token) {
+      pendingPreauthToken = res.preauth_token;
+      document.getElementById("login-pass").value = "";
+      document.getElementById("login-form").classList.add("hidden");
+      document.getElementById("totp-login-form").classList.remove("hidden");
+      document.getElementById("login-totp-code").focus();
+      return;
+    }
     authToken = res.access_token;
     localStorage.setItem("bastion_jwt", authToken);
     document.getElementById("login-pass").value = "";
+    enterApp();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.getElementById("totp-login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("totp-login-error");
+  errEl.classList.add("hidden");
+  try {
+    const totp_code = document.getElementById("login-totp-code").value.trim();
+    const res = await apiFetch("/api/auth/login/verify-totp", {
+      method: "POST",
+      body: JSON.stringify({ preauth_token: pendingPreauthToken, totp_code }),
+    });
+    pendingPreauthToken = "";
+    authToken = res.access_token;
+    localStorage.setItem("bastion_jwt", authToken);
+    cancelTotpLogin();
     enterApp();
   } catch (err) {
     errEl.textContent = err.message;
@@ -150,6 +198,11 @@ function riskPill(level) {
   return `<span class="pill ${escapeHtml(cls)}">${escapeHtml(level)}</span>`;
 }
 
+function userHasPerm(permCode) {
+  const perms = currentUser?.permissions || [];
+  return perms.includes("*") || perms.includes(permCode);
+}
+
 async function enterApp() {
   try {
     currentUser = await apiFetch("/api/auth/me");
@@ -161,9 +214,12 @@ async function enterApp() {
 
   document.getElementById("cu-name").textContent = currentUser.display_name || currentUser.username;
   document.getElementById("cu-role").textContent = currentUser.role;
-  document.getElementById("cu-source").textContent = String(currentUser.auth_source || "local").toUpperCase();
-  document.getElementById("cu-pwd-link").classList.toggle("hidden", currentUser.auth_source !== "local");
-  document.getElementById("nav-iam-item").classList.toggle("hidden", currentUser.role !== "admin");
+  const totpEl = document.getElementById("cu-totp-badge");
+  if (totpEl) {
+    totpEl.textContent = currentUser.totp_enabled ? "TOTP:已开启" : "TOTP:未绑定";
+    totpEl.style.color = currentUser.totp_enabled ? "var(--emerald)" : "var(--text-muted)";
+  }
+  document.getElementById("nav-iam-item").classList.toggle("hidden", !userHasPerm("iam:manage"));
 
   await loadDashboard();
   toggleDashboardAutoRefresh();
@@ -385,27 +441,27 @@ function renderSecurityPosture(posture, kpis) {
   if (!el) return;
   const rows = [
     {
+      name: "等保 2.0 哈希链防篡改存储",
+      sub: `SHA-256 链 + WORM 触发器保护 · 文件传输 ${kpis.file_transfers || 0} 次`,
+      on: posture.mlps20_worm_active !== false,
+      tab: "audits",
+    },
+    {
+      name: "高危操作四眼复核审批",
+      sub: posture.four_eyes_enabled ? "强制一审 + 异岗二审职责分离" : "当前为单人审批模式",
+      on: !!posture.four_eyes_enabled,
+      tab: "approvals",
+    },
+    {
       name: "高危操作自动拦截引擎",
       sub: `${kpis.enabled_danger_rules || 0} 条生效规则` + (posture.block_all_l3 ? " · 封网模式开启" : ""),
       on: !!posture.danger_guard_enabled,
       tab: "guardrails",
     },
     {
-      name: "飞书机器人动态 MFA 认证",
-      sub: posture.mcp_mfa_enabled ? "调用前动态 OTP 验证中" : "当前关闭（按需开启）",
-      on: !!posture.mcp_mfa_enabled,
-      tab: "iam",
-    },
-    {
-      name: "AD 域人员与资产匹配目录",
-      sub: posture.ad_dir_enabled ? "已对接 AD 同步员工与域口令核验" : "未开启 AD 人员目录同步",
-      on: !!posture.ad_dir_enabled,
-      tab: "directory",
-    },
-    {
-      name: "飞书通讯录人员与资产匹配",
-      sub: posture.feishu_dir_enabled ? "已对接飞书成员与设备授权匹配" : "未开启飞书人员目录同步",
-      on: !!posture.feishu_dir_enabled,
+      name: "多因素认证与 LDAP/AD 匹配",
+      sub: `MCP 动态码:${posture.mcp_mfa_enabled ? "开" : "关"} · AD目录:${posture.ad_dir_enabled ? "开" : "关"}`,
+      on: !!(posture.mcp_mfa_enabled || posture.ad_dir_enabled || posture.feishu_dir_enabled),
       tab: "directory",
     },
   ];
@@ -1217,29 +1273,62 @@ window.removeSkill = async function (id) {
 };
 
 /* -------------------- L3 Approvals -------------------- */
+/* -------------------- L3 Four-Eyes Dual-Person Approvals -------------------- */
 async function loadApprovals() {
   try {
-    const rows = await apiFetch("/api/approvals");
+    const [rows, secPol] = await Promise.all([apiFetch("/api/approvals"), apiFetch("/api/security/policies")]);
+    const feChk = document.getElementById("pol-four-eyes");
+    if (feChk) {
+      feChk.checked = !!secPol.four_eyes_enabled;
+      feChk.disabled = !userHasPerm("iam:manage");
+    }
+
     const tbody = document.getElementById("approvals-tbody");
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">当前没有 L3 变更审批记录</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">当前没有高危变更审批记录</td></tr>`;
       return;
     }
     tbody.innerHTML = rows
       .map((r) => {
         const payloadText = JSON.stringify(r.payload);
-        const actions =
+        const modeTag = r.four_eyes_required
+          ? '<span class="pill pill-l3">四眼双人复核</span>'
+          : '<span class="pill pill-proto">单人复核</span>';
+        const revTrace = `
+          <div>${modeTag}</div>
+          <div style="font-size:11.5px;margin-top:4px;">一审: <code>${escapeHtml(r.first_reviewer || "待初核")}</code></div>
+          ${
+            r.four_eyes_required
+              ? `<div style="font-size:11.5px;">二审: <code>${escapeHtml(r.second_reviewer || "待异岗终核")}</code></div>`
+              : ""
+          }
+        `;
+
+        let actions = `<button class="btn btn-secondary btn-sm" onclick='showApprovalOutput(${JSON.stringify(r.execution_output || r.review_note || "")})'>查看结果</button>`;
+        if (r.status === "pending") {
+          const btnLbl = r.four_eyes_required ? "一审通过" : "批准并执行";
+          actions = `<button class="btn btn-primary btn-sm" onclick="reviewTicket(${r.id}, 'approve', 'first', ${r.four_eyes_required})">${btnLbl}</button>
+                     <button class="btn btn-danger btn-sm" onclick="reviewTicket(${r.id}, 'reject', 'first', ${r.four_eyes_required})">驳回</button>`;
+        } else if (r.status === "pending_second") {
+          actions = `<button class="btn btn-success btn-sm" onclick="reviewTicket(${r.id}, 'approve', 'second', true)">四眼二审放行</button>
+                     <button class="btn btn-danger btn-sm" onclick="reviewTicket(${r.id}, 'reject', 'second', true)">二审驳回</button>`;
+        }
+
+        const statusLabel =
           r.status === "pending"
-            ? `<button class="btn btn-success btn-sm" onclick="reviewTicket(${r.id}, 'approve')">批准并执行</button>
-               <button class="btn btn-danger btn-sm" onclick="reviewTicket(${r.id}, 'reject')">驳回</button>`
-            : `<button class="btn btn-secondary btn-sm" onclick='showApprovalOutput(${JSON.stringify(r.execution_output || r.review_note || "")})'>查看结果</button>`;
+            ? '<span class="pill pill-l2">待一审初核</span>'
+            : r.status === "pending_second"
+            ? '<span class="pill pill-l3">待四眼二审</span>'
+            : riskPill(r.status);
+
         return `<tr>
           <td class="mono">#${r.id}</td>
-          <td>${escapeHtml(r.agent_name)}</td>
-          <td>${escapeHtml(r.asset_name)} <span class="pill pill-proto">${escapeHtml(r.protocol)}</span></td>
-          <td><code>${escapeHtml(payloadText)}</code></td>
-          <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(r.reason)}</td>
-          <td>${riskPill(r.status)}</td>
+          <td><strong>${escapeHtml(r.agent_name)}</strong>${r.requester_username ? `<div class="mono" style="font-size:11px;color:var(--emerald);">发起员工: ${escapeHtml(r.requester_username)}</div>` : ""}</td>
+          <td>${escapeHtml(r.asset_name)} <span class="pill pill-proto">${escapeHtml(r.protocol)} · ${escapeHtml(r.action_type)}</span></td>
+          <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(payloadText)}"><code>${escapeHtml(payloadText)}</code></td>
+          <td style="font-size:12px;color:var(--text-muted);max-width:200px;">${escapeHtml(r.reason)}</td>
+          <td>${revTrace}</td>
+          <td>${statusLabel}</td>
           <td>${actions}</td>
         </tr>`;
       })
@@ -1249,18 +1338,41 @@ async function loadApprovals() {
   }
 }
 
-window.reviewTicket = async function (id, action) {
-  const label = action === "approve" ? "批准并立即由堡垒机下发执行" : "驳回";
-  const note = prompt(`确认【${label}】工单 #${id}？可输入审批备注：`, "");
+window.saveFourEyesPolicyToggle = async function () {
+  const four_eyes_enabled = document.getElementById("pol-four-eyes").checked;
+  try {
+    const cur = await apiFetch("/api/security/policies");
+    await apiFetch("/api/security/policies", {
+      method: "PUT",
+      body: JSON.stringify({
+        four_eyes_enabled,
+        enforce_console_totp: !!cur.enforce_console_totp,
+        audit_retention_days: cur.audit_retention_days || 180,
+      }),
+    });
+    showToast(`高危操作审批模式已更新为：${four_eyes_enabled ? "双人四眼复核（职责分离）" : "单人审批"}`);
+    loadApprovals();
+  } catch (err) {
+    showToast(err.message);
+    loadApprovals();
+  }
+};
+
+window.reviewTicket = async function (id, action, stage = "first", isFourEyes = true) {
+  let label = "驳回";
+  if (action === "approve") {
+    label = stage === "second" ? "四眼二审终核通过并立即由堡垒机代执行" : isFourEyes ? "一审初核通过（转交第二审批人复核）" : "批准并立即代执行";
+  }
+  const note = prompt(`确认【${label}】工单 #${id}？请输入复核意见：`, "");
   if (note === null) return;
   try {
     const res = await apiFetch(`/api/approvals/${id}/review`, {
       method: "POST",
       body: JSON.stringify({ action, review_note: note }),
     });
-    showToast(`工单 #${id} 已处理 (${res.status})`);
+    showToast(res.message || `工单 #${id} 已处理 (${res.status})`);
     loadApprovals();
-    loadOverview();
+    loadDashboard(true);
   } catch (err) {
     showToast(err.message);
   }
@@ -1304,8 +1416,11 @@ async function loadSessions() {
         const apprBadge =
           s.approval_count > 0 ? `<span class="pill pill-l3">L3审批 ${s.approval_count}</span>` : "";
         return `<tr>
-          <td><code>${escapeHtml(s.session_id)}</code></td>
-          <td><strong>${escapeHtml(s.agent_name)}</strong>${s.matched_username ? `<div style="font-size:11.5px;color:var(--emerald);">匹配人员: ${escapeHtml(s.matched_username)}</div>` : ""}</td>
+          <td>
+            <code>${escapeHtml(s.session_id)}</code>
+            ${s.conversation_id ? `<div style="margin-top:3px;"><span class="pill pill-proto">对话:${escapeHtml(s.conversation_id)}</span></div>` : ""}
+          </td>
+          <td><strong>${escapeHtml(s.agent_name)}</strong>${s.matched_username ? `<div style="font-size:11.5px;color:var(--emerald);">匹配人员: ${escapeHtml(s.matched_username)}</div>` : ""}${s.context_summary ? `<div style="font-size:11px;color:var(--text-muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(s.context_summary)}">上下文: ${escapeHtml(s.context_summary)}</div>` : ""}</td>
           <td style="font-size:12px;">${escapeHtml(s.client_name || "-")} ${s.protocol_version ? `<span class="mono">(${escapeHtml(s.protocol_version)})</span>` : ""}</td>
           <td><span class="pill pill-proto">${escapeHtml(s.transport)}</span></td>
           <td class="mono">${escapeHtml(s.client_ip || "-")}</td>
@@ -1313,8 +1428,13 @@ async function loadSessions() {
           <td>${riskSummary}${apprBadge}</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(s.started_at)}</td>
           <td>
-            <button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(s.session_id)}')">▶ 过程回放</button>
-            <button class="btn btn-secondary btn-sm" onclick="downloadSessionReplay('${escapeHtml(s.session_id)}')">⬇ 归档</button>
+            <button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(s.session_id)}')">过程回放</button>
+            ${
+              s.conversation_id
+                ? `<button class="btn btn-secondary btn-sm" onclick="openConversationTraceModal('${escapeHtml(s.conversation_id)}')">全上下文</button>`
+                : ""
+            }
+            <button class="btn btn-secondary btn-sm" onclick="downloadSessionReplay('${escapeHtml(s.session_id)}')">归档</button>
           </td>
         </tr>`;
       })
@@ -1508,66 +1628,177 @@ window.downloadSessionReplay = async function (sessionId) {
   }
 };
 
-/* -------------------- Full Audit Logs & CSV Export -------------------- */
+/* -------------------- MLPS 2.0 Hash-Chain Audits, File Transfers & Same-Conversation Trace -------------------- */
+const EVENT_CAT_LABELS = {
+  command: '<span class="pill pill-proto">命令/SQL/API</span>',
+  file_transfer: '<span class="pill pill-l3">文件传输</span>',
+  login: '<span class="pill pill-l1">登录与MFA</span>',
+  approval: '<span class="pill pill-l2">四眼复核</span>',
+  iam_rbac: '<span class="pill pill-proto">RBAC/授权</span>',
+  context: '<span class="pill pill-l1">对话上下文</span>',
+};
+
+window.openConversationTraceModal = async function (convId) {
+  try {
+    const tr = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/trace`);
+    const timelineHtml = (tr.timeline_events || [])
+      .map(
+        (ev, idx) => `
+        <div class="posture-item" style="flex-direction:column;align-items:stretch;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>#${idx + 1} [${escapeHtml(ev.event_type)}] ${escapeHtml(ev.method_or_tool)}</strong>
+            <span class="mono" style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ev.created_at)}</span>
+          </div>
+          <div style="font-size:12.5px;">${escapeHtml(ev.summary)}</div>
+          ${ev.payload ? `<pre class="code-block" style="max-height:160px;margin:0;">${escapeHtml(typeof ev.payload === "string" ? ev.payload : JSON.stringify(ev.payload, null, 2))}</pre>` : ""}
+        </div>`
+      )
+      .join("");
+    openModal(
+      `同一对话全上下文聚合审计 — Conversation [${convId}]`,
+      `
+      <div class="inspector-meta" style="margin-bottom:12px;">
+        <div><span style="color:var(--text-muted);">对话线程 ID：</span><code>${escapeHtml(tr.conversation_id)}</code></div>
+        <div><span style="color:var(--text-muted);">关联连接会话：</span><strong>${tr.session_count} 个</strong></div>
+        <div><span style="color:var(--text-muted);">时序事件帧：</span><strong>${(tr.timeline_events || []).length} 帧</strong></div>
+        <div><span style="color:var(--text-muted);">文件传输数：</span><strong>${(tr.file_transfers || []).length} 次</strong></div>
+      </div>
+      <div style="max-height:430px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
+        ${timelineHtml || '<div style="color:var(--text-muted);">暂无关联上下文帧</div>'}
+      </div>
+      `,
+      true
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
 async function loadAudits() {
   try {
+    const cat = document.getElementById("audit-cat-filter")?.value || "";
     const filter = document.getElementById("audit-filter").value;
     const kw = document.getElementById("audit-kw").value.trim();
     const params = new URLSearchParams({ limit: "200" });
+    if (cat) params.set("event_category", cat);
     if (filter) params.set("decision", filter);
     if (kw) params.set("keyword", kw);
 
     const rows = await apiFetch(`/api/audit-logs?${params.toString()}`);
     const tbody = document.getElementById("audits-tbody");
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">暂无符合条件的审计日志</td></tr>`;
-      return;
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">暂无符合条件的哈希链审计记录</td></tr>`;
+    } else {
+      tbody.innerHTML = rows
+        .map(
+          (l) => `<tr>
+            <td class="mono">#${l.id}</td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
+            <td>${EVENT_CAT_LABELS[l.event_category] || `<span class="pill pill-proto">${escapeHtml(l.event_category || "command")}</span>`}</td>
+            <td><strong>${escapeHtml(l.agent_name)}</strong><div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(l.client_ip || "-")}</div></td>
+            <td>${escapeHtml(l.asset_name)}</td>
+            <td class="mono" style="max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
+            <td>${riskPill(l.risk_level)} ${riskPill(l.decision)}</td>
+            <td class="mono" style="font-size:11.5px;color:var(--emerald);" title="Prev: ${escapeHtml(l.prev_hash || '')}\nEntry: ${escapeHtml(l.entry_hash || '')}">${escapeHtml((l.entry_hash || "").slice(0, 14))}...</td>
+            <td>
+              <button class="btn btn-secondary btn-sm" onclick="inspectAuditLog(${l.id})">链证详情</button>
+              ${
+                l.session_id
+                  ? `<button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">回放</button>`
+                  : ""
+              }
+            </td>
+          </tr>`
+        )
+        .join("");
     }
-    tbody.innerHTML = rows
-      .map(
-        (l) => `<tr>
-          <td class="mono">#${l.id}</td>
-          <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
-          <td><strong>${escapeHtml(l.agent_name)}</strong><div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(l.client_ip || "-")}</div></td>
-          <td>${escapeHtml(l.asset_name)}</td>
-          <td><code>${escapeHtml(l.tool_name)}</code></td>
-          <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
-          <td>${riskPill(l.risk_level)}</td>
-          <td>${riskPill(l.decision)}</td>
-          <td class="mono">${l.duration_ms}ms</td>
-          <td>
-            <button class="btn btn-secondary btn-sm" onclick="inspectAuditLog(${l.id})">报文详情</button>
-            ${
-              l.session_id
-                ? `<button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">▶ 回放</button>`
-                : ""
-            }
-          </td>
-        </tr>`
-      )
-      .join("");
+    loadFileTransfers();
   } catch (err) {
     showToast(err.message);
   }
 }
 
+window.loadFileTransfers = async function () {
+  const tbody = document.getElementById("file-transfers-tbody");
+  if (!tbody) return;
+  try {
+    const rows = await apiFetch("/api/file-transfers?limit=100");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">暂无受控文件上传/下载传输记录</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map(
+        (f) => `<tr>
+          <td class="mono">#${f.id}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(f.created_at)}</td>
+          <td><strong>${escapeHtml(f.agent_name)}</strong>${f.matched_username ? `<div class="mono" style="font-size:11px;color:var(--emerald);">${escapeHtml(f.matched_username)}</div>` : ""}</td>
+          <td>${escapeHtml(f.asset_name)} <span class="pill pill-proto">${escapeHtml(f.protocol)}</span></td>
+          <td>${f.direction === "upload" ? '<span class="pill pill-l3">UPLOAD 上传</span>' : '<span class="pill pill-l2">DOWNLOAD 下载</span>'}</td>
+          <td class="mono">${escapeHtml(f.remote_path)}</td>
+          <td class="mono">${f.file_size} B</td>
+          <td class="mono" style="font-size:11.5px;color:var(--emerald);" title="${escapeHtml(f.sha256_hash)}">${f.sha256_hash ? escapeHtml(f.sha256_hash.slice(0, 18)) + "..." : "-"}</td>
+          <td>${riskPill(f.status)} ${f.approval_id ? `<code>#${f.approval_id}</code>` : ""}</td>
+        </tr>`
+      )
+      .join("");
+  } catch (_e) {}
+};
+
+window.runVerifyAuditChain = async function () {
+  showToast("正在全量遍历并校验 SHA-256 哈希链与 HMAC 签名...");
+  try {
+    const r = await apiFetch("/api/audit-logs/verify-chain");
+    const catEntries = Object.entries(r.category_breakdown || {})
+      .map(([k, v]) => `<span class="mono" style="margin-right:12px;">${escapeHtml(k)}: <strong>${v}</strong></span>`)
+      .join("");
+
+    openModal(
+      "等保 2.0 审计日志哈希链防篡改完整性核验报告",
+      `
+      <div class="inspector-meta" style="margin-bottom:14px;">
+        <div><span style="color:var(--text-muted);">核验结论：</span>${r.valid ? '<span class="pill pill-l1">完整性校验 100% 通过 (零篡改)</span>' : '<span class="pill pill-blocked">警告：检测到链断裂或异常</span>'}</div>
+        <div><span style="color:var(--text-muted);">WORM 防删改触发器：</span>${r.worm_triggers_active ? '<span class="pill pill-l1">已激活锁定</span>' : '<span class="pill pill-blocked">未激活</span>'}</div>
+        <div><span style="color:var(--text-muted);">核验总记录数：</span><strong class="mono">${r.verified_entries} / ${r.total_entries} 条</strong></div>
+        <div><span style="color:var(--text-muted);">合规留存周期：</span><strong class="mono">${r.retention_days} 天</strong></div>
+      </div>
+      <div class="form-group">
+        <label>合规标准与密码学机制</label>
+        <pre class="code-block">${escapeHtml(r.compliance_standard)}\n算法机制: ${escapeHtml(r.algorithm)}\n核验时间: ${escapeHtml(r.verified_at)}</pre>
+      </div>
+      <div class="form-group">
+        <label>创世块哈希 (Genesis Hash) → 最新链头哈希 (Head Hash)</label>
+        <pre class="code-block">Genesis: ${escapeHtml(r.genesis_hash)}\nHead   : ${escapeHtml(r.head_hash)}</pre>
+      </div>
+      <div class="form-group">
+        <label>全要素留痕分类统计</label>
+        <div style="padding:10px 12px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);">${catEntries}</div>
+      </div>
+      `,
+      true
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
 window.inspectAuditLog = async function (logId) {
   try {
     const d = await apiFetch(`/api/audit-logs/${logId}`);
     openModal(
-      `安全审计事件详情 #${d.id}`,
+      `等保 2.0 哈希链存证事件详情 #${d.id}`,
       `
       <div class="inspector-meta" style="margin-bottom:14px;">
         <div><span style="color:var(--text-muted);">时间：</span><code>${escapeHtml(d.created_at)}</code></div>
-        <div><span style="color:var(--text-muted);">智能体：</span><strong>${escapeHtml(d.agent_name)}</strong></div>
+        <div><span style="color:var(--text-muted);">要素类别：</span><code>${escapeHtml(d.event_category || "command")}</code></div>
+        <div><span style="color:var(--text-muted);">操作主体：</span><strong>${escapeHtml(d.agent_name)}</strong></div>
         <div><span style="color:var(--text-muted);">来源 IP：</span><code>${escapeHtml(d.client_ip || "-")}</code></div>
-        <div><span style="color:var(--text-muted);">关联会话：</span><code>${escapeHtml(d.session_id || "-")}</code></div>
-        <div><span style="color:var(--text-muted);">目标资产：</span><code>${escapeHtml(d.asset_name)} (${escapeHtml(d.protocol)})</code></div>
+        <div><span style="color:var(--text-muted);">对话 / 会话：</span><code>${escapeHtml(d.conversation_id || "-")} / ${escapeHtml(d.session_id || "-")}</code></div>
         <div><span style="color:var(--text-muted);">风险 / 决策：</span>${riskPill(d.risk_level)} ${riskPill(d.decision)}</div>
       </div>
       <div class="form-group">
-        <label>客户端 User-Agent</label>
-        <pre class="code-block">${escapeHtml(d.user_agent || "-")}</pre>
+        <label>密码学防篡改哈希链凭证 (PrevHash → EntryHash + HMAC-SHA256)</label>
+        <pre class="code-block">PrevHash : ${escapeHtml(d.prev_hash || "-")}\nEntryHash: ${escapeHtml(d.entry_hash || "-")}\nHMAC-Sig : ${escapeHtml(d.hmac_sig || "-")}</pre>
       </div>
       <div class="form-group">
         <label>请求入参载荷 (已脱敏)</label>
@@ -1579,10 +1810,11 @@ window.inspectAuditLog = async function (logId) {
       </div>
       ${
         d.session_id
-          ? `<div class="modal-footer"><button class="btn btn-primary" onclick="openReplayPlayer('${escapeHtml(d.session_id)}')">▶ 打开完整会话过程回放</button></div>`
+          ? `<div class="modal-footer"><button class="btn btn-primary" onclick="openReplayPlayer('${escapeHtml(d.session_id)}')">打开完整会话过程回放</button></div>`
           : ""
       }
-      `
+      `,
+      true
     );
   } catch (err) {
     showToast(err.message);
@@ -1592,8 +1824,11 @@ window.inspectAuditLog = async function (logId) {
 window.exportAuditsCsv = async function () {
   try {
     const filter = document.getElementById("audit-filter").value;
-    const qs = filter ? `?decision=${encodeURIComponent(filter)}` : "";
-    const resp = await fetch(`/api/audit-logs/export/csv${qs}`, {
+    const cat = document.getElementById("audit-cat-filter")?.value || "";
+    const qs = new URLSearchParams();
+    if (filter) qs.set("decision", filter);
+    if (cat) qs.set("event_category", cat);
+    const resp = await fetch(`/api/audit-logs/export/csv?${qs.toString()}`, {
       headers: { Authorization: `Bearer ${authToken}` },
     });
     if (!resp.ok) throw new Error("导出审计报表失败");
@@ -1601,7 +1836,7 @@ window.exportAuditsCsv = async function () {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `bastion_mcp_audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `bastion_mlps20_hashchain_audit_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   } catch (err) {
@@ -2022,7 +2257,118 @@ window.syncFeishuDirectoryNow = async function () {
   }
 };
 
-/* -------------------- Platform Self-Built Local Console Users & MCP Dynamic MFA -------------------- */
+window.openVerifyAdEmployeeModal = function () {
+  openModal(
+    "在线核验 LDAP / AD 域员工凭据与授权匹配档案",
+    `
+    <div class="form-group"><label>AD 域员工账号 (sAMAccountName / UPN)</label><input type="text" id="vad-user" placeholder="如 wangwei" /></div>
+    <div class="form-group"><label>员工 AD 域密码</label><input type="password" id="vad-pass" placeholder="仅用于实时绑定验证，不落盘" /></div>
+    <div id="vad-result" class="hidden" style="margin-bottom:12px;"></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">关闭</button>
+      <button class="btn btn-primary" onclick="submitVerifyAdEmployee()">立即验证</button>
+    </div>
+    `
+  );
+};
+
+window.submitVerifyAdEmployee = async function () {
+  const resEl = document.getElementById("vad-result");
+  try {
+    const res = await apiFetch("/api/directory/verify-ad", {
+      method: "POST",
+      body: JSON.stringify({
+        username: document.getElementById("vad-user").value.trim(),
+        password: document.getElementById("vad-pass").value,
+      }),
+    });
+    const u = res.directory_user;
+    resEl.innerHTML = `<pre class="code-block">核验通过！匹配员工: ${escapeHtml(u.display_name)} (${escapeHtml(u.username)})\n授权工具: ${escapeHtml((u.allowed_mcp_tools || []).join(", "))}\n授权资产ID: ${escapeHtml((u.allowed_asset_ids || []).join(", "))}</pre>`;
+    resEl.classList.remove("hidden");
+  } catch (err) {
+    resEl.innerHTML = `<div style="color:var(--danger);font-size:13px;">${escapeHtml(err.message)}</div>`;
+    resEl.classList.remove("hidden");
+  }
+};
+
+/* -------------------- Custom RBAC Roles, TOTP 2FA & Local Console Users -------------------- */
+window.openManageTotpModal = async function () {
+  if (currentUser?.totp_enabled) {
+    openModal(
+      "管理当前账号 TOTP 多因素认证（已启用）",
+      `
+      <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+        当前账号 <strong>${escapeHtml(currentUser.username)}</strong> 已绑定 RFC 6238 TOTP 动态口令保护。如需解绑或重新绑定，请验证当前登录密码：
+      </div>
+      <div class="form-group"><label>当前账号登录密码</label><input type="password" id="totp-dis-pass" /></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+        <button class="btn btn-danger" onclick="submitDisableOwnTotp()">确认解绑 TOTP</button>
+      </div>
+      `
+    );
+    return;
+  }
+
+  try {
+    const setup = await apiFetch("/api/auth/totp/setup", { method: "POST" });
+    openModal(
+      "绑定控制台 TOTP 双因子身份验证器（RFC 6238）",
+      `
+      <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
+        请打开手机或桌面端身份验证器（Google Authenticator / Microsoft Authenticator / 飞书验证器 / 1Password），选择「手动输入设置密钥」或导入下方 URI：
+      </p>
+      <div class="form-group">
+        <label>Base32 密钥（点击全选复制）</label>
+        <input type="text" readonly value="${escapeHtml(setup.secret)}" onclick="this.select()" class="mono" style="color:var(--emerald);font-weight:700;letter-spacing:1.5px;" />
+      </div>
+      <div class="form-group">
+        <label>标准 otpauth URI</label>
+        <input type="text" readonly value="${escapeHtml(setup.otpauth_uri)}" onclick="this.select()" class="mono" style="font-size:11.5px;" />
+      </div>
+      <div class="form-group">
+        <label>输入验证器生成的 6 位数字动态码完成激活</label>
+        <input type="text" id="totp-en-code" maxlength="6" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="submitEnableOwnTotp()">验证并启用双因子认证</button>
+      </div>
+      `
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.submitEnableOwnTotp = async function () {
+  try {
+    await apiFetch("/api/auth/totp/enable", {
+      method: "POST",
+      body: JSON.stringify({ totp_code: document.getElementById("totp-en-code").value.trim() }),
+    });
+    closeModal();
+    showToast("TOTP 双因子认证已成功启用！下次登录将要求验证 6 位动态口令");
+    enterApp();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.submitDisableOwnTotp = async function () {
+  try {
+    await apiFetch("/api/auth/totp/disable", {
+      method: "POST",
+      body: JSON.stringify({ password: document.getElementById("totp-dis-pass").value }),
+    });
+    closeModal();
+    showToast("已解绑 TOTP 双因子认证");
+    enterApp();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
 window.openChangePasswordModal = function () {
   openModal(
     "修改当前本地账号密码",
@@ -2055,8 +2401,39 @@ window.submitChangePassword = async function () {
 
 async function loadIamCenter() {
   try {
-    const [users, prov] = await Promise.all([apiFetch("/api/iam/users"), apiFetch("/api/iam/providers")]);
+    const [users, prov, roles, perms] = await Promise.all([
+      apiFetch("/api/iam/users"),
+      apiFetch("/api/iam/providers"),
+      apiFetch("/api/rbac/roles"),
+      apiFetch("/api/rbac/permissions"),
+    ]);
     cachedUsers = users;
+    cachedRbacRoles = roles;
+    cachedPermissions = perms;
+
+    const rolesTbody = document.getElementById("rbac-roles-tbody");
+    if (rolesTbody) {
+      rolesTbody.innerHTML = roles
+        .map((r) => {
+          const permDesc = r.permissions.includes("*")
+            ? '<span class="pill pill-l3">全局超级权限 (*)</span>'
+            : `<code>${r.permissions.length} 项细粒度权限</code>`;
+          const actBtns =
+            r.role_code === "admin"
+              ? '<span style="font-size:12px;color:var(--text-muted);">系统锁定</span>'
+              : `<button class="btn btn-secondary btn-sm" onclick="openRbacRoleModal('${escapeHtml(r.role_code)}')">配置权限</button>
+                 ${!r.builtin ? `<button class="btn btn-danger btn-sm" onclick="removeRbacRole('${escapeHtml(r.role_code)}')">删除</button>` : ""}`;
+          return `<tr>
+            <td><code>${escapeHtml(r.role_code)}</code></td>
+            <td><strong>${escapeHtml(r.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(r.description)}</div></td>
+            <td>${r.builtin ? '<span class="pill pill-proto">预置三权角色</span>' : '<span class="pill pill-l1">自定义角色</span>'}</td>
+            <td>${permDesc}</td>
+            <td class="mono">${r.user_count || 0} 人</td>
+            <td>${actBtns}</td>
+          </tr>`;
+        })
+        .join("");
+    }
 
     const tbody = document.getElementById("iam-users-tbody");
     tbody.innerHTML = users
@@ -2066,12 +2443,13 @@ async function loadIamCenter() {
           <td><code>${escapeHtml(u.username)}</code></td>
           <td><strong>${escapeHtml(u.display_name || "-")}</strong></td>
           <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(u.email || "-")}</td>
-          <td><span class="pill pill-proto">本地管理账号</span></td>
-          <td>${riskPill(u.role === "admin" ? "L3" : u.role === "operator" ? "L1" : "L2")} <code>${escapeHtml(u.role)}</code></td>
+          <td><span class="pill pill-proto">${escapeHtml(u.role)}</span></td>
+          <td>${u.totp_enabled ? '<span class="pill pill-l1">TOTP 已绑定</span>' : '<span class="pill pill-l2">未绑定</span>'}</td>
           <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(u.last_login_at || "从未登录")}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="openEditUserModal(${u.id})">编辑/赋权</button>
+            <button class="btn btn-secondary btn-sm" onclick="openEditUserModal(${u.id})">编辑/角色</button>
+            ${u.totp_enabled ? `<button class="btn btn-secondary btn-sm" onclick="resetUserTotp(${u.id}, '${escapeHtml(u.username)}')">重置TOTP</button>` : ""}
             <button class="btn btn-danger btn-sm" onclick="removeIamUser(${u.id})">删除</button>
           </td>
         </tr>`
@@ -2177,29 +2555,137 @@ window.revokeAllMfaSessions = async function () {
   }
 };
 
-window.openCreateUserModal = function () {
+window.openRbacRoleModal = async function (roleCode = null) {
+  if (!cachedPermissions.length) {
+    cachedPermissions = await apiFetch("/api/rbac/permissions");
+  }
+  const r = roleCode ? cachedRbacRoles.find((x) => x.role_code === roleCode) : null;
+  const isEdit = !!r;
+  const selected = new Set(r ? r.permissions || [] : ["dashboard:view", "audits:view"]);
+
+  const permChecks = cachedPermissions
+    .map(
+      (p) => `<label class="check-card">
+        <input type="checkbox" class="rbac-perm-chk" value="${escapeHtml(p.code)}" ${selected.has(p.code) ? "checked" : ""} />
+        <div><strong>[${escapeHtml(p.group)}] ${escapeHtml(p.label)}</strong><div class="mono" style="color:var(--text-muted);">${escapeHtml(p.code)}</div></div>
+      </label>`
+    )
+    .join("");
+
   openModal(
-    "新建自建本地用户",
+    isEdit ? `配置 RBAC 角色细粒度权限: ${r.name} (${r.role_code})` : "新建企业自定义 RBAC 角色",
     `
     <div class="form-row">
-      <div class="form-group"><label>登录用户名</label><input type="text" id="u-name" placeholder="如 ops_wang" /></div>
-      <div class="form-group"><label>显示姓名</label><input type="text" id="u-disp" placeholder="如 王工 (网络运维)" /></div>
+      <div class="form-group">
+        <label>角色英文编码（唯一标识）</label>
+        <input type="text" id="rb-code" value="${escapeHtml(r?.role_code || "")}" ${isEdit ? "readonly" : ""} placeholder="如 netops_reviewer / dba_auditor" class="mono" />
+      </div>
+      <div class="form-group">
+        <label>角色中文名称</label>
+        <input type="text" id="rb-name" value="${escapeHtml(r?.name || "")}" placeholder="如 网络变更复核岗" />
+      </div>
+    </div>
+    <div class="form-group">
+      <label>职责说明</label>
+      <input type="text" id="rb-desc" value="${escapeHtml(r?.description || "")}" placeholder="描述该岗位角色的三权分立职责边界" />
+    </div>
+    <div class="form-group">
+      <label>勾选授予该角色的细粒度权限项（共 ${cachedPermissions.length} 项权限控制点）</label>
+      <div class="check-grid" style="max-height:260px;">${permChecks}</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitRbacRole(${isEdit ? `'${escapeHtml(r.role_code)}'` : "null"})">保存 RBAC 角色</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitRbacRole = async function (editCode = null) {
+  const permissions = Array.from(document.querySelectorAll(".rbac-perm-chk:checked")).map((el) => el.value);
+  const name = document.getElementById("rb-name").value.trim();
+  const description = document.getElementById("rb-desc").value.trim();
+  try {
+    if (editCode) {
+      await apiFetch(`/api/rbac/roles/${encodeURIComponent(editCode)}`, {
+        method: "PUT",
+        body: JSON.stringify({ name, description, permissions }),
+      });
+      showToast("RBAC 角色权限已更新");
+    } else {
+      const role_code = document.getElementById("rb-code").value.trim();
+      await apiFetch("/api/rbac/roles", {
+        method: "POST",
+        body: JSON.stringify({ role_code, name, description, permissions }),
+      });
+      showToast("自定义 RBAC 角色已创建");
+    }
+    closeModal();
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeRbacRole = async function (code) {
+  if (!confirm(`确定删除自定义 RBAC 角色 [${code}] 吗？`)) return;
+  try {
+    await apiFetch(`/api/rbac/roles/${encodeURIComponent(code)}`, { method: "DELETE" });
+    showToast("自定义角色已删除");
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.resetUserTotp = async function (id, uname) {
+  if (!confirm(`确定重置账号 [${uname}] 的 TOTP 双因子认证绑定吗？`)) return;
+  try {
+    await apiFetch(`/api/iam/users/${id}/reset-totp`, { method: "POST" });
+    showToast(`已重置 [${uname}] 的 TOTP 绑定`);
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function _renderRoleOptionsHtml(selectedRole = "operator") {
+  const roles = cachedRbacRoles.length
+    ? cachedRbacRoles
+    : [
+        { role_code: "operator", name: "运维操作与初审员" },
+        { role_code: "reviewer", name: "四眼复核终审官" },
+        { role_code: "auditor", name: "等保合规审计员" },
+        { role_code: "admin", name: "系统安全管理员" },
+      ];
+  return roles
+    .map(
+      (r) =>
+        `<option value="${escapeHtml(r.role_code)}" ${selectedRole === r.role_code ? "selected" : ""}>${escapeHtml(r.role_code)} — ${escapeHtml(r.name)}</option>`
+    )
+    .join("");
+}
+
+window.openCreateUserModal = function () {
+  openModal(
+    "新建平台本地账号（绑定 RBAC 角色）",
+    `
+    <div class="form-row">
+      <div class="form-group"><label>登录用户名</label><input type="text" id="u-name" placeholder="如 reviewer_li / ops_wang" /></div>
+      <div class="form-group"><label>显示姓名</label><input type="text" id="u-disp" placeholder="如 李工 (四眼终审专员)" /></div>
     </div>
     <div class="form-row">
       <div class="form-group"><label>邮箱（可选）</label><input type="text" id="u-mail" /></div>
       <div class="form-group">
-        <label>控制台权限角色</label>
-        <select id="u-role">
-          <option value="operator">operator — 运维与L3审批工程师</option>
-          <option value="auditor">auditor — 只读安全审计员</option>
-          <option value="admin">admin — 系统超级管理员</option>
-        </select>
+        <label>绑定 RBAC 角色（含自定义角色）</label>
+        <select id="u-role">${_renderRoleOptionsHtml("operator")}</select>
       </div>
     </div>
     <div class="form-group"><label>初始登录密码（不少于 6 位）</label><input type="password" id="u-pass" /></div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-      <button class="btn btn-primary" onclick="submitCreateUser()">创建用户</button>
+      <button class="btn btn-primary" onclick="submitCreateUser()">创建账号</button>
     </div>
     `
   );
@@ -2219,7 +2705,7 @@ window.submitCreateUser = async function () {
       }),
     });
     closeModal();
-    showToast("自建本地用户已创建");
+    showToast("平台本地账号已创建");
     loadIamCenter();
   } catch (err) {
     showToast(err.message);
@@ -2230,7 +2716,7 @@ window.openEditUserModal = function (id) {
   const u = cachedUsers.find((x) => x.id === id);
   if (!u) return;
   openModal(
-    `编辑用户权限: ${u.username} (${u.auth_source.toUpperCase()})`,
+    `编辑账号与 RBAC 角色: ${u.username}`,
     `
     <div class="form-row">
       <div class="form-group"><label>显示姓名</label><input type="text" id="eu-disp" value="${escapeHtml(u.display_name)}" /></div>
@@ -2238,12 +2724,8 @@ window.openEditUserModal = function (id) {
     </div>
     <div class="form-row">
       <div class="form-group">
-        <label>控制台角色</label>
-        <select id="eu-role">
-          <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin — 系统超级管理员</option>
-          <option value="operator" ${u.role === "operator" ? "selected" : ""}>operator — 运维与L3审批工程师</option>
-          <option value="auditor" ${u.role === "auditor" ? "selected" : ""}>auditor — 只读安全审计员</option>
-        </select>
+        <label>绑定 RBAC 角色（含预置与自定义角色）</label>
+        <select id="eu-role">${_renderRoleOptionsHtml(u.role)}</select>
       </div>
       <div class="form-group">
         <label>账号状态</label>

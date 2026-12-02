@@ -24,8 +24,10 @@ from app.iam import ensure_default_admin_and_providers
 from app.main import app
 from app.mfa import ensure_default_mfa_provider
 from app.policy import classify_api_call, classify_command, classify_sql_query, redact_sensitive_output
+from app.rbac import compute_totp_code, ensure_default_rbac_and_policies
 
 init_db()
+ensure_default_rbac_and_policies()
 ensure_default_admin_and_providers()
 ensure_default_mfa_provider()
 ensure_default_danger_guard()
@@ -96,8 +98,8 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.8.0"
-        assert h.json()["console_auth"] == "local_only"
+        assert h.json()["version"] == "0.9.0"
+        assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -196,15 +198,41 @@ def test_mcp_session_recording_replay_and_audit_export():
         ).json()["result"]
         ticket_id = json.loads(upd_res["content"][0]["text"])["approval_id"]
 
+        # Create second independent reviewer for Four-Eyes dual-person approval
+        client.post(
+            "/api/iam/users",
+            headers=jwt_hdr,
+            json={
+                "username": "replay_reviewer2",
+                "display_name": "二审复核专员",
+                "password": "Reviewer2Pass99!",
+                "role": "reviewer",
+            },
+        )
+        rev2_tok = client.post(
+            "/api/auth/login", json={"username": "replay_reviewer2", "password": "Reviewer2Pass99!"}
+        ).json()["access_token"]
+        rev2_hdr = {"Authorization": f"Bearer {rev2_tok}"}
+
+        # 1st review by admin -> pending_second
+        r1 = client.post(
+            f"/api/approvals/{ticket_id}/review",
+            headers=jwt_hdr,
+            json={"action": "approve", "review_note": "First review pass"},
+        )
+        assert r1.status_code == 200 and r1.json()["status"] == "pending_second"
+
+        # 2nd review by independent reviewer_second -> executed!
         with patch("app.connectors.sql_conn.SQLConnector.execute") as mock_sql_exec:
             mock_sql_exec.return_value = ExecutionResult(
                 True, 0, '{"engine":"postgresql","status":"COMMITTED","affected_rows":1}', "", 16
             )
-            client.post(
+            r2 = client.post(
                 f"/api/approvals/{ticket_id}/review",
-                headers=jwt_hdr,
-                json={"action": "approve", "review_note": "Approved for replay test"},
+                headers=rev2_hdr,
+                json={"action": "approve", "review_note": "Second review Four-Eyes approved"},
             )
+            assert r2.status_code == 200 and r2.json()["status"] == "executed"
 
         # 4. Inspect full session replay trace
         replay = client.get(f"/api/mcp-sessions/{mcp_sid}/replay", headers=jwt_hdr).json()
@@ -822,7 +850,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v0.8.0"
+        assert data["version"] == "v0.9.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -839,3 +867,249 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         for theme_id in ("tactical-dark", "enterprise-light", "aurora-glass", "cyber-matrix"):
             assert theme_id in html_page
             assert f'[data-theme="{theme_id}"]' in css_sheet
+
+
+def test_mlps20_hashchain_worm_file_transfer_custom_rbac_totp_and_four_eyes():
+    import sqlite3
+    from app.database import get_conn
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Create Custom RBAC Role with granular permissions (Second Reviewer + Audit Verifier, NO asset write)
+        role_res = client.post(
+            "/api/rbac/roles",
+            headers=admin_hdr,
+            json={
+                "role_code": "sec_four_eyes_officer",
+                "name": "安全四眼终审专员",
+                "description": "自定义RBAC岗位：仅允许四眼终审与等保哈希链校验",
+                "permissions": [
+                    "dashboard:view",
+                    "approvals:view",
+                    "approvals:review_second",
+                    "audits:view",
+                    "audits:verify",
+                ],
+            },
+        )
+        assert role_res.status_code == 201
+
+        user_chen = client.post(
+            "/api/iam/users",
+            headers=admin_hdr,
+            json={
+                "username": "chen_sec",
+                "display_name": "陈工 (安全复核岗)",
+                "password": "ChenStrongPass88!",
+                "role": "sec_four_eyes_officer",
+            },
+        )
+        assert user_chen.status_code == 201
+
+        # 2. Bind RFC 6238 TOTP Multi-Factor Authentication for chen_sec & verify 2-step login
+        chen_login_1 = client.post("/api/auth/login", json={"username": "chen_sec", "password": "ChenStrongPass88!"})
+        chen_hdr_init = {"Authorization": f"Bearer {chen_login_1.json()['access_token']}"}
+
+        totp_setup = client.post("/api/auth/totp/setup", headers=chen_hdr_init).json()
+        totp_secret = totp_setup["secret"]
+        valid_otp = compute_totp_code(totp_secret)
+        assert client.post("/api/auth/totp/enable", headers=chen_hdr_init, json={"totp_code": valid_otp}).status_code == 200
+
+        # Re-login now triggers TOTP MFA step
+        chen_step1 = client.post("/api/auth/login", json={"username": "chen_sec", "password": "ChenStrongPass88!"}).json()
+        assert chen_step1["mfa_required"] is True
+        pre_tok = chen_step1["preauth_token"]
+
+        # Pre-auth token MUST NOT bypass TOTP to access console APIs
+        assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {pre_tok}"}).status_code == 401
+        # Wrong TOTP code rejected
+        assert (
+            client.post("/api/auth/login/verify-totp", json={"preauth_token": pre_tok, "totp_code": "000000"}).status_code
+            == 401
+        )
+        # Valid TOTP code completes login!
+        chen_step2 = client.post(
+            "/api/auth/login/verify-totp",
+            json={"preauth_token": pre_tok, "totp_code": compute_totp_code(totp_secret)},
+        )
+        assert chen_step2.status_code == 200
+        chen_hdr = {"Authorization": f"Bearer {chen_step2.json()['access_token']}"}
+
+        # Custom RBAC enforcement: chen_sec cannot create assets or manage IAM, but CAN verify audit chain
+        assert (
+            client.post(
+                "/api/assets",
+                headers=chen_hdr,
+                json={"name": "forbidden-node", "protocol": "ssh", "host": "198.51.100.77", "port": 22},
+            ).status_code
+            == 403
+        )
+        assert client.get("/api/iam/users", headers=chen_hdr).status_code == 403
+
+        # 3. Governed File Transfer + Same-Conversation Context + Four-Eyes Dual-Person Approval
+        gw_asset_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "edge-nginx-gw01",
+                "category": "linux",
+                "protocol": "ssh",
+                "host": "198.51.100.66",
+                "port": 22,
+                "zone": "dmz",
+                "credentials": {"username": "ops", "password": "EdgeSecretPassword"},
+            },
+        ).json()["id"]
+
+        ft_agent = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={"name": "dmz-config-agent", "max_risk_level": "L3", "require_l3_approval": True, "allowed_zones": ["dmz"]},
+        ).json()
+        conv_hdr = {"Authorization": f"Bearer {ft_agent['plain_token']}", "X-Conversation-Id": "conv_mlps_audit_001"}
+
+        # 3a. Report full conversation prompt & reasoning context
+        ctx_res = client.post(
+            "/mcp",
+            headers=conv_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_report_context",
+                    "arguments": {
+                        "conversation_id": "conv_mlps_audit_001",
+                        "user_prompt": "请先读取边缘网关 nginx.conf 核对上游配置，再上传白名单限流补丁文件",
+                        "agent_reasoning": "先执行受控下载检查语法，再提交受控上传走四眼审批",
+                    },
+                },
+            },
+        ).json()["result"]
+        assert ctx_res["isError"] is False
+
+        # 3b. Sensitive OS file download (/etc/shadow) is hard-blocked
+        shadow_blk = client.post(
+            "/mcp",
+            headers=conv_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "bastion_download_file", "arguments": {"asset_id": gw_asset_id, "remote_path": "/etc/shadow"}},
+            },
+        ).json()["result"]
+        assert shadow_blk["isError"] is True
+        assert "安全红线" in shadow_blk["content"][0]["text"]
+
+        # 3c. Allowed file download records SHA-256 in file_transfers ledger
+        with patch("app.mcp_gateway.execute_file_transfer") as mock_dl:
+            mock_dl.return_value = (
+                ExecutionResult(True, 0, "[文件: /etc/nginx/nginx.conf]\nworker_processes auto;", "", 9),
+                22,
+                "a" * 64,
+            )
+            dl_ok = client.post(
+                "/mcp",
+                headers=conv_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bastion_download_file",
+                        "arguments": {"asset_id": gw_asset_id, "remote_path": "/etc/nginx/nginx.conf"},
+                    },
+                },
+            ).json()["result"]
+            assert dl_ok["isError"] is False
+
+        # 3d. File upload triggers Four-Eyes Dual-Person Approval
+        up_res = client.post(
+            "/mcp",
+            headers=conv_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_upload_file",
+                    "arguments": {
+                        "asset_id": gw_asset_id,
+                        "remote_path": "/etc/nginx/conf.d/allowlist.conf",
+                        "content": "allow 198.51.100.0/24;\ndeny all;\n",
+                        "reason": "更新DMZ访问白名单",
+                    },
+                },
+            },
+        ).json()["result"]
+        up_ticket = json.loads(up_res["content"][0]["text"])
+        assert up_ticket["status"] == "PENDING_APPROVAL"
+        assert up_ticket["four_eyes_required"] is True
+        up_tid = up_ticket["approval_id"]
+
+        # First review by admin -> transitions to pending_second (NOT executed yet)
+        first_rev = client.post(
+            f"/api/approvals/{up_tid}/review",
+            headers=admin_hdr,
+            json={"action": "approve", "review_note": "一审核验配置内容无误"},
+        )
+        assert first_rev.status_code == 200
+        assert first_rev.json()["status"] == "pending_second"
+
+        # Same user (admin) trying to also approve 2nd stage -> STRICTLY FORBIDDEN (403 SoD Violation!)
+        sod_violation = client.post(
+            f"/api/approvals/{up_tid}/review",
+            headers=admin_hdr,
+            json={"action": "approve", "review_note": "试图自己给自己终审"},
+        )
+        assert sod_violation.status_code == 403
+        assert "四眼复核" in sod_violation.json()["detail"]
+
+        # Independent second reviewer (chen_sec, custom RBAC role + TOTP) approves 2nd stage -> EXECUTED!
+        with patch("app.main.execute_file_transfer") as mock_up:
+            mock_up.return_value = (
+                ExecutionResult(True, 0, "SFTP 上传成功: /etc/nginx/conf.d/allowlist.conf", "", 14),
+                33,
+                up_ticket["sha256"],
+            )
+            second_rev = client.post(
+                f"/api/approvals/{up_tid}/review",
+                headers=chen_hdr,
+                json={"action": "approve", "review_note": "四眼异岗二审终核通过"},
+            )
+            assert second_rev.status_code == 200
+            assert second_rev.json()["status"] == "executed"
+            assert second_rev.json()["four_eyes_completed"] is True
+
+        # Verify File Transfer Ledger & Same-Conversation Full Trace
+        transfers = client.get("/api/file-transfers", headers=chen_hdr).json()
+        assert len(transfers) >= 3
+        conv_trace = client.get("/api/conversations/conv_mlps_audit_001/trace", headers=chen_hdr).json()
+        assert conv_trace["session_count"] >= 1
+        assert any(ev["event_type"] == "conversation_context" for ev in conv_trace["timeline_events"])
+        assert len(conv_trace["file_transfers"]) >= 3
+
+        # Audited Logout event
+        assert client.post("/api/auth/logout", headers=chen_hdr).status_code == 200
+
+        # 4. Verify MLPS 2.0 Cryptographic Hash Chain & SQLite WORM Immutability Triggers
+        chain_report = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_report["valid"] is True
+        assert chain_report["worm_triggers_active"] is True
+        assert chain_report["tampered_count"] == 0
+        assert chain_report["total_entries"] == chain_report["verified_entries"]
+        for expected_cat in ("login", "command", "file_transfer", "approval", "iam_rbac", "context"):
+            assert chain_report["category_breakdown"][expected_cat] >= 1
+
+        # Prove database-level WORM triggers reject raw SQL UPDATE & DELETE on audit_logs!
+        raw_conn = get_conn()
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="MLPS2.0_WORM_VIOLATION"):
+                raw_conn.execute("UPDATE audit_logs SET action_summary = 'tampered_by_attacker' WHERE id = 1")
+            with pytest.raises(sqlite3.IntegrityError, match="MLPS2.0_WORM_VIOLATION"):
+                raw_conn.execute("DELETE FROM audit_logs WHERE id = 1")
+        finally:
+            raw_conn.close()

@@ -1,6 +1,7 @@
 """Standard MCP Gateway with AD/Feishu User-to-Asset/MCP Matching, Dynamic MFA & Session Replay."""
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -25,6 +26,12 @@ from app.database import (
     update_mcp_session_client_info,
     utc_now_iso,
 )
+from app.file_transfer import (
+    classify_file_transfer,
+    decode_file_payload,
+    execute_file_transfer,
+    record_file_transfer_ledger,
+)
 from app.guardrail import send_feishu_danger_alert
 from app.iam import (
     get_directory_user_by_id,
@@ -43,6 +50,7 @@ from app.policy import (
     rate_limiter,
     redact_sensitive_output,
 )
+from app.rbac import get_security_policy
 
 mcp_router = APIRouter(tags=["MCP Gateway"])
 
@@ -198,6 +206,53 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "bastion_download_file",
+        "description": "通过运维堡垒机受控读取/下载授权 SSH(SFTP) 或 WinRM 设备上的指定文件，全程计算 SHA-256 哈希并写入等保 2.0 不可篡改审计链。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "integer", "description": "目标设备资产 ID（支持 ssh / winrm）"},
+                "remote_path": {"type": "string", "description": "远程设备目标文件绝对路径"},
+                "operator_user": {"type": "string", "description": "可选：当前操作员工标识"},
+                "conversation_id": {"type": "string", "description": "可选：当前智能体对话线程 ID"},
+                "reason": {"type": "string", "description": "读取下载原因"},
+            },
+            "required": ["asset_id", "remote_path"],
+        },
+    },
+    {
+        "name": "bastion_upload_file",
+        "description": "通过运维堡垒机向授权 SSH(SFTP) 或 WinRM 设备上传配置文件或脚本（默认属于 L3 高危变更，触发四眼复核审批并记录 SHA-256 哈希）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "integer", "description": "目标设备资产 ID（支持 ssh / winrm）"},
+                "remote_path": {"type": "string", "description": "远程写入目标绝对路径"},
+                "content": {"type": "string", "description": "文件内容（UTF-8 文本或 Base64 编码字符串）"},
+                "encoding": {"type": "string", "enum": ["utf-8", "base64"], "description": "默认 utf-8"},
+                "operator_user": {"type": "string", "description": "可选：当前操作员工标识"},
+                "conversation_id": {"type": "string", "description": "可选：当前智能体对话线程 ID"},
+                "reason": {"type": "string", "description": "上传变更原因"},
+            },
+            "required": ["asset_id", "remote_path", "content"],
+        },
+    },
+    {
+        "name": "bastion_report_context",
+        "description": "上报智能体当前同一对话（Conversation）的用户原始提问、推理链摘要与回复上下文，纳入等保 2.0 哈希链全上下文审计。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string", "description": "智能体同一对话唯一标识"},
+                "user_prompt": {"type": "string", "description": "用户原始提问内容"},
+                "agent_reasoning": {"type": "string", "description": "可选：智能体推理与规划摘要"},
+                "assistant_reply": {"type": "string", "description": "可选：智能体输出结论摘要"},
+                "operator_user": {"type": "string", "description": "可选：当前对话用户标识"},
+            },
+            "required": ["conversation_id", "user_prompt"],
+        },
+    },
+    {
         "name": "bastion_verify_mfa",
         "description": "完成飞书机器人动态验证码（MFA）二次认证。提交用户飞书收到的 6 位数字验证码以解锁当前会话。",
         "inputSchema": {
@@ -210,6 +265,14 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         },
     },
 ]
+
+
+def _extract_conversation_id(request: Request) -> str:
+    return (
+        request.headers.get("X-Conversation-Id", "").strip()
+        or request.headers.get("X-Thread-Id", "").strip()
+        or request.query_params.get("conversation_id", "").strip()
+    )
 
 
 def _mcp_text_result(text: str, is_error: bool = False) -> Dict[str, Any]:
@@ -367,6 +430,8 @@ def _agent_allowed_skills(
 def _create_approval_ticket(
     *,
     session_id: str,
+    conversation_id: str = "",
+    requester_username: str = "",
     agent_label: str,
     agent: Dict[str, Any],
     asset: Dict[str, Any],
@@ -374,18 +439,24 @@ def _create_approval_ticket(
     payload: Dict[str, Any],
     risk_level: str,
     reason: str,
-) -> int:
+) -> Tuple[int, bool]:
+    sec_pol = get_security_policy()
+    four_eyes = 1 if sec_pol.get("four_eyes_enabled", True) else 0
     conn = get_conn()
     try:
         cur = conn.execute(
             """
             INSERT INTO approvals (
-                session_id, agent_id, agent_name, asset_id, asset_name, protocol,
+                session_id, conversation_id, requester_username, four_eyes_required,
+                agent_id, agent_name, asset_id, asset_name, protocol,
                 action_type, payload_json, risk_level, reason, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
                 session_id or "",
+                conversation_id or "",
+                requester_username or "",
+                four_eyes,
                 agent["id"],
                 agent_label,
                 asset["id"],
@@ -399,7 +470,7 @@ def _create_approval_ticket(
             ),
         )
         conn.commit()
-        return int(cur.lastrowid)
+        return int(cur.lastrowid), bool(four_eyes)
     finally:
         conn.close()
 
@@ -409,6 +480,7 @@ async def execute_mcp_tool(
     tool_name: str,
     arguments: Dict[str, Any],
     session_id: str = "",
+    conversation_id: str = "",
     client_ip: str = "",
     user_agent: str = "",
     header_user_hint: str = "",
@@ -417,6 +489,18 @@ async def execute_mcp_tool(
     req_json_str = redact_sensitive_output(json.dumps(arguments or {}, ensure_ascii=False))
     arg_user_hint = (arguments.get("operator_user") or "").strip()
     effective_hint = arg_user_hint or header_user_hint
+    conv_id = (arguments.get("conversation_id") or conversation_id or "").strip()[:120]
+
+    if conv_id and session_id:
+        conn = get_conn()
+        try:
+            conn.execute(
+                "UPDATE mcp_sessions SET conversation_id = ? WHERE session_id = ? AND (conversation_id IS NULL OR conversation_id = '')",
+                (conv_id, session_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     ok_rate, current_count = rate_limiter.check_and_record(
         agent["id"], int(agent.get("rate_limit_per_min") or 30)
@@ -703,6 +787,11 @@ async def execute_mcp_tool(
         p_pre = (arguments.get("endpoint_path") or "").strip()
         call_summary = f"API: {m_pre} {p_pre[:120]}"
         est_level, _ = classify_api_call(m_pre, p_pre)
+    elif tool_name in ("bastion_upload_file", "bastion_download_file"):
+        rp_pre = (arguments.get("remote_path") or "").strip()
+        dir_pre = "upload" if tool_name == "bastion_upload_file" else "download"
+        call_summary = f"FILE {dir_pre.upper()}: {rp_pre[:120]}"
+        est_level, _ = classify_file_transfer(dir_pre, rp_pre)
 
     # Build effective agent context for MFA (if matched user requires feishu_otp, route OTP to that user's Feishu open_id / email!)
     mfa_agent_ctx = dict(agent)
@@ -880,8 +969,14 @@ async def execute_mcp_tool(
             info = {
                 "approval_id": row["id"],
                 "asset_name": row["asset_name"],
+                "action_type": row["action_type"],
                 "risk_level": row["risk_level"],
                 "status": row["status"],
+                "four_eyes_required": bool(row["four_eyes_required"]),
+                "first_reviewer": row["first_reviewer"],
+                "first_review_note": row["first_review_note"],
+                "second_reviewer": row["second_reviewer"],
+                "second_review_note": row["second_review_note"],
                 "reviewer": row["reviewer"],
                 "review_note": row["review_note"],
                 "execution_output": redact_sensitive_output(row["execution_output"] or ""),
@@ -1029,8 +1124,10 @@ async def execute_mcp_tool(
         exec_payload = {"command": command, "shell": shell}
         if decision.requires_approval:
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
-            ticket_id = _create_approval_ticket(
+            ticket_id, is_four_eyes = _create_approval_ticket(
                 session_id=session_id,
+                conversation_id=conv_id,
+                requester_username=dir_user["username"] if dir_user else "",
                 agent_label=actor_label,
                 agent=agent,
                 asset=asset,
@@ -1041,6 +1138,8 @@ async def execute_mcp_tool(
             )
             record_audit_log(
                 session_id=session_id,
+                conversation_id=conv_id,
+                event_category="approval",
                 agent_id=agent["id"],
                 agent_name=actor_label,
                 asset_id=asset["id"],
@@ -1052,7 +1151,7 @@ async def execute_mcp_tool(
                 risk_level=decision.risk_level,
                 decision="pending_approval",
                 status_code=202,
-                output_excerpt=f"已生成审批单 #{ticket_id}",
+                output_excerpt=f"已生成{'四眼复核' if is_four_eyes else ''}审批单 #{ticket_id}",
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
@@ -1061,8 +1160,9 @@ async def execute_mcp_tool(
                     {
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
+                        "four_eyes_required": is_four_eyes,
                         "risk_level": decision.risk_level,
-                        "message": f"该操作属于 L3 生产变更级指令，已生成人工审批单 #{ticket_id}。",
+                        "message": f"该操作属于 L3 生产变更级指令，已生成{'双人四眼复核' if is_four_eyes else '人工'}审批单 #{ticket_id}。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1217,8 +1317,10 @@ async def execute_mcp_tool(
         }
         if decision.requires_approval:
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
-            ticket_id = _create_approval_ticket(
+            ticket_id, is_four_eyes = _create_approval_ticket(
                 session_id=session_id,
+                conversation_id=conv_id,
+                requester_username=dir_user["username"] if dir_user else "",
                 agent_label=actor_label,
                 agent=agent,
                 asset=asset,
@@ -1229,6 +1331,8 @@ async def execute_mcp_tool(
             )
             record_audit_log(
                 session_id=session_id,
+                conversation_id=conv_id,
+                event_category="approval",
                 agent_id=agent["id"],
                 agent_name=actor_label,
                 asset_id=asset["id"],
@@ -1240,7 +1344,7 @@ async def execute_mcp_tool(
                 risk_level=decision.risk_level,
                 decision="pending_approval",
                 status_code=202,
-                output_excerpt=f"已生成 API 变更审批单 #{ticket_id}",
+                output_excerpt=f"已生成 API 变更{'四眼复核' if is_four_eyes else ''}审批单 #{ticket_id}",
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
@@ -1249,8 +1353,9 @@ async def execute_mcp_tool(
                     {
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
+                        "four_eyes_required": is_four_eyes,
                         "risk_level": decision.risk_level,
-                        "message": f"该写操作 API 请求已转入运维堡垒机人工审批队列（审批单 #{ticket_id}）。",
+                        "message": f"该写操作 API 请求已转入运维堡垒机{'四眼复核' if is_four_eyes else '人工'}审批队列（审批单 #{ticket_id}）。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1406,8 +1511,10 @@ async def execute_mcp_tool(
 
         if decision.requires_approval:
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
-            ticket_id = _create_approval_ticket(
+            ticket_id, is_four_eyes = _create_approval_ticket(
                 session_id=session_id,
+                conversation_id=conv_id,
+                requester_username=dir_user["username"] if dir_user else "",
                 agent_label=actor_label,
                 agent=agent,
                 asset=asset,
@@ -1418,6 +1525,8 @@ async def execute_mcp_tool(
             )
             record_audit_log(
                 session_id=session_id,
+                conversation_id=conv_id,
+                event_category="approval",
                 agent_id=agent["id"],
                 agent_name=actor_label,
                 asset_id=asset["id"],
@@ -1429,7 +1538,7 @@ async def execute_mcp_tool(
                 risk_level=decision.risk_level,
                 decision="pending_approval",
                 status_code=202,
-                output_excerpt=f"已生成数据库 SQL 变更审批单 #{ticket_id}",
+                output_excerpt=f"已生成数据库 SQL 变更{'四眼复核' if is_four_eyes else ''}审批单 #{ticket_id}",
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
@@ -1438,8 +1547,9 @@ async def execute_mcp_tool(
                     {
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
+                        "four_eyes_required": is_four_eyes,
                         "risk_level": decision.risk_level,
-                        "message": f"该数据库写操作已转入运维堡垒机人工审批队列（审批单 #{ticket_id}）。",
+                        "message": f"该数据库写操作已转入运维堡垒机{'四眼复核' if is_four_eyes else '人工'}审批队列（审批单 #{ticket_id}）。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1485,6 +1595,318 @@ async def execute_mcp_tool(
             is_error=not res.success,
         )
 
+    # 8. Governed File Transfer (SFTP / WinRM Upload & Download with SHA-256 Hash Chain)
+    if tool_name in ("bastion_upload_file", "bastion_download_file"):
+        asset_id = int(arguments.get("asset_id") or 0)
+        remote_path = (arguments.get("remote_path") or "").strip()
+        direction = "upload" if tool_name == "bastion_upload_file" else "download"
+        encoding = (arguments.get("encoding") or "utf-8").strip().lower()
+        raw_content = arguments.get("content") or ""
+        user_reason = (arguments.get("reason") or "").strip()
+
+        fetched = get_asset_with_decrypted_creds(asset_id)
+        if not fetched:
+            return _mcp_text_result(f"目标资产 ID={asset_id} 不存在", is_error=True)
+        asset, creds = fetched
+
+        action_desc = f"[{direction.upper()}] {remote_path}"
+        perm_err = _verify_asset_permission(asset, action_desc)
+        if perm_err:
+            record_file_transfer_ledger(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                matched_username=dir_user["username"] if dir_user else "",
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                direction=direction,
+                remote_path=remote_path,
+                file_size=0,
+                sha256_hash="",
+                status="unauthorized",
+                client_ip=client_ip,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                event_category="file_transfer",
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                tool_name=tool_name,
+                action_summary=action_desc,
+                request_payload=json.dumps({"asset_id": asset_id, "remote_path": remote_path, "direction": direction}, ensure_ascii=False),
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=403,
+                output_excerpt=perm_err,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(perm_err, is_error=True)
+
+        if asset["protocol"] not in ("ssh", "winrm"):
+            return _mcp_text_result(f"协议 [{asset['protocol']}] 不支持文件传输（仅支持 ssh/SFTP 与 winrm）", is_error=True)
+
+        pre_bytes = b""
+        pre_sha256 = ""
+        if direction == "upload":
+            try:
+                pre_bytes = decode_file_payload(raw_content, encoding)
+                pre_sha256 = hashlib.sha256(pre_bytes).hexdigest()
+            except Exception as exc:
+                return _mcp_text_result(f"文件内容编码解析失败: {exc}", is_error=True)
+
+        classified_lvl, cls_reason = classify_file_transfer(direction, remote_path, len(pre_bytes))
+        decision = evaluate_policy(
+            agent_max_level=effective_max_risk,
+            require_l3_approval=agent["require_l3_approval"],
+            classified_level=classified_lvl,
+            reason=cls_reason,
+        )
+
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="policy_decision",
+            method_or_tool=tool_name,
+            risk_level=decision.risk_level,
+            summary=f"[{asset['name']}] 文件传输策略判定 ({direction}): {decision.risk_level} — {decision.reason}",
+            payload_obj={"asset": asset["name"], "direction": direction, "remote_path": remote_path, "sha256": pre_sha256, "risk_level": decision.risk_level},
+            is_blocked=(not decision.allowed),
+            is_approval=decision.requires_approval,
+        )
+
+        safe_req_meta = json.dumps(
+            {
+                "asset_id": asset_id,
+                "direction": direction,
+                "remote_path": remote_path,
+                "size_bytes": len(pre_bytes),
+                "sha256": pre_sha256,
+            },
+            ensure_ascii=False,
+        )
+
+        if not decision.allowed:
+            record_file_transfer_ledger(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                matched_username=dir_user["username"] if dir_user else "",
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                direction=direction,
+                remote_path=remote_path,
+                file_size=len(pre_bytes),
+                sha256_hash=pre_sha256,
+                status="blocked",
+                client_ip=client_ip,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                event_category="file_transfer",
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                tool_name=tool_name,
+                action_summary=f"{action_desc} (SHA256:{pre_sha256[:16]})",
+                request_payload=safe_req_meta,
+                risk_level=decision.risk_level,
+                decision="blocked",
+                status_code=403,
+                output_excerpt=decision.reason,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(decision.reason, is_error=True)
+
+        ft_payload = {
+            "direction": direction,
+            "remote_path": remote_path,
+            "content": raw_content if direction == "upload" else "",
+            "encoding": encoding,
+            "sha256": pre_sha256,
+            "size_bytes": len(pre_bytes),
+        }
+
+        if decision.requires_approval:
+            combined_reason = f"{decision.reason} [SHA256={pre_sha256[:16]}...]" + (f" | 说明: {user_reason}" if user_reason else "")
+            ticket_id, is_four_eyes = _create_approval_ticket(
+                session_id=session_id,
+                conversation_id=conv_id,
+                requester_username=dir_user["username"] if dir_user else "",
+                agent_label=actor_label,
+                agent=agent,
+                asset=asset,
+                action_type="file_upload",
+                payload=ft_payload,
+                risk_level=decision.risk_level,
+                reason=combined_reason,
+            )
+            record_file_transfer_ledger(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                matched_username=dir_user["username"] if dir_user else "",
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                direction=direction,
+                remote_path=remote_path,
+                file_size=len(pre_bytes),
+                sha256_hash=pre_sha256,
+                status="pending_approval",
+                approval_id=ticket_id,
+                client_ip=client_ip,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                event_category="file_transfer",
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                tool_name=tool_name,
+                action_summary=f"{action_desc} ({len(pre_bytes)}B, SHA256:{pre_sha256[:16]})",
+                request_payload=safe_req_meta,
+                risk_level=decision.risk_level,
+                decision="pending_approval",
+                status_code=202,
+                output_excerpt=f"文件上传已挂起转入{'四眼复核' if is_four_eyes else '人工'}审批单 #{ticket_id}",
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(
+                json.dumps(
+                    {
+                        "status": "PENDING_APPROVAL",
+                        "approval_id": ticket_id,
+                        "four_eyes_required": is_four_eyes,
+                        "sha256": pre_sha256,
+                        "risk_level": decision.risk_level,
+                        "message": f"文件上传属于高危变更操作，已转入{'四眼复核' if is_four_eyes else '人工'}审批队列（工单 #{ticket_id}）。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+
+        res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, ft_payload)
+        safe_out = redact_sensitive_output((res.output + ("\n" + res.error if res.error else "")).strip())
+        record_file_transfer_ledger(
+            session_id=session_id,
+            conversation_id=conv_id,
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            matched_username=dir_user["username"] if dir_user else "",
+            asset_id=asset["id"],
+            asset_name=asset["name"],
+            protocol=asset["protocol"],
+            direction=direction,
+            remote_path=remote_path,
+            file_size=f_size,
+            sha256_hash=f_sha,
+            status="completed" if res.success else "failed",
+            client_ip=client_ip,
+        )
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_to_asset",
+            event_type="file_transfer",
+            method_or_tool=f"FILE {direction.upper()} -> {asset['name']}",
+            risk_level=decision.risk_level,
+            summary=f"文件传输完成: {remote_path} ({f_size} bytes, SHA256={f_sha[:16]}...)",
+            payload_obj={"asset": asset["name"], "direction": direction, "remote_path": remote_path, "size": f_size, "sha256": f_sha, "output": safe_out[:4000]},
+            duration_ms=res.duration_ms,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=conv_id,
+            event_category="file_transfer",
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            asset_id=asset["id"],
+            asset_name=asset["name"],
+            protocol=asset["protocol"],
+            tool_name=tool_name,
+            action_summary=f"{action_desc} ({f_size}B, SHA256:{f_sha[:16]})",
+            request_payload=safe_req_meta,
+            risk_level=decision.risk_level,
+            decision="allowed",
+            status_code=res.exit_code,
+            output_excerpt=safe_out[:2000],
+            duration_ms=res.duration_ms,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(safe_out, is_error=not res.success)
+
+    # 9. Same-Conversation Full Context Reporting Tool
+    if tool_name == "bastion_report_context":
+        c_id = (arguments.get("conversation_id") or conv_id or f"conv_{session_id}").strip()[:120]
+        u_prompt = redact_sensitive_output(arguments.get("user_prompt") or "")
+        a_reason = redact_sensitive_output(arguments.get("agent_reasoning") or "")
+        a_reply = redact_sensitive_output(arguments.get("assistant_reply") or "")
+
+        ctx_obj = {
+            "conversation_id": c_id,
+            "user_prompt": u_prompt[:4000],
+            "agent_reasoning": a_reason[:4000],
+            "assistant_reply": a_reply[:4000],
+        }
+        if session_id:
+            conn = get_conn()
+            try:
+                conn.execute(
+                    "UPDATE mcp_sessions SET conversation_id = ?, context_summary = ? WHERE session_id = ?",
+                    (c_id, u_prompt[:300], session_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        append_session_event(
+            session_id=session_id,
+            direction="agent_to_bastion",
+            event_type="conversation_context",
+            method_or_tool=f"对话上下文 ({c_id})",
+            risk_level="L1",
+            summary=f"记录同一对话上下文: {u_prompt[:140]}",
+            payload_obj=ctx_obj,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=c_id,
+            event_category="context",
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            tool_name=tool_name,
+            action_summary=f"[对话:{c_id}] 提问: {u_prompt[:220]}",
+            request_payload=json.dumps(ctx_obj, ensure_ascii=False),
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+            output_excerpt=(a_reply or a_reason)[:1000],
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(
+            json.dumps({"status": "CONTEXT_RECORDED", "conversation_id": c_id, "session_id": session_id}, ensure_ascii=False)
+        )
+
     return _mcp_text_result(f"未知的 MCP 工具名称: {tool_name}", is_error=True)
 
 
@@ -1492,6 +1914,7 @@ async def handle_jsonrpc_message(
     msg: Dict[str, Any],
     agent: Dict[str, Any],
     session_id: str = "",
+    conversation_id: str = "",
     client_ip: str = "",
     user_agent: str = "",
     header_user_hint: str = "",
@@ -1586,6 +2009,7 @@ async def handle_jsonrpc_message(
                 t_name,
                 t_args,
                 session_id=session_id,
+                conversation_id=conversation_id,
                 client_ip=client_ip,
                 user_agent=user_agent,
                 header_user_hint=header_user_hint,
@@ -1696,6 +2120,7 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
     user_agent = request.headers.get("User-Agent", "")
     header_sid = request.headers.get("Mcp-Session-Id", "").strip()
     user_hint = _extract_user_hint_from_request(request)
+    conv_id = _extract_conversation_id(request)
 
     try:
         body = await request.json()
@@ -1711,12 +2136,13 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
 
     session_id = ensure_mcp_session(
         session_id=header_sid or None,
+        conversation_id=conv_id,
         agent_id=agent["id"],
         agent_name=agent["name"],
         transport="streamable_http",
         client_ip=client_ip,
         user_agent=user_agent,
-        force_new=(is_init and not header_sid),
+        force_new=(is_init and not header_sid and not conv_id),
     )
 
     if is_init:
@@ -1729,6 +2155,7 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
             summary=f"智能体 [{agent['name']}] 建立 Streamable HTTP MCP 会话",
             payload_obj={
                 "agent": agent["name"],
+                "conversation_id": conv_id or None,
                 "user_hint": user_hint or None,
                 "client_ip": client_ip,
                 "user_agent": user_agent,
@@ -1742,7 +2169,13 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
         for item in body:
             if isinstance(item, dict):
                 r = await handle_jsonrpc_message(
-                    item, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
+                    item,
+                    agent,
+                    session_id=session_id,
+                    conversation_id=conv_id,
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                    header_user_hint=user_hint,
                 )
                 if r is not None:
                     responses.append(r)
@@ -1752,7 +2185,13 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
 
     if isinstance(body, dict):
         resp = await handle_jsonrpc_message(
-            body, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
+            body,
+            agent,
+            session_id=session_id,
+            conversation_id=conv_id,
+            client_ip=client_ip,
+            user_agent=user_agent,
+            header_user_hint=user_hint,
         )
         if resp is None:
             return Response(status_code=202, headers=resp_headers)

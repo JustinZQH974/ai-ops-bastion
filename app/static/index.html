@@ -50,8 +50,23 @@
         <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">登录堡垒机管控台</button>
       </form>
 
+      <form id="totp-login-form" class="hidden">
+        <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--primary);">
+          第一阶段密码核验已通过。请输入您身份验证器 App（Google / Microsoft / 飞书验证器）上的 <strong>6 位动态口令</strong>：
+        </div>
+        <div class="form-group">
+          <label for="login-totp-code">6 位 TOTP 双因子动态口令</label>
+          <input type="text" id="login-totp-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
+        </div>
+        <div id="totp-login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-secondary" style="flex:1;" onclick="cancelTotpLogin()">返回重输</button>
+          <button type="submit" class="btn btn-primary" style="flex:2;">完成双因子登录</button>
+        </div>
+      </form>
+
       <div class="login-arch-note">
-        架构说明：Web 管控台仅限平台自建本地管理账号登录；企业 AD 域与飞书身份源专用于「人员与资产/MCP 授权匹配」。
+        等保 2.0 架构说明：Web 管控台采用「自建 RBAC 角色 + TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份专用于「人员与资产/MCP 授权匹配」。
       </div>
     </div>
   </div>
@@ -66,7 +81,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v0.8.0</span>
+            <span id="sidebar-version" class="version-pill">v0.9.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -130,7 +145,7 @@
             <button class="nav-btn" data-tab="approvals">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-                <span>L3 人工审批中心</span>
+                <span>四眼复核审批中心</span>
               </span>
               <span id="pending-badge" class="badge-count hidden">0</span>
             </button>
@@ -139,7 +154,7 @@
             <button class="nav-btn" data-tab="replays">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                <span>MCP 对接审计回放</span>
+                <span>MCP 对接与对话回放</span>
               </span>
             </button>
           </li>
@@ -147,7 +162,7 @@
             <button class="nav-btn" data-tab="audits">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                <span>全链路审计日志</span>
+                <span>等保2.0哈希链审计</span>
               </span>
             </button>
           </li>
@@ -155,7 +170,7 @@
             <button class="nav-btn" data-tab="iam">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                <span>平台账号与动态 MFA</span>
+                <span>RBAC角色与多因素认证</span>
               </span>
             </button>
           </li>
@@ -168,12 +183,15 @@
             <strong id="cu-name">-</strong>
             <span id="cu-role" class="pill pill-l1">admin</span>
           </div>
-          <div style="color:var(--text-muted);margin-top:3px;display:flex;justify-content:space-between;align-items:center;">
-            <span id="cu-source" class="mono">LOCAL</span>
-            <a href="javascript:void(0)" id="cu-pwd-link" onclick="openChangePasswordModal()" style="color:var(--primary);text-decoration:none;font-weight:600;">改密</a>
+          <div style="color:var(--text-muted);margin-top:4px;display:flex;justify-content:space-between;align-items:center;">
+            <span id="cu-totp-badge" class="mono">TOTP:OFF</span>
+            <span style="display:inline-flex;gap:8px;">
+              <a href="javascript:void(0)" onclick="openManageTotpModal()" style="color:var(--emerald);text-decoration:none;font-weight:600;">双因子</a>
+              <a href="javascript:void(0)" id="cu-pwd-link" onclick="openChangePasswordModal()" style="color:var(--primary);text-decoration:none;font-weight:600;">改密</a>
+            </span>
           </div>
         </div>
-        <button id="logout-btn" class="btn btn-secondary" style="width: 100%;">退出登录</button>
+        <button id="logout-btn" class="btn btn-secondary" style="width: 100%;">安全退出登录</button>
       </div>
     </aside>
 
@@ -558,7 +576,10 @@
                 </select>
               </div>
               <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;">
-                <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
+                  <button class="btn btn-secondary" onclick="openVerifyAdEmployeeModal()">核验 AD 员工凭据</button>
+                </div>
                 <div style="display:flex;gap:8px;">
                   <button class="btn btn-secondary" onclick="saveAdSettings()">保存 AD 目录配置</button>
                   <button class="btn btn-primary" onclick="syncAdDirectoryNow()">立即从 AD 同步人员</button>
@@ -749,14 +770,19 @@
           </div>
         </section>
 
-        <!-- Tab 5: Approvals -->
+        <!-- Tab 5: Four-Eyes Dual-Person Approvals -->
         <section id="tab-approvals" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>L3 高危变更带外人工审批中心</h2>
-              <p>智能体发起的配置修改、DML 数据修改与写 API 请求在此挂起，经管理员核验批准后由堡垒机直接执行</p>
+              <h2>高危操作四眼复核（双人异岗）审批中心</h2>
+              <p>涵盖命令变更、SQL 写操作、API 变更与受控文件上传；开启四眼复核后强制执行「一审初核 + 异岗二审终核」职责分离，禁止同一人兼任</p>
             </div>
-            <button class="btn btn-secondary" onclick="loadApprovals()">刷新队列</button>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <label id="four-eyes-switch-wrap" style="display:inline-flex;align-items:center;gap:7px;margin:0;cursor:pointer;color:var(--primary);font-weight:700;font-size:13px;">
+                <input type="checkbox" id="pol-four-eyes" onchange="saveFourEyesPolicyToggle()" /> 强制开启双人四眼复核
+              </label>
+              <button class="btn btn-secondary" onclick="loadApprovals()">刷新审批队列</button>
+            </div>
           </div>
           <div class="panel-box">
             <div class="table-wrap">
@@ -764,12 +790,13 @@
                 <thead>
                   <tr>
                     <th>工单号</th>
-                    <th>申请智能体</th>
-                    <th>目标资产</th>
-                    <th>待执行载荷</th>
+                    <th>申请智能体 / 匹配员工</th>
+                    <th>目标资产 / 类型</th>
+                    <th>待执行高危载荷</th>
                     <th>触发原因说明</th>
+                    <th>四眼复核轨迹（一审 / 二审）</th>
                     <th>状态</th>
-                    <th>审批操作</th>
+                    <th>复核操作</th>
                   </tr>
                 </thead>
                 <tbody id="approvals-tbody"></tbody>
@@ -778,12 +805,12 @@
           </div>
         </section>
 
-        <!-- Tab 6: MCP Session Audit Replay -->
+        <!-- Tab 6: MCP Session & Same-Conversation Context Audit Replay -->
         <section id="tab-replays" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>智能体对接 MCP 全过程审计回放</h2>
-              <p>完整录制智能体握手建连、工具发现、JSON-RPC 请求、策略引擎裁决、设备/SQL 执行与脱敏响应的每一帧时序轨迹</p>
+              <h2>智能体对接 MCP 与同一对话全上下文审计回放</h2>
+              <p>完整录制智能体同一对话（Conversation）的用户提问、推理上下文、工具调用、策略裁决、文件传输与终端脱敏回显</p>
             </div>
             <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
               <input type="text" id="replay-agent-filter" placeholder="按智能体名称筛选..." style="width: 170px;" />
@@ -804,8 +831,8 @@
               <table>
                 <thead>
                   <tr>
-                    <th>会话 ID</th>
-                    <th>接入智能体</th>
+                    <th>会话 ID / 对话线程</th>
+                    <th>接入智能体 / 匹配员工</th>
                     <th>客户端标识 / 协议</th>
                     <th>传输通道</th>
                     <th>来源 IP</th>
@@ -821,43 +848,57 @@
           </div>
         </section>
 
-        <!-- Tab 7: Full Audit Logs -->
+        <!-- Tab 7: MLPS 2.0 Hash-Chain Audit Logs & File Transfer Ledger -->
         <section id="tab-audits" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>全链路安全审计日志与报表导出</h2>
-              <p>记录每一次 MCP 接入鉴权、未授权探测、资产查询、命令/SQL/API 执行与敏感信息脱敏明细</p>
+              <h2>等保 2.0 密码学哈希链审计中心（命令 · 文件传输 · 登录全程留痕）</h2>
+              <p>基于 SHA-256 前后向哈希链 + HMAC 签名 + 数据库 WORM 防删改触发器存储，满足 GB/T 22239-2019 等保 2.0 安全审计不可篡改要求</p>
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <input type="text" id="audit-kw" placeholder="搜索命令 / SQL / 资产..." style="width: 180px;" />
-              <select id="audit-filter" onchange="loadAudits()" style="width: 165px;">
-                <option value="">全部决策状态</option>
-                <option value="allowed">已自动放行 (Allowed)</option>
-                <option value="mfa_required">飞书 MFA 待验证 (MFA)</option>
-                <option value="pending_approval">转人工审批 (Pending)</option>
-                <option value="approved_exec">审批后执行 (Approved)</option>
-                <option value="blocked">红线/越权拦截 (Blocked)</option>
-                <option value="unauthorized">鉴权失败/未授权 (Unauth)</option>
-                <option value="rate_limited">限流熔断 (RateLimited)</option>
-              </select>
-              <button class="btn btn-primary" onclick="loadAudits()">检索</button>
-              <button class="btn btn-secondary" onclick="exportAuditsCsv()">导出 CSV 报表</button>
+              <button class="btn btn-success" onclick="runVerifyAuditChain()">校验哈希链防篡改完整性</button>
+              <button class="btn btn-secondary" onclick="exportAuditsCsv()">导出等保 CSV 报表</button>
             </div>
           </div>
+
           <div class="panel-box">
+            <div class="panel-title">
+              <span>不可篡改哈希链全要素审计流水</span>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                <select id="audit-cat-filter" onchange="loadAudits()" style="width: 175px;">
+                  <option value="">全部留痕要素</option>
+                  <option value="command">命令/SQL/API操作 (command)</option>
+                  <option value="file_transfer">受控文件传输 (file_transfer)</option>
+                  <option value="login">登录与双因子认证 (login)</option>
+                  <option value="approval">四眼复核审批 (approval)</option>
+                  <option value="iam_rbac">RBAC与人员授权 (iam_rbac)</option>
+                  <option value="context">智能体对话上下文 (context)</option>
+                </select>
+                <select id="audit-filter" onchange="loadAudits()" style="width: 165px;">
+                  <option value="">全部决策状态</option>
+                  <option value="allowed">已自动放行 (Allowed)</option>
+                  <option value="mfa_required">多因素待验证 (MFA)</option>
+                  <option value="pending_approval">待四眼复核 (Pending)</option>
+                  <option value="approved_exec">四眼终审执行 (Approved)</option>
+                  <option value="blocked">红线/越权拦截 (Blocked)</option>
+                  <option value="unauthorized">鉴权失败/未授权 (Unauth)</option>
+                </select>
+                <input type="text" id="audit-kw" placeholder="搜索命令 / 文件路径 / 资产..." style="width: 185px;" />
+                <button class="btn btn-primary btn-sm" onclick="loadAudits()">检索</button>
+              </div>
+            </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>ID</th>
                     <th>时间 (UTC)</th>
-                    <th>智能体 / 来源 IP</th>
+                    <th>要素分类</th>
+                    <th>操作主体 / IP</th>
                     <th>目标资产</th>
-                    <th>MCP 工具</th>
-                    <th>动作详情</th>
-                    <th>等级</th>
-                    <th>决策结果</th>
-                    <th>耗时</th>
+                    <th>动作摘要</th>
+                    <th>等级 / 决策</th>
+                    <th>SHA-256 链指纹</th>
                     <th>审计追溯</th>
                   </tr>
                 </thead>
@@ -865,16 +906,89 @@
               </table>
             </div>
           </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>受控文件传输（SFTP / WinRM 上传下载）SHA-256 完整性台账</span>
+              <button class="btn btn-secondary btn-sm" onclick="loadFileTransfers()">刷新台账</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>时间 (UTC)</th>
+                    <th>智能体 / 匹配员工</th>
+                    <th>目标资产 (协议)</th>
+                    <th>传输方向</th>
+                    <th>远程文件路径</th>
+                    <th>文件大小</th>
+                    <th>文件 SHA-256 校验和</th>
+                    <th>状态 / 关联审批单</th>
+                  </tr>
+                </thead>
+                <tbody id="file-transfers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
-        <!-- Tab 8: Platform Self-Built Console Accounts & MCP Dynamic MFA -->
+        <!-- Tab 8: Custom RBAC Roles, Console Accounts & Multi-Factor Auth -->
         <section id="tab-iam" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>平台本地管理账号与 MCP 动态 MFA 管控中心</h2>
-              <p>管理堡垒机 Web 控制台自建本地管理员/审计员账号，以及智能体调用 MCP 时的飞书机器人动态验证码（OTP）二次认证全局开关</p>
+              <h2>RBAC 自定义角色、平台账号与多因素认证（MFA）管控中心</h2>
+              <p>支持三权分立细粒度自定义 RBAC 角色、控制台 TOTP 双因子身份鉴别，以及智能体调用层飞书机器人动态验证码二次认证</p>
             </div>
-            <button class="btn btn-primary" onclick="openCreateUserModal()">+ 新建平台本地账号</button>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-secondary" onclick="openRbacRoleModal()">+ 新建自定义 RBAC 角色</button>
+              <button class="btn btn-primary" onclick="openCreateUserModal()">+ 新建平台本地账号</button>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>RBAC 角色与细粒度权限矩阵（支持预置三权分立角色 + 企业自定义岗位角色）</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>角色编码 (Code)</th>
+                    <th>角色名称 / 职责描述</th>
+                    <th>类型</th>
+                    <th>授权权限项</th>
+                    <th>绑定账号数</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="rbac-roles-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>平台管控台本地账号列表（支持绑定自定义 RBAC 角色与 TOTP 双因子）</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>本地账号 (Username)</th>
+                    <th>显示姓名</th>
+                    <th>邮箱</th>
+                    <th>RBAC 角色</th>
+                    <th>TOTP 双因子状态</th>
+                    <th>账号状态</th>
+                    <th>最后登录 (UTC)</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="iam-users-tbody"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="panel-box">
@@ -956,30 +1070,6 @@
                 <button class="btn btn-secondary" onclick="testMfaBotPush()">发送测试验证码到飞书</button>
                 <button class="btn btn-primary" onclick="saveMfaSettingsForm()">保存 MCP MFA 配置</button>
               </div>
-            </div>
-          </div>
-
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>平台管控台本地账号列表（仅限自建账号登录 Web 控制台）</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>本地账号 (Username)</th>
-                    <th>显示姓名</th>
-                    <th>邮箱</th>
-                    <th>账号类型</th>
-                    <th>控制台角色</th>
-                    <th>状态</th>
-                    <th>最后登录 (UTC)</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="iam-users-tbody"></tbody>
-              </table>
             </div>
           </div>
         </section>

@@ -1,6 +1,7 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.8.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.9.0-blue.svg)](./README.md)
+[![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -60,6 +61,12 @@
   4. **矩阵终端 (`cyber-matrix`)**：硬核工业切角 HUD 与荧光绿矩阵网格风格。
 - **全景安全运营监控 Dashboard**：内置近 12 小时 MCP 授权放行与异常阻断双序列矢量趋势图、多协议资产占比环形图、四重纵深安全防线状态矩阵、风险等级分布条与活跃智能体排行，支持 15 秒实时遥测自动刷新与暂停控制。
 
+### 10. 等保 2.0 不可篡改哈希链审计、文件传输留痕、自定义 RBAC、TOTP 双因子与四眼复核 (`v0.9.0+`)
+- **密码学哈希链 + 数据库 WORM 防篡改存储**：每条审计日志均计算 `PrevHash -> EntryHash (SHA-256)` 链式摘要及基于主密钥的 `HMAC-SHA256` 签名，同时挂载 SQLite `BEFORE UPDATE` / `BEFORE DELETE` WORM 触发器，杜绝任何事后删改或重算伪造，内置一键在线完整性核验器（满足 **GB/T 22239-2019 等保 2.0** 安全审计要求）。
+- **全要素全程留痕 + 同对话全上下文聚合**：完整覆盖 **命令与 SQL 操作 (`command`)**、**SFTP/WinRM 受控文件上传下载及 SHA-256 校验 (`file_transfer`)**、**登录/登出/双因子验证事件 (`login`)**、**四眼审批轨迹 (`approval`)**、**权限变更 (`iam_rbac`)** 与 **智能体同一对话上下文 (`context` / `X-Conversation-Id`)**。
+- **自定义 RBAC 角色与双层多因素认证（MFA）**：内置三权分立角色（`admin` / `operator` / `reviewer` / `auditor`）并支持按 18 项细粒度权限点自由创建企业自定义角色；同时支持控制台账号 **RFC 6238 TOTP 动态口令双因子登录** 与智能体调用层 **飞书机器人动态码 + LDAP/AD 口令核验**。
+- **高危操作「四眼复核审批」（双人异岗职责分离）**：L3 级生产变更命令、SQL 写操作与文件上传默认启用双人四眼复核，强制执行「一审初核 → 异岗二审终核放行」，严禁同一账号兼任初审与终审。
+
 ---
 
 ## 快速部署（Docker Compose）
@@ -116,7 +123,10 @@ http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token&user
 | `bastion_exec_command` | L1~L3 动态判定 | 在授权 SSH / WinRM / Telnet 资产上执行受控命令（自动分级、脱敏或转审批） |
 | `bastion_exec_sql` | L1~L3 动态判定 | 在授权 MySQL / PostgreSQL / SQL Server / Oracle 数据库上执行受控 SQL |
 | `bastion_call_api` | L1~L3 动态判定 | 调用已授权的云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
-| `bastion_get_approval` | L1 | 查询已挂起的 L3 人工审批工单进度与执行回显 |
+| `bastion_download_file` | L2 | 从授权 SSH(SFTP)/WinRM 设备受控下载文件，拦截敏感系统路径并记录文件 SHA-256 |
+| `bastion_upload_file` | L3 (四眼复核) | 向授权 SSH(SFTP)/WinRM 设备上传文件，触发双人四眼复核并记录 SHA-256 |
+| `bastion_report_context` | L1 (上下文留痕) | 上报智能体同一对话（Conversation）的用户原始提问、推理链与结论上下文 |
+| `bastion_get_approval` | L1 | 查询已挂起的四眼复核审批工单进度（一审/二审签名）与执行回显 |
 | `bastion_authenticate_user` | L1 (人员绑定) | 绑定并核验当前操作员工的 AD 域或飞书身份，按员工授权解锁对应的 MCP 与设备 |
 | `bastion_verify_mfa` | L1 (认证解锁) | 提交用户飞书机器人收到的 6 位动态验证码，解锁当前智能体 MCP 授权访问窗口 |
 

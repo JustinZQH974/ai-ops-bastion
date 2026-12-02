@@ -14,7 +14,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.auth import create_user_jwt, require_admin, require_operator, require_viewer
+from app.audit_chain import verify_audit_hash_chain
+from app.auth import (
+    create_totp_preauth_jwt,
+    create_user_jwt,
+    require_admin,
+    require_operator,
+    require_perm,
+    require_viewer,
+    verify_totp_preauth_jwt,
+)
 from app.config import APP_DESCRIPTION, APP_NAME, APP_TAG, APP_VERSION
 from app.connectors import CONNECTORS, get_connector
 from app.crypto import decrypt_credentials, encrypt_credentials
@@ -30,8 +39,8 @@ from app.database import (
     serialize_asset,
     utc_now_iso,
 )
+from app.file_transfer import execute_file_transfer, record_file_transfer_ledger
 from app.iam import (
-    VALID_ROLES,
     authenticate_local_user,
     ensure_default_admin_and_providers,
     get_provider_settings,
@@ -42,6 +51,7 @@ from app.iam import (
     sync_feishu_directory_users,
     test_ad_connection,
     update_provider_settings,
+    verify_ad_employee_credentials,
     verify_user_password,
 )
 from app.guardrail import (
@@ -60,11 +70,28 @@ from app.mfa import (
     send_feishu_mfa_notification,
 )
 from app.policy import classify_api_call, classify_command, redact_sensitive_output
+from app.rbac import (
+    PERMISSION_CATALOG,
+    VALID_PERMISSION_CODES,
+    build_totp_uri,
+    decrypt_user_totp_secret,
+    encrypt_user_totp_secret,
+    ensure_default_rbac_and_policies,
+    generate_totp_secret,
+    get_security_policy,
+    has_permission,
+    list_rbac_roles,
+    role_exists,
+    save_security_policy,
+    serialize_rbac_role,
+    verify_totp_code,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    ensure_default_rbac_and_policies()
     ensure_default_admin_and_providers()
     ensure_default_mfa_provider()
     ensure_default_danger_guard()
@@ -87,6 +114,44 @@ class LoginRequest(BaseModel):
     username: str
     password: str
     auth_source: Optional[str] = "local"
+    totp_code: Optional[str] = ""
+
+
+class TotpVerifyLoginRequest(BaseModel):
+    preauth_token: str
+    totp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class TotpEnableRequest(BaseModel):
+    totp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class TotpDisableRequest(BaseModel):
+    password: str
+
+
+class RbacRoleCreateRequest(BaseModel):
+    role_code: str = Field(..., min_length=2, max_length=40, pattern="^[a-zA-Z0-9_-]+$")
+    name: str = Field(..., min_length=2, max_length=80)
+    description: str = ""
+    permissions: List[str] = Field(default_factory=list)
+
+
+class RbacRoleUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    permissions: Optional[List[str]] = None
+
+
+class SecurityPolicyRequest(BaseModel):
+    four_eyes_enabled: bool = True
+    enforce_console_totp: bool = False
+    audit_retention_days: int = Field(default=180, ge=180, le=3650)
+
+
+class AdEmployeeVerifyRequest(BaseModel):
+    username: str
+    password: str
 
 
 class DirectoryUserCreateRequest(BaseModel):
@@ -134,7 +199,7 @@ class LocalUserCreateRequest(BaseModel):
     display_name: str = ""
     email: str = ""
     password: str = Field(..., min_length=6, max_length=128)
-    role: str = Field(default="operator", pattern="^(admin|operator|auditor)$")
+    role: str = Field(default="operator", min_length=2, max_length=40)
     enabled: bool = True
 
 
@@ -142,7 +207,7 @@ class UserUpdateRequest(BaseModel):
     display_name: Optional[str] = None
     email: Optional[str] = None
     password: Optional[str] = None
-    role: Optional[str] = Field(default=None, pattern="^(admin|operator|auditor)$")
+    role: Optional[str] = Field(default=None, min_length=2, max_length=40)
     enabled: Optional[bool] = None
 
 
@@ -280,6 +345,8 @@ GRANTABLE_MCP_TOOLS = [
     {"name": "bastion_exec_command", "label": "远程命令执行 (bastion_exec_command)", "desc": "在授权 SSH / WinRM / Telnet 设备上执行命令"},
     {"name": "bastion_exec_sql", "label": "数据库 SQL 执行 (bastion_exec_sql)", "desc": "在授权 MySQL / PG / SQL Server / Oracle 上执行 SQL"},
     {"name": "bastion_call_api", "label": "云与安全 API 调用 (bastion_call_api)", "desc": "调用已授权的云平台、虚拟化或安全设备 REST API"},
+    {"name": "bastion_download_file", "label": "受控文件下载 (bastion_download_file)", "desc": "从授权 SSH(SFTP)/WinRM 设备读取文件并记录 SHA-256"},
+    {"name": "bastion_upload_file", "label": "受控文件上传 (bastion_upload_file)", "desc": "向授权设备上传文件（触发四眼复核并记录 SHA-256）"},
     {"name": "bastion_list_skills", "label": "运维 Skill 目录 (bastion_list_skills)", "desc": "查询企业内置与自定义排障 SOP 目录"},
     {"name": "bastion_get_skill", "label": "读取 Skill 正文 (bastion_get_skill)", "desc": "获取指定运维 SOP 的详细指导手册"},
 ]
@@ -287,14 +354,17 @@ GRANTABLE_MCP_TOOLS = [
 
 @app.get("/api/health")
 def health_check():
+    pol = get_security_policy()
     return {
         "status": "healthy",
         "name": APP_NAME,
         "version": APP_VERSION,
         "tag": APP_TAG,
         "protocols": list(CONNECTORS.keys()),
-        "console_auth": "local_only",
+        "console_auth": "local_rbac_with_totp_mfa",
         "directory_sources": ["ad", "feishu", "manual"],
+        "mlps_20_audit_chain": True,
+        "four_eyes_approval": pol["four_eyes_enabled"],
         "mcp_endpoints": {
             "streamable_http": "/mcp",
             "sse": "/mcp/sse",
@@ -317,6 +387,7 @@ def console_login(req: LoginRequest, request: Request):
     user, err = authenticate_local_user(req.username, req.password)
     if not user:
         record_audit_log(
+            event_category="login",
             agent_id=None,
             agent_name=f"控制台登录失败 (local:{req.username[:32]})",
             tool_name="console_login_local",
@@ -330,12 +401,119 @@ def console_login(req: LoginRequest, request: Request):
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=err)
 
+    # Check if TOTP Multi-Factor Authentication is enabled for this console user
+    if user.get("totp_enabled"):
+        inline_code = (req.totp_code or "").strip()
+        if not inline_code:
+            pre_tok = create_totp_preauth_jwt(user)
+            record_audit_log(
+                event_category="login",
+                agent_id=None,
+                agent_name=f"用户:{user['username']} (LOCAL)",
+                tool_name="console_login_mfa_challenge",
+                action_summary=f"一阶段密码校验通过，等待 TOTP 双因子动态口令验证 (角色: {user['role']})",
+                risk_level="L1",
+                decision="mfa_required",
+                status_code=202,
+                client_ip=client_ip,
+                user_agent=ua,
+            )
+            return {
+                "mfa_required": True,
+                "preauth_token": pre_tok,
+                "username": user["username"],
+                "message": "该账号已开启多因素认证（TOTP），请输入身份验证器 6 位动态口令",
+            }
+        # Verify inline TOTP code
+        conn = get_conn()
+        try:
+            u_row = conn.execute("SELECT totp_secret_enc FROM users WHERE id = ?", (user["id"],)).fetchone()
+            totp_sec = decrypt_user_totp_secret(u_row["totp_secret_enc"] if u_row else "")
+        finally:
+            conn.close()
+        if not verify_totp_code(totp_sec, inline_code):
+            record_audit_log(
+                event_category="login",
+                agent_id=None,
+                agent_name=f"用户:{user['username']} (LOCAL)",
+                tool_name="console_totp_verify",
+                action_summary="控制台登录 TOTP 双因子动态口令错误",
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=401,
+                client_ip=client_ip,
+                user_agent=ua,
+            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="TOTP 6 位动态口令验证不正确")
+
     token = create_user_jwt(user)
     record_audit_log(
+        event_category="login",
         agent_id=None,
-        agent_name=f"管理员:{user['username']} (LOCAL)",
+        agent_name=f"用户:{user['username']} (LOCAL)",
         tool_name="console_login_local",
-        action_summary=f"控制台登录成功 (角色: {user['role']}, 自建账号)",
+        action_summary=f"控制台登录成功 (角色: {user['role']}, TOTP双因子: {'已验证' if user.get('totp_enabled') else '未启用'})",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=client_ip,
+        user_agent=ua,
+    )
+    return {
+        "mfa_required": False,
+        "access_token": token,
+        "token_type": "bearer",
+        "username": user["username"],
+        "display_name": user["display_name"],
+        "auth_source": "local",
+        "role": user["role"],
+        "permissions": user.get("permissions", []),
+        "totp_enabled": user.get("totp_enabled", False),
+        "version": APP_TAG,
+    }
+
+
+@app.post("/api/auth/login/verify-totp")
+def console_verify_totp_login(req: TotpVerifyLoginRequest, request: Request):
+    client_ip = request.client.host if request.client else ""
+    ua = request.headers.get("User-Agent", "")
+    pre = verify_totp_preauth_jwt(req.preauth_token)
+    uid = pre["uid"]
+
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ? AND enabled = 1", (uid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="用户不存在或已被禁用")
+        totp_sec = decrypt_user_totp_secret(row["totp_secret_enc"])
+        if not verify_totp_code(totp_sec, req.totp_code):
+            record_audit_log(
+                event_category="login",
+                agent_id=None,
+                agent_name=f"用户:{row['username']} (LOCAL)",
+                tool_name="console_totp_verify",
+                action_summary="控制台 TOTP 双因子动态口令校验失败",
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=401,
+                client_ip=client_ip,
+                user_agent=ua,
+            )
+            raise HTTPException(status_code=401, detail="6 位动态口令验证失败或已过期")
+
+        conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (utc_now_iso(), uid))
+        conn.commit()
+        user = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone())
+    finally:
+        conn.close()
+
+    token = create_user_jwt(user)
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"用户:{user['username']} (LOCAL+TOTP)",
+        tool_name="console_totp_verify",
+        action_summary=f"控制台双因子 (密码 + TOTP) 登录成功 (角色: {user['role']})",
         risk_level="L1",
         decision="allowed",
         status_code=200,
@@ -349,8 +527,104 @@ def console_login(req: LoginRequest, request: Request):
         "display_name": user["display_name"],
         "auth_source": "local",
         "role": user["role"],
+        "permissions": user.get("permissions", []),
+        "totp_enabled": True,
         "version": APP_TAG,
     }
+
+
+@app.post("/api/auth/logout")
+def console_logout(request: Request, current_user: Dict[str, Any] = Depends(require_viewer)):
+    client_ip = request.client.host if request.client else ""
+    ua = request.headers.get("User-Agent", "")
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"用户:{current_user.get('sub')} ({current_user.get('role')})",
+        tool_name="console_logout",
+        action_summary="主动退出堡垒机 Web 管控台会话",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=client_ip,
+        user_agent=ua,
+    )
+    return {"logged_out": True}
+
+
+@app.post("/api/auth/totp/setup")
+def setup_own_totp(current_user: Dict[str, Any] = Depends(require_viewer)):
+    secret = generate_totp_secret()
+    enc = encrypt_user_totp_secret(secret)
+    uri = build_totp_uri(current_user["sub"], secret)
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE users SET totp_secret_enc = ?, totp_enabled = 0, updated_at = ? WHERE id = ?",
+            (enc, utc_now_iso(), current_user["uid"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+@app.post("/api/auth/totp/enable")
+def enable_own_totp(req: TotpEnableRequest, request: Request, current_user: Dict[str, Any] = Depends(require_viewer)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT totp_secret_enc FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
+        secret = decrypt_user_totp_secret(row["totp_secret_enc"] if row else "")
+        if not secret:
+            raise HTTPException(status_code=400, detail="请先生成 TOTP 密钥")
+        if not verify_totp_code(secret, req.totp_code):
+            raise HTTPException(status_code=400, detail="6 位动态口令校验不通过，请核对验证器时间与验证码")
+        conn.execute("UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?", (utc_now_iso(), current_user["uid"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"用户:{current_user['sub']}",
+        tool_name="console_totp_enable",
+        action_summary="绑定并启用控制台 TOTP 双因子认证",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=request.client.host if request.client else "",
+    )
+    return {"totp_enabled": True}
+
+
+@app.post("/api/auth/totp/disable")
+def disable_own_totp(req: TotpDisableRequest, request: Request, current_user: Dict[str, Any] = Depends(require_viewer)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
+        if not row or not verify_user_password(req.password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="登录密码验证不正确，无法解绑双因子认证")
+        conn.execute(
+            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', updated_at = ? WHERE id = ?",
+            (utc_now_iso(), current_user["uid"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"用户:{current_user['sub']}",
+        tool_name="console_totp_disable",
+        action_summary="解绑控制台 TOTP 双因子认证",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+        client_ip=request.client.host if request.client else "",
+    )
+    return {"totp_enabled": False}
 
 
 @app.get("/api/auth/me")
@@ -559,6 +833,7 @@ async def admin_sync_feishu_directory(admin: Dict[str, Any] = Depends(require_ad
     try:
         res = await asyncio.to_thread(sync_feishu_directory_users)
         record_audit_log(
+            event_category="iam_rbac",
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="directory_sync_feishu",
@@ -570,6 +845,176 @@ async def admin_sync_feishu_directory(admin: Dict[str, Any] = Depends(require_ad
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/directory/verify-ad")
+async def admin_verify_ad_employee(
+    req: AdEmployeeVerifyRequest,
+    admin: Dict[str, Any] = Depends(require_perm("directory:write", "iam:manage")),
+):
+    matched, err = await asyncio.to_thread(verify_ad_employee_credentials, req.username, req.password)
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"管理员:{admin.get('sub', 'admin')}",
+        tool_name="directory_verify_ad_user",
+        action_summary=f"在线核验 LDAP/AD 员工凭据 [{req.username}]: {'通过' if matched else err}",
+        risk_level="L1" if matched else "BLOCKED",
+        decision="allowed" if matched else "unauthorized",
+        status_code=200 if matched else 401,
+    )
+    if not matched:
+        raise HTTPException(status_code=400, detail=err)
+    return {"verified": True, "directory_user": matched}
+
+
+# -------------------- Custom RBAC Roles & Security Policies --------------------
+
+@app.get("/api/rbac/permissions")
+def get_rbac_permission_catalog(_user: Dict[str, Any] = Depends(require_viewer)):
+    return PERMISSION_CATALOG
+
+
+@app.get("/api/rbac/roles")
+def get_all_rbac_roles(_user: Dict[str, Any] = Depends(require_viewer)):
+    return list_rbac_roles()
+
+
+@app.post("/api/rbac/roles", status_code=201)
+def create_custom_rbac_role(req: RbacRoleCreateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    code = req.role_code.strip().lower()
+    invalid = [p for p in req.permissions if p not in VALID_PERMISSION_CODES]
+    if invalid:
+        raise HTTPException(status_code=400, detail=f"包含未知的权限标识: {invalid}")
+    now = utc_now_iso()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO rbac_roles (role_code, name, description, permissions_json, builtin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (code, req.name.strip(), req.description.strip(), json.dumps(req.permissions, ensure_ascii=False), now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM rbac_roles WHERE role_code = ?", (code,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="rbac_role_create",
+            action_summary=f"新建自定义 RBAC 角色 [{code}: {req.name}]，赋予 {len(req.permissions)} 项权限",
+            request_payload=json.dumps({"role_code": code, "permissions": req.permissions}, ensure_ascii=False),
+            risk_level="L2",
+            decision="allowed",
+            status_code=201,
+        )
+        return serialize_rbac_role(row)
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"角色标识 [{code}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.put("/api/rbac/roles/{role_code}")
+def update_rbac_role(role_code: str, req: RbacRoleUpdateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    code = role_code.strip().lower()
+    if code == "admin":
+        raise HTTPException(status_code=400, detail="系统超级管理员角色 (admin) 权限固定为全局通配 [*]，不可缩减")
+    if req.permissions is not None:
+        invalid = [p for p in req.permissions if p not in VALID_PERMISSION_CODES]
+        if invalid:
+            raise HTTPException(status_code=400, detail=f"包含未知的权限标识: {invalid}")
+
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM rbac_roles WHERE role_code = ?", (code,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"RBAC 角色 [{code}] 不存在")
+        c = dict(row)
+        new_perms = json.dumps(req.permissions, ensure_ascii=False) if req.permissions is not None else c["permissions_json"]
+        conn.execute(
+            """
+            UPDATE rbac_roles SET name = ?, description = ?, permissions_json = ?, updated_at = ?
+            WHERE role_code = ?
+            """,
+            (
+                req.name.strip() if req.name is not None else c["name"],
+                req.description.strip() if req.description is not None else c["description"],
+                new_perms,
+                utc_now_iso(),
+                code,
+            ),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM rbac_roles WHERE role_code = ?", (code,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="rbac_role_update",
+            action_summary=f"更新 RBAC 角色 [{code}] 的权限矩阵",
+            request_payload=new_perms,
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return serialize_rbac_role(updated)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/rbac/roles/{role_code}")
+def delete_rbac_role(role_code: str, admin: Dict[str, Any] = Depends(require_admin)):
+    code = role_code.strip().lower()
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM rbac_roles WHERE role_code = ?", (code,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        if row["builtin"]:
+            raise HTTPException(status_code=400, detail="系统内置基础角色不可删除")
+        in_use = conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = ?", (code,)).fetchone()["c"]
+        if in_use > 0:
+            raise HTTPException(status_code=400, detail=f"当前仍有 {in_use} 个用户绑定该角色，请先迁移用户角色后再删除")
+        conn.execute("DELETE FROM rbac_roles WHERE role_code = ?", (code,))
+        conn.commit()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="rbac_role_delete",
+            action_summary=f"删除自定义 RBAC 角色 [{code}]",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return {"deleted": True, "role_code": code}
+    finally:
+        conn.close()
+
+
+@app.get("/api/security/policies")
+def get_platform_security_policies(_user: Dict[str, Any] = Depends(require_viewer)):
+    return get_security_policy()
+
+
+@app.put("/api/security/policies")
+def update_platform_security_policies(req: SecurityPolicyRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    updated = save_security_policy(req.four_eyes_enabled, req.enforce_console_totp, req.audit_retention_days)
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{admin.get('sub', 'admin')}",
+        tool_name="iam_security_policy_update",
+        action_summary=f"更新安全审批策略：四眼复核={'开启' if req.four_eyes_enabled else '关闭'}，留存期={req.audit_retention_days}天",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return updated
 
 
 # -------------------- IAM Users & Auth Provider Management (Admin Only) --------------------
@@ -635,9 +1080,12 @@ def admin_list_users(_admin: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.post("/api/iam/users", status_code=201)
-def admin_create_local_user(req: LocalUserCreateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def admin_create_local_user(req: LocalUserCreateRequest, admin: Dict[str, Any] = Depends(require_admin)):
     now = utc_now_iso()
     uname = req.username.strip()
+    role_code = req.role.strip().lower()
+    if not role_exists(role_code):
+        raise HTTPException(status_code=400, detail=f"RBAC 角色 [{role_code}] 不存在，请先创建该自定义角色")
     conn = get_conn()
     try:
         cur = conn.execute(
@@ -652,7 +1100,7 @@ def admin_create_local_user(req: LocalUserCreateRequest, _admin: Dict[str, Any] 
                 req.display_name.strip() or uname,
                 req.email.strip(),
                 hash_user_password(req.password),
-                req.role,
+                role_code,
                 1 if req.enabled else 0,
                 now,
                 now,
@@ -660,6 +1108,16 @@ def admin_create_local_user(req: LocalUserCreateRequest, _admin: Dict[str, Any] 
         )
         conn.commit()
         created = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="iam_user_create",
+            action_summary=f"创建平台本地账号 [{uname}] 并绑定角色 [{role_code}]",
+            risk_level="L2",
+            decision="allowed",
+            status_code=201,
+        )
         return serialize_user(created)
     except Exception as exc:
         if "UNIQUE" in str(exc):
@@ -671,6 +1129,8 @@ def admin_create_local_user(req: LocalUserCreateRequest, _admin: Dict[str, Any] 
 
 @app.put("/api/iam/users/{user_id}")
 def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    if req.role is not None and not role_exists(req.role.strip().lower()):
+        raise HTTPException(status_code=400, detail=f"RBAC 角色 [{req.role}] 不存在")
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -678,7 +1138,7 @@ def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any
             raise HTTPException(status_code=404, detail="用户不存在")
         target = dict(row)
 
-        new_role = req.role if req.role is not None else target["role"]
+        new_role = req.role.strip().lower() if req.role is not None else target["role"]
         new_enabled = (1 if req.enabled else 0) if req.enabled is not None else target["enabled"]
 
         # Prevent locking out the last active admin account
@@ -712,7 +1172,44 @@ def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="iam_user_update",
+            action_summary=f"更新用户 [{target['username']}] (角色: {new_role}, 状态: {'启用' if new_enabled else '禁用'})",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
         return serialize_user(updated)
+    finally:
+        conn.close()
+
+
+@app.post("/api/iam/users/{user_id}/reset-totp")
+def admin_reset_user_totp(user_id: int, admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        conn.execute(
+            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', updated_at = ? WHERE id = ?",
+            (utc_now_iso(), user_id),
+        )
+        conn.commit()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="iam_user_reset_totp",
+            action_summary=f"管理员重置账号 [{row['username']}] 的 TOTP 双因子绑定",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return {"reset": True, "id": user_id}
     finally:
         conn.close()
 
@@ -751,7 +1248,9 @@ def dashboard_stats(_user: Dict[str, Any] = Depends(require_viewer)):
         cat_rows = conn.execute("SELECT category, COUNT(*) AS c FROM assets GROUP BY category").fetchall()
         total_agents = conn.execute("SELECT COUNT(*) AS c FROM agents WHERE enabled = 1").fetchone()["c"]
         total_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
-        pending_approvals = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").fetchone()["c"]
+        pending_approvals = conn.execute(
+            "SELECT COUNT(*) AS c FROM approvals WHERE status IN ('pending', 'pending_second')"
+        ).fetchone()["c"]
         total_audits = conn.execute("SELECT COUNT(*) AS c FROM audit_logs").fetchone()["c"]
         total_sessions = conn.execute("SELECT COUNT(*) AS c FROM mcp_sessions").fetchone()["c"]
         blocked_audits = conn.execute(
@@ -803,7 +1302,9 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
         active_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
         total_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE enabled = 1").fetchone()["c"]
         directory_users_total = conn.execute("SELECT COUNT(*) AS c FROM directory_users WHERE enabled = 1").fetchone()["c"]
-        pending_approvals = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").fetchone()["c"]
+        pending_approvals = conn.execute(
+            "SELECT COUNT(*) AS c FROM approvals WHERE status IN ('pending', 'pending_second')"
+        ).fetchone()["c"]
         total_sessions = conn.execute("SELECT COUNT(*) AS c FROM mcp_sessions").fetchone()["c"]
         total_calls = conn.execute("SELECT COUNT(*) AS c FROM audit_logs").fetchone()["c"]
         blocked_calls = conn.execute(
@@ -905,6 +1406,8 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "block_rate_pct": block_rate,
                 "pending_approvals": pending_approvals,
                 "enabled_danger_rules": enabled_rules,
+                "file_transfers": conn.execute("SELECT COUNT(*) AS c FROM file_transfers").fetchone()["c"],
+                "rbac_roles": conn.execute("SELECT COUNT(*) AS c FROM rbac_roles").fetchone()["c"],
             },
             "posture": {
                 "danger_guard_enabled": dg["enabled"],
@@ -912,6 +1415,8 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "mcp_mfa_enabled": mfa["enabled"],
                 "ad_dir_enabled": ad["enabled"],
                 "feishu_dir_enabled": fs["enabled"],
+                "four_eyes_enabled": get_security_policy()["four_eyes_enabled"],
+                "mlps20_worm_active": True,
             },
             "hourly_trend": hourly_trend,
             "by_protocol": proto_map,
@@ -1337,12 +1842,12 @@ def delete_skill(skill_id: int, _admin: Dict[str, Any] = Depends(require_admin))
         conn.close()
 
 
-# -------------------- L3 Out-of-Band Approvals --------------------
+# -------------------- L3 Out-of-Band Four-Eyes Approvals --------------------
 
 @app.get("/api/approvals")
 def list_approvals(
     status_filter: Optional[str] = Query(default=None, alias="status"),
-    _user: Dict[str, Any] = Depends(require_viewer),
+    _user: Dict[str, Any] = Depends(require_perm("approvals:view", "approvals:review_first", "approvals:review_second")),
 ):
     conn = get_conn()
     try:
@@ -1356,8 +1861,12 @@ def list_approvals(
         result = []
         for r in rows:
             d = dict(r)
+            d["four_eyes_required"] = bool(d.get("four_eyes_required"))
             try:
-                d["payload"] = json.loads(d.pop("payload_json", "{}"))
+                p_obj = json.loads(d.pop("payload_json", "{}"))
+                if d.get("action_type") == "file_upload" and "content" in p_obj:
+                    p_obj = {**p_obj, "content": f"<{len(str(p_obj['content']))} chars, SHA256={p_obj.get('sha256', '')[:16]}...>"}
+                d["payload"] = p_obj
             except Exception:
                 d["payload"] = {}
             result.append(d)
@@ -1370,7 +1879,7 @@ def list_approvals(
 async def review_approval(
     approval_id: int,
     req: ApprovalReviewRequest,
-    operator: Dict[str, Any] = Depends(require_operator),
+    operator: Dict[str, Any] = Depends(require_perm("approvals:review_first", "approvals:review_second")),
 ):
     conn = get_conn()
     try:
@@ -1378,24 +1887,106 @@ async def review_approval(
         if not row:
             raise HTTPException(status_code=404, detail="审批单不存在")
         ticket = dict(row)
-        if ticket["status"] != "pending":
+        if ticket["status"] not in ("pending", "pending_second"):
             raise HTTPException(status_code=400, detail=f"该审批单已处于 [{ticket['status']}] 状态，不可重复审批")
     finally:
         conn.close()
 
-    reviewer = f"{operator.get('sub', 'admin')} ({operator.get('auth_source', 'local')})"
+    op_username = operator.get("sub", "admin")
+    op_perms = operator.get("permissions") or []
+    reviewer = f"{op_username} ({operator.get('role', 'operator')})"
     now = utc_now_iso()
     sess_id = ticket.get("session_id") or ""
+    conv_id = ticket.get("conversation_id") or ""
+    is_four_eyes = bool(ticket.get("four_eyes_required"))
+    cur_stage = "first" if ticket["status"] == "pending" else "second"
 
+    # Enforce granular stage permission
+    if cur_stage == "first" and not (has_permission(op_perms, "approvals:review_first") or has_permission(op_perms, "approvals:review_second")):
+        raise HTTPException(status_code=403, detail="权限不足：缺少一审初核权限 (approvals:review_first)")
+    if cur_stage == "second" and not has_permission(op_perms, "approvals:review_second"):
+        raise HTTPException(status_code=403, detail="权限不足：四眼复核终审需要二审权限 (approvals:review_second)")
+
+    # Handle rejection at either stage
     if req.action == "reject":
+        conn = get_conn()
+        try:
+            if cur_stage == "first":
+                conn.execute(
+                    """
+                    UPDATE approvals SET status = 'rejected', first_reviewer = ?, first_review_note = ?, first_reviewed_at = ?,
+                        reviewer = ?, review_note = ?, reviewed_at = ?
+                    WHERE id = ?
+                    """,
+                    (reviewer, req.review_note or "一审驳回", now, reviewer, req.review_note or "一审驳回变更请求", now, approval_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE approvals SET status = 'rejected', second_reviewer = ?, second_review_note = ?, second_reviewed_at = ?,
+                        reviewer = ?, review_note = ?, reviewed_at = ?
+                    WHERE id = ?
+                    """,
+                    (reviewer, req.review_note or "二审驳回", now, reviewer, req.review_note or "四眼二审驳回变更请求", now, approval_id),
+                )
+            if ticket.get("action_type") == "file_upload":
+                conn.execute("UPDATE file_transfers SET status = 'rejected' WHERE approval_id = ?", (approval_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        if sess_id:
+            append_session_event(
+                session_id=sess_id,
+                direction="admin_review",
+                event_type="human_approval",
+                method_or_tool=f"Approval #{approval_id} ({'一审' if cur_stage == 'first' else '二审'}驳回)",
+                risk_level="BLOCKED",
+                summary=f"审批人 [{reviewer}] 驳回高危变更工单 #{approval_id}",
+                payload_obj={"approval_id": approval_id, "stage": cur_stage, "reviewer": reviewer, "action": "reject", "note": req.review_note},
+                is_blocked=True,
+            )
+
+        record_audit_log(
+            session_id=sess_id,
+            conversation_id=conv_id,
+            event_category="approval",
+            agent_id=ticket["agent_id"],
+            agent_name=ticket["agent_name"],
+            asset_id=ticket["asset_id"],
+            asset_name=ticket["asset_name"],
+            protocol=ticket["protocol"],
+            tool_name="approval_reject",
+            action_summary=f"{'一审' if cur_stage == 'first' else '四眼二审'}驳回工单 #{approval_id} (by {reviewer})",
+            risk_level=ticket["risk_level"],
+            decision="blocked",
+            status_code=403,
+            output_excerpt=req.review_note or "Rejected",
+        )
+        return {"id": approval_id, "status": "rejected", "stage": cur_stage}
+
+    # Prevent requester self-approval when requester_username matches
+    req_uname = (ticket.get("requester_username") or "").strip().lower()
+    if is_four_eyes and req_uname and req_uname == op_username.lower():
+        raise HTTPException(status_code=403, detail="违反职责分离原则：变更发起员工本人不能审批自己的高危工单")
+
+    # Stage 1 Approval under Four-Eyes Mode -> Transition to pending_second (DO NOT EXECUTE YET!)
+    if cur_stage == "first" and is_four_eyes:
+        note_1 = req.review_note or "一审初核通过，转交第二复核人终审"
         conn = get_conn()
         try:
             conn.execute(
                 """
-                UPDATE approvals SET status = 'rejected', reviewer = ?, review_note = ?, reviewed_at = ?
+                UPDATE approvals SET
+                    status = 'pending_second',
+                    first_reviewer = ?,
+                    first_review_note = ?,
+                    first_reviewed_at = ?,
+                    reviewer = ?,
+                    review_note = ?
                 WHERE id = ?
                 """,
-                (reviewer, req.review_note or "审批人驳回变更请求", now, approval_id),
+                (reviewer, note_1, now, f"[一审已签:{op_username}] 待二审", note_1, approval_id),
             )
             conn.commit()
         finally:
@@ -1406,55 +1997,118 @@ async def review_approval(
                 session_id=sess_id,
                 direction="admin_review",
                 event_type="human_approval",
-                method_or_tool=f"Approval #{approval_id}",
-                risk_level="BLOCKED",
-                summary=f"审批人 [{reviewer}] 驳回 L3 变更工单 #{approval_id}",
-                payload_obj={"approval_id": approval_id, "reviewer": reviewer, "action": "reject", "note": req.review_note},
-                is_blocked=True,
+                method_or_tool=f"Approval #{approval_id} (四眼一审通过)",
+                risk_level="L2",
+                summary=f"第一审批人 [{reviewer}] 完成一审初核，等待第二审批人四眼终审",
+                payload_obj={"approval_id": approval_id, "stage": "first_approved", "first_reviewer": reviewer, "note": note_1},
             )
 
         record_audit_log(
             session_id=sess_id,
+            conversation_id=conv_id,
+            event_category="approval",
             agent_id=ticket["agent_id"],
             agent_name=ticket["agent_name"],
             asset_id=ticket["asset_id"],
             asset_name=ticket["asset_name"],
             protocol=ticket["protocol"],
-            tool_name="approval_review",
-            action_summary=f"驳回审批单 #{approval_id} (by {reviewer})",
-            risk_level=ticket["risk_level"],
-            decision="blocked",
-            status_code=403,
-            output_excerpt=req.review_note or "Rejected",
+            tool_name="approval_first_pass",
+            action_summary=f"四眼复核【一审通过】工单 #{approval_id} (初审人: {reviewer})，等待异岗二审",
+            risk_level="L3",
+            decision="pending_approval",
+            status_code=202,
+            output_excerpt=note_1,
         )
-        return {"id": approval_id, "status": "rejected"}
+        return {
+            "id": approval_id,
+            "status": "pending_second",
+            "four_eyes_required": True,
+            "first_reviewer": reviewer,
+            "message": "一审初核已通过！根据四眼复核策略，需由另一名授权复核员完成二审终核后方可执行。",
+        }
 
+    # Stage 2 Approval under Four-Eyes Mode -> STRICT SEPARATION OF DUTIES CHECK!
+    if cur_stage == "second":
+        first_rev_str = ticket.get("first_reviewer") or ""
+        first_uname = first_rev_str.split(" ")[0].strip()
+        if first_uname.lower() == op_username.lower():
+            record_audit_log(
+                session_id=sess_id,
+                conversation_id=conv_id,
+                event_category="approval",
+                agent_id=ticket["agent_id"],
+                agent_name=f"审批违规:{op_username}",
+                asset_id=ticket["asset_id"],
+                asset_name=ticket["asset_name"],
+                protocol=ticket["protocol"],
+                tool_name="approval_sod_violation",
+                action_summary=f"拦截同一账号 [{op_username}] 兼任工单 #{approval_id} 一审与二审",
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt="违反四眼复核双人异岗职责分离原则",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"违反高危操作【四眼复核】职责分离原则：二审终核人不能与一审初核人 ({first_uname}) 为同一账号！请切换另一名复核员账号完成终审。",
+            )
+
+    # Final Approval Reached -> Execute on Target Asset via Bastion!
     fetched = get_asset_with_decrypted_creds(ticket["asset_id"])
     if not fetched:
         raise HTTPException(status_code=404, detail="关联的目标资产已被删除，无法执行")
     asset, creds = fetched
     payload = json.loads(ticket["payload_json"])
-    connector = get_connector(asset["protocol"])
-    exec_res = await asyncio.to_thread(connector.execute, asset, creds, payload)
+
+    if ticket["action_type"] == "file_upload":
+        exec_res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, payload)
+        conn_ft = get_conn()
+        try:
+            conn_ft.execute(
+                "UPDATE file_transfers SET status = ?, file_size = ?, sha256_hash = ? WHERE approval_id = ?",
+                ("completed" if exec_res.success else "failed", f_size, f_sha, approval_id),
+            )
+            conn_ft.commit()
+        finally:
+            conn_ft.close()
+    else:
+        connector = get_connector(asset["protocol"])
+        exec_res = await asyncio.to_thread(connector.execute, asset, creds, payload)
+
     sanitized_out = redact_sensitive_output(
         (exec_res.output + ("\n" + exec_res.error if exec_res.error else "")).strip()
     )
     final_status = "executed" if exec_res.success else "failed"
+    combined_reviewers = f"{ticket['first_reviewer']} -> {reviewer}" if cur_stage == "second" else reviewer
+    final_note = req.review_note or ("四眼终审批准并代执行" if cur_stage == "second" else "批准并由堡垒机代执行")
 
     conn = get_conn()
     try:
-        conn.execute(
-            """
-            UPDATE approvals SET
-                status = ?, reviewer = ?, review_note = ?, execution_output = ?, reviewed_at = ?
-            WHERE id = ?
-            """,
-            (final_status, reviewer, req.review_note or "批准并由堡垒机代执行", sanitized_out, now, approval_id),
-        )
+        if cur_stage == "second":
+            conn.execute(
+                """
+                UPDATE approvals SET
+                    status = ?, second_reviewer = ?, second_review_note = ?, second_reviewed_at = ?,
+                    reviewer = ?, review_note = ?, execution_output = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (final_status, reviewer, final_note, now, combined_reviewers, final_note, sanitized_out, now, approval_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE approvals SET
+                    status = ?, first_reviewer = ?, first_review_note = ?, first_reviewed_at = ?,
+                    reviewer = ?, review_note = ?, execution_output = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (final_status, reviewer, final_note, now, combined_reviewers, final_note, sanitized_out, now, approval_id),
+            )
         conn.commit()
     finally:
         conn.close()
 
+    safe_payload_preview = {k: v for k, v in payload.items() if k != "content"}
     if sess_id:
         append_session_event(
             session_id=sess_id,
@@ -1462,12 +2116,13 @@ async def review_approval(
             event_type="human_approval",
             method_or_tool=f"Approval #{approval_id} -> {asset['name']}",
             risk_level="L3",
-            summary=f"审批人 [{reviewer}] 批准并代执行工单 #{approval_id} ({final_status}, {exec_res.duration_ms}ms)",
+            summary=f"审批链 [{combined_reviewers}] 终审放行并代执行工单 #{approval_id} ({final_status}, {exec_res.duration_ms}ms)",
             payload_obj={
                 "approval_id": approval_id,
-                "reviewer": reviewer,
+                "four_eyes": cur_stage == "second",
+                "reviewers": combined_reviewers,
                 "status": final_status,
-                "payload": payload,
+                "payload": safe_payload_preview,
                 "execution_output": sanitized_out[:8000],
             },
             duration_ms=exec_res.duration_ms,
@@ -1475,14 +2130,16 @@ async def review_approval(
 
     record_audit_log(
         session_id=sess_id,
+        conversation_id=conv_id,
+        event_category="approval",
         agent_id=ticket["agent_id"],
         agent_name=ticket["agent_name"],
         asset_id=asset["id"],
         asset_name=asset["name"],
         protocol=asset["protocol"],
         tool_name="approval_execute",
-        action_summary=f"批准执行审批单 #{approval_id} (by {reviewer}): {json.dumps(payload, ensure_ascii=False)[:180]}",
-        request_payload=json.dumps(payload, ensure_ascii=False),
+        action_summary=f"{'四眼复核终审' if cur_stage == 'second' else '单人审批'}代执行工单 #{approval_id} ({combined_reviewers}): {json.dumps(safe_payload_preview, ensure_ascii=False)[:160]}",
+        request_payload=json.dumps(safe_payload_preview, ensure_ascii=False),
         risk_level="L3",
         decision="approved_exec",
         status_code=exec_res.exit_code,
@@ -1492,6 +2149,8 @@ async def review_approval(
     return {
         "id": approval_id,
         "status": final_status,
+        "four_eyes_completed": cur_stage == "second",
+        "reviewers": combined_reviewers,
         "exit_code": exec_res.exit_code,
         "execution_output": sanitized_out,
         "duration_ms": exec_res.duration_ms,
@@ -1565,19 +2224,24 @@ def get_mcp_session_replay(session_id: str, _user: Dict[str, Any] = Depends(requ
         conn.close()
 
 
-# -------------------- Audit Logs & Compliance Export --------------------
+# -------------------- MLPS 2.0 Hash-Chain Audit Logs, File Transfers & Conversation Trace --------------------
 
 @app.get("/api/audit-logs")
 def list_audit_logs(
     limit: int = Query(default=150, ge=1, le=1000),
+    event_category: Optional[str] = Query(default=None),
     decision: Optional[str] = Query(default=None),
     agent_name: Optional[str] = Query(default=None),
     session_id: Optional[str] = Query(default=None),
+    conversation_id: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
-    _user: Dict[str, Any] = Depends(require_viewer),
+    _user: Dict[str, Any] = Depends(require_perm("audits:view")),
 ):
     clauses: List[str] = []
     params: List[Any] = []
+    if event_category:
+        clauses.append("event_category = ?")
+        params.append(event_category.strip())
     if decision:
         clauses.append("decision = ?")
         params.append(decision.strip())
@@ -1587,6 +2251,9 @@ def list_audit_logs(
     if session_id:
         clauses.append("session_id = ?")
         params.append(session_id.strip())
+    if conversation_id:
+        clauses.append("conversation_id = ?")
+        params.append(conversation_id.strip())
     if keyword:
         kw = f"%{keyword.strip()}%"
         clauses.append("(action_summary LIKE ? OR asset_name LIKE ? OR tool_name LIKE ?)")
@@ -1604,54 +2271,153 @@ def list_audit_logs(
         conn.close()
 
 
+@app.get("/api/audit-logs/verify-chain")
+def verify_mlps20_audit_chain(_user: Dict[str, Any] = Depends(require_perm("audits:verify", "audits:view"))):
+    conn = get_conn()
+    try:
+        report = verify_audit_hash_chain(conn)
+        report["retention_days"] = get_security_policy()["audit_retention_days"]
+        return report
+    finally:
+        conn.close()
+
+
 @app.get("/api/audit-logs/export/csv")
 def export_audit_logs_csv(
     decision: Optional[str] = Query(default=None),
+    event_category: Optional[str] = Query(default=None),
     limit: int = Query(default=1000, ge=1, le=5000),
-    _user: Dict[str, Any] = Depends(require_viewer),
+    _user: Dict[str, Any] = Depends(require_perm("audits:export", "audits:view")),
 ):
+    clauses: List[str] = []
+    params: List[Any] = []
+    if decision:
+        clauses.append("decision = ?")
+        params.append(decision)
+    if event_category:
+        clauses.append("event_category = ?")
+        params.append(event_category)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
     conn = get_conn()
     try:
-        if decision:
-            rows = conn.execute(
-                "SELECT * FROM audit_logs WHERE decision = ? ORDER BY id DESC LIMIT ?",
-                (decision, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
 
         buf = io.StringIO()
         buf.write("\ufeff")
         writer = csv.writer(buf)
         writer.writerow([
-            "ID", "CreatedAt(UTC)", "SessionID", "AgentOrUser", "ClientIP",
-            "AssetName", "Protocol", "ToolName", "RiskLevel", "Decision",
-            "StatusCode", "DurationMs", "ActionSummary", "OutputExcerpt",
+            "ID", "CreatedAt(UTC)", "EventCategory", "ConversationID", "SessionID",
+            "AgentOrUser", "ClientIP", "AssetName", "Protocol", "ToolName",
+            "RiskLevel", "Decision", "StatusCode", "DurationMs",
+            "ActionSummary", "OutputExcerpt", "PrevHash", "EntryHash", "HmacSig",
         ])
         for r in rows:
             writer.writerow([
-                r["id"], r["created_at"], r["session_id"], r["agent_name"], r["client_ip"],
-                r["asset_name"], r["protocol"], r["tool_name"], r["risk_level"], r["decision"],
-                r["status_code"], r["duration_ms"], r["action_summary"], r["output_excerpt"],
+                r["id"], r["created_at"], r["event_category"], r["conversation_id"], r["session_id"],
+                r["agent_name"], r["client_ip"], r["asset_name"], r["protocol"], r["tool_name"],
+                r["risk_level"], r["decision"], r["status_code"], r["duration_ms"],
+                r["action_summary"], r["output_excerpt"], r["prev_hash"], r["entry_hash"], r["hmac_sig"],
             ])
         csv_bytes = buf.getvalue().encode("utf-8")
         return Response(
             content=csv_bytes,
             media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": 'attachment; filename="bastion_mcp_audit_logs.csv"'},
+            headers={"Content-Disposition": 'attachment; filename="bastion_mlps20_hashchain_audit.csv"'},
         )
     finally:
         conn.close()
 
 
 @app.get("/api/audit-logs/{log_id}")
-def get_audit_log_detail(log_id: int, _user: Dict[str, Any] = Depends(require_viewer)):
+def get_audit_log_detail(log_id: int, _user: Dict[str, Any] = Depends(require_perm("audits:view"))):
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="审计记录不存在")
         return dict(row)
+    finally:
+        conn.close()
+
+
+@app.get("/api/file-transfers")
+def list_file_transfers(
+    limit: int = Query(default=100, ge=1, le=500),
+    direction: Optional[str] = Query(default=None),
+    _user: Dict[str, Any] = Depends(require_perm("audits:view")),
+):
+    conn = get_conn()
+    try:
+        if direction:
+            rows = conn.execute(
+                "SELECT * FROM file_transfers WHERE direction = ? ORDER BY id DESC LIMIT ?",
+                (direction.strip().lower(), limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM file_transfers ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/conversations/{conversation_id}/trace")
+def get_same_conversation_full_trace(
+    conversation_id: str,
+    _user: Dict[str, Any] = Depends(require_perm("audits:view")),
+):
+    """Aggregate all MCP sessions, full prompt/reasoning contexts, file transfers, and hash-chained logs for one conversation."""
+    cid = conversation_id.strip()
+    conn = get_conn()
+    try:
+        sessions = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM mcp_sessions WHERE conversation_id = ? ORDER BY started_epoch_ms ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        sids = [s["session_id"] for s in sessions]
+        events: List[Dict[str, Any]] = []
+        if sids:
+            placeholders = ",".join("?" for _ in sids)
+            for r in conn.execute(
+                f"SELECT * FROM mcp_session_events WHERE session_id IN ({placeholders}) ORDER BY id ASC",
+                tuple(sids),
+            ).fetchall():
+                d = dict(r)
+                raw_p = d.pop("payload_json", "")
+                try:
+                    d["payload"] = json.loads(raw_p) if raw_p else None
+                except Exception:
+                    d["payload"] = raw_p
+                events.append(d)
+
+        audits = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM audit_logs WHERE conversation_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        transfers = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM file_transfers WHERE conversation_id = ? ORDER BY id ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        return {
+            "conversation_id": cid,
+            "session_count": len(sessions),
+            "sessions": sessions,
+            "timeline_events": events,
+            "audit_logs": audits,
+            "file_transfers": transfers,
+        }
     finally:
         conn.close()
 
