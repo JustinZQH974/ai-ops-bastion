@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.6.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.7.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -50,6 +50,14 @@
 ### 8. 可配置高危操作自动拦截中心 (`v0.6.0+`)
 - **全局拦截开关与重保封网模式**：管理员可在「高危操作自动拦截」专区随时开关自动拦截引擎，并支持一键开启 **「封网模式（自动阻断全部 L3 写/变更操作）」** 与 **「飞书红色拦截告警推送」**。
 - **预置 + 自定义多协议规则库**：内置覆盖 Linux、Windows、网络交换路由、安全防火墙、四大 SQL 数据库与云 API 的 14 条核心防毁灭规则，支持单规则启停、命中次数统计，以及按正则表达式或关键字动态新增企业专属高危拦截规则（即时热生效）。
+
+### 9. 全景运营监控 Dashboard 与 4 套可切换 UI 界面系统 (`v0.7.0+`)
+- **4 套专业级可实时切换 UI 主题**（基于 UI/UX Pro Max 设计系统打造，支持登录前与主界面一键无缝切换并自动记忆）：
+  1. **深空指挥 (`tactical-dark`)**：企业安全运营中心（SOC）深海军蓝黑风格；
+  2. **极简亮白 (`enterprise-light`)**：符合 WCAG 高对比度标准的云原生清爽浅色办公大屏风格；
+  3. **极光玻璃 (`aurora-glass`)**：多光源渐变氛围 + 半透明磨砂玻璃拟态（Glassmorphism）风格；
+  4. **矩阵终端 (`cyber-matrix`)**：硬核工业切角 HUD 与荧光绿矩阵网格风格。
+- **全景安全运营监控 Dashboard**：内置近 12 小时 MCP 授权放行与异常阻断双序列矢量趋势图、多协议资产占比环形图、四重纵深安全防线状态矩阵、风险等级分布条与活跃智能体排行，支持 15 秒实时遥测自动刷新与暂停控制。
 
 ---
 

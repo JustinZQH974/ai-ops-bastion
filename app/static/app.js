@@ -1,11 +1,32 @@
-/* Frontend Control Plane, Multi-Source IAM & MCP Session Replay Player for AI Ops Bastion v0.4.0 */
+/* Frontend Control Plane, Multi-Theme UI Engine & Executive Dashboard for AI Ops Bastion v0.7.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
+let currentTheme = localStorage.getItem("bastion_ui_theme") || "tactical-dark";
 let currentAuthSource = "local";
 let currentUser = null;
 let cachedAssets = [];
 let cachedSkills = [];
 let cachedUsers = [];
+let cachedAnalytics = null;
+let dashboardTimer = null;
+
+const VALID_THEMES = ["tactical-dark", "enterprise-light", "aurora-glass", "cyber-matrix"];
+
+window.applyTheme = function (themeId) {
+  const chosen = VALID_THEMES.includes(themeId) ? themeId : "tactical-dark";
+  currentTheme = chosen;
+  document.documentElement.setAttribute("data-theme", chosen);
+  localStorage.setItem("bastion_ui_theme", chosen);
+  document.querySelectorAll(".theme-chip").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.setTheme === chosen);
+  });
+  if (cachedAnalytics && !document.getElementById("tab-dashboard").classList.contains("hidden")) {
+    renderDashboardCharts(cachedAnalytics);
+  }
+};
+
+// Apply saved theme immediately on script parse
+applyTheme(currentTheme);
 
 // Replay Player State
 let replayState = {
@@ -66,6 +87,10 @@ function closeModal() {
 
 function logout() {
   stopReplayTimer();
+  if (dashboardTimer) {
+    clearInterval(dashboardTimer);
+    dashboardTimer = null;
+  }
   authToken = "";
   localStorage.removeItem("bastion_jwt");
   document.getElementById("app-view").classList.add("hidden");
@@ -120,23 +145,26 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
   }
 });
 
-document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const tab = btn.dataset.tab;
-    document.querySelectorAll(".tab-section").forEach((sec) => sec.classList.add("hidden"));
-    document.getElementById(`tab-${tab}`).classList.remove("hidden");
-    if (tab === "overview") loadOverview();
-    if (tab === "assets") loadAssets();
-    if (tab === "agents") loadAgents();
-    if (tab === "guardrails") loadDangerGuardrails();
-    if (tab === "skills") loadSkills();
-    if (tab === "approvals") loadApprovals();
-    if (tab === "replays") loadSessions();
-    if (tab === "audits") loadAudits();
-    if (tab === "iam") loadIamCenter();
+window.switchTabProgrammatically = function (tab) {
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
   });
+  document.querySelectorAll(".tab-section").forEach((sec) => sec.classList.add("hidden"));
+  document.getElementById(`tab-${tab}`)?.classList.remove("hidden");
+  if (tab === "dashboard") loadDashboard();
+  if (tab === "overview") loadOverview();
+  if (tab === "assets") loadAssets();
+  if (tab === "agents") loadAgents();
+  if (tab === "guardrails") loadDangerGuardrails();
+  if (tab === "skills") loadSkills();
+  if (tab === "approvals") loadApprovals();
+  if (tab === "replays") loadSessions();
+  if (tab === "audits") loadAudits();
+  if (tab === "iam") loadIamCenter();
+};
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTabProgrammatically(btn.dataset.tab));
 });
 
 function riskPill(level) {
@@ -159,20 +187,326 @@ async function enterApp() {
   document.getElementById("cu-pwd-link").classList.toggle("hidden", currentUser.auth_source !== "local");
   document.getElementById("nav-iam-item").classList.toggle("hidden", currentUser.role !== "admin");
 
-  await loadOverview();
+  await loadDashboard();
+  toggleDashboardAutoRefresh();
 }
 
-/* -------------------- Overview & Policy Simulator -------------------- */
+/* -------------------- Executive Operations Dashboard (SVG Charts & Bento Matrix) -------------------- */
+window.toggleDashboardAutoRefresh = function () {
+  if (dashboardTimer) {
+    clearInterval(dashboardTimer);
+    dashboardTimer = null;
+  }
+  const chk = document.getElementById("dash-autorefresh");
+  if (chk && chk.checked) {
+    dashboardTimer = setInterval(() => {
+      const dashVisible = !document.getElementById("tab-dashboard")?.classList.contains("hidden");
+      if (authToken && dashVisible && !document.hidden) {
+        loadDashboard(true);
+      }
+    }, 15000);
+  }
+};
+
+async function loadDashboard(silent = false) {
+  try {
+    const d = await apiFetch("/api/dashboard/analytics");
+    cachedAnalytics = d;
+    document.getElementById("sidebar-version").textContent = d.version || "v0.7.0";
+    document.getElementById("topbar-updated-at").textContent = `更新于 ${d.generated_at}`;
+
+    const k = d.kpis || {};
+    document.getElementById("d-kpi-assets").textContent = k.assets_total ?? 0;
+    document.getElementById("d-sub-assets").textContent = `已启用在线资产: ${k.assets_enabled ?? 0}`;
+    document.getElementById("d-kpi-agents").textContent = k.active_agents ?? 0;
+    document.getElementById("d-sub-skills").textContent = `关联生效 SOP Skill: ${k.active_skills ?? 0}`;
+    document.getElementById("d-kpi-sessions").textContent = k.mcp_sessions ?? 0;
+    document.getElementById("d-kpi-calls").textContent = k.total_calls ?? 0;
+    document.getElementById("d-sub-users").textContent = `启用控制台用户: ${k.active_users ?? 1}`;
+    document.getElementById("d-kpi-blocked").textContent = k.blocked_calls ?? 0;
+    document.getElementById("d-sub-blockrate").textContent = `异常阻断占比: ${k.block_rate_pct ?? 0}%`;
+    document.getElementById("d-kpi-approvals").textContent = k.pending_approvals ?? 0;
+
+    const badge = document.getElementById("pending-badge");
+    if (k.pending_approvals > 0) {
+      badge.textContent = k.pending_approvals;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+
+    renderDashboardCharts(d);
+
+    // Recent logs table on dashboard
+    const tbody = document.getElementById("dash-recent-tbody");
+    const logs = d.recent_logs || [];
+    if (!logs.length) {
+      tbody.innerHTML = `<tr><td colspan="8" style="color:var(--text-muted);text-align:center;">暂无实时审计事件</td></tr>`;
+    } else {
+      tbody.innerHTML = logs
+        .map(
+          (l) => `<tr>
+            <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
+            <td><strong>${escapeHtml(l.agent_name)}</strong></td>
+            <td>${escapeHtml(l.asset_name)}</td>
+            <td><code>${escapeHtml(l.tool_name)}</code></td>
+            <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
+            <td>${riskPill(l.risk_level)}</td>
+            <td>${riskPill(l.decision)}</td>
+            <td>${
+              l.session_id
+                ? `<button class="btn btn-secondary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">过程回放</button>`
+                : `<button class="btn btn-secondary btn-sm" onclick="inspectAuditLog(${l.id})">详情</button>`
+            }</td>
+          </tr>`
+        )
+        .join("");
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message);
+  }
+}
+
+function renderDashboardCharts(d) {
+  renderHourlyTrendSvg(d.hourly_trend || []);
+  renderProtocolDonutSvg(d.by_protocol || {}, d.kpis?.assets_total || 0);
+  renderSecurityPosture(d.posture || {}, d.kpis || {});
+  renderRiskDistributionBars(d.by_risk_level || {}, d.kpis?.total_calls || 0);
+  renderTopAgentsPanel(d.top_agents || []);
+}
+
+function renderHourlyTrendSvg(series) {
+  const box = document.getElementById("dash-trend-chart");
+  if (!box) return;
+  const W = 680;
+  const H = 210;
+  const padL = 38;
+  const padR = 18;
+  const padT = 18;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const maxVal = Math.max(4, ...series.map((x) => Math.max(x.allowed || 0, x.blocked || 0)));
+  const n = Math.max(1, series.length);
+  const xAt = (i) => padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW);
+  const yAt = (v) => padT + plotH - (v / maxVal) * plotH;
+
+  let gridLines = "";
+  for (let g = 0; g <= 4; g++) {
+    const val = Math.round((maxVal / 4) * g);
+    const y = yAt(val);
+    gridLines += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--chart-grid)" stroke-width="1" />`;
+    gridLines += `<text x="${padL - 7}" y="${y + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">${val}</text>`;
+  }
+
+  const okPts = series.map((pt, i) => `${xAt(i).toFixed(1)},${yAt(pt.allowed).toFixed(1)}`);
+  const blkPts = series.map((pt, i) => `${xAt(i).toFixed(1)},${yAt(pt.blocked).toFixed(1)}`);
+
+  const areaPath =
+    series.length > 1
+      ? `M ${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} L ${okPts.join(" L ")} L ${xAt(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+      : "";
+
+  const xLabels = series
+    .map((pt, i) => {
+      if (i % 2 !== 0 && i !== n - 1) return "";
+      return `<text x="${xAt(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">${escapeHtml(pt.hour)}</text>`;
+    })
+    .join("");
+
+  const okMarkers = series
+    .map(
+      (pt, i) =>
+        `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(pt.allowed).toFixed(1)}" r="3.5" fill="var(--bg-card)" stroke="var(--primary)" stroke-width="2"><title>${escapeHtml(pt.full_hour)} 正常放行: ${pt.allowed}</title></circle>`
+    )
+    .join("");
+
+  // Accessible distinct diamond markers for blocked anomalies
+  const blkMarkers = series
+    .map((pt, i) => {
+      const cx = xAt(i);
+      const cy = yAt(pt.blocked);
+      const s = pt.blocked > 0 ? 4.5 : 3;
+      return `<polygon points="${cx},${cy - s} ${cx + s},${cy} ${cx},${cy + s} ${cx - s},${cy}" fill="var(--danger)"><title>${escapeHtml(pt.full_hour)} 异常阻断: ${pt.blocked}</title></polygon>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" role="img" aria-label="近12小时MCP调用放行与拦截趋势图">
+      <defs>
+        <linearGradient id="okAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.32" />
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      ${gridLines}
+      ${areaPath ? `<path d="${areaPath}" fill="url(#okAreaGrad)" />` : ""}
+      ${series.length > 1 ? `<polyline fill="none" stroke="var(--primary)" stroke-width="2.4" points="${okPts.join(" ")}" />` : ""}
+      ${series.length > 1 ? `<polyline fill="none" stroke="var(--danger)" stroke-width="2" stroke-dasharray="5,4" points="${blkPts.join(" ")}" />` : ""}
+      ${okMarkers}
+      ${blkMarkers}
+      ${xLabels}
+    </svg>
+  `;
+}
+
+function renderProtocolDonutSvg(protoMap, totalAssets) {
+  const el = document.getElementById("dash-proto-donut");
+  if (!el) return;
+  const items = [
+    { key: "ssh", label: "SSH (Linux/网络)", color: "#3b82f6", count: protoMap.ssh || 0 },
+    { key: "sql", label: "SQL (四大数据库)", color: "#10b981", count: protoMap.sql || 0 },
+    { key: "winrm", label: "WinRM (Windows)", color: "#8b5cf6", count: protoMap.winrm || 0 },
+    { key: "api", label: "REST API (云/安全)", color: "#f59e0b", count: protoMap.api || 0 },
+    { key: "telnet", label: "Telnet (终端)", color: "#06b6d4", count: protoMap.telnet || 0 },
+  ];
+
+  const sum = items.reduce((a, b) => a + b.count, 0);
+  const r = 52;
+  const c = 2 * Math.PI * r;
+  let offset = 0;
+
+  let segments = "";
+  if (sum === 0) {
+    segments = `<circle cx="72" cy="72" r="${r}" fill="none" stroke="var(--border)" stroke-width="16" />`;
+  } else {
+    items.forEach((it) => {
+      if (it.count <= 0) return;
+      const len = (it.count / sum) * c;
+      segments += `<circle cx="72" cy="72" r="${r}" fill="none" stroke="${it.color}" stroke-width="16" stroke-dasharray="${len.toFixed(2)} ${(c - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 72 72)"><title>${it.label}: ${it.count}</title></circle>`;
+      offset += len;
+    });
+  }
+
+  const legendHtml = items
+    .map((it) => {
+      const pct = sum > 0 ? Math.round((it.count / sum) * 100) : 0;
+      return `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:7px;">
+        <span style="display:inline-flex;align-items:center;gap:7px;">
+          <span style="width:9px;height:9px;border-radius:2px;background:${it.color};display:inline-block;"></span>
+          <span>${escapeHtml(it.label)}</span>
+        </span>
+        <span class="mono"><strong>${it.count}</strong> (${pct}%)</span>
+      </div>`;
+    })
+    .join("");
+
+  el.innerHTML = `
+    <svg viewBox="0 0 144 144" width="144" height="144" role="img" aria-label="多协议资产占比环形图">
+      ${segments}
+      <text x="72" y="68" text-anchor="middle" fill="var(--text-main)" font-size="22" font-weight="700" font-family="var(--font-mono)">${totalAssets}</text>
+      <text x="72" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="11">纳管资产</text>
+    </svg>
+    <div>${legendHtml}</div>
+  `;
+}
+
+function renderSecurityPosture(posture, kpis) {
+  const el = document.getElementById("dash-posture-list");
+  if (!el) return;
+  const rows = [
+    {
+      name: "高危操作自动拦截引擎",
+      sub: `${kpis.enabled_danger_rules || 0} 条生效规则` + (posture.block_all_l3 ? " · 封网模式开启" : ""),
+      on: !!posture.danger_guard_enabled,
+      tab: "guardrails",
+    },
+    {
+      name: "飞书机器人动态 MFA 认证",
+      sub: posture.mcp_mfa_enabled ? "调用前动态 OTP 验证中" : "当前关闭（按需开启）",
+      on: !!posture.mcp_mfa_enabled,
+      tab: "iam",
+    },
+    {
+      name: "Active Directory 域控认证",
+      sub: posture.ad_sso_enabled ? "LDAP 域账号同步已启用" : "仅使用自建或飞书登录",
+      on: !!posture.ad_sso_enabled,
+      tab: "iam",
+    },
+    {
+      name: "飞书开放平台单点登录",
+      sub: posture.feishu_sso_enabled ? "OAuth2 企业免登已启用" : "未开启飞书网页免登",
+      on: !!posture.feishu_sso_enabled,
+      tab: "iam",
+    },
+  ];
+
+  el.innerHTML = rows
+    .map(
+      (r) => `
+      <div class="posture-item">
+        <div>
+          <div style="font-weight:600;">${escapeHtml(r.name)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(r.sub)}</div>
+        </div>
+        <span class="pill ${r.on ? "pill-l1" : "pill-l2"}">${r.on ? "已启用" : "未启用"}</span>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function renderRiskDistributionBars(riskMap, totalCalls) {
+  const el = document.getElementById("dash-risk-bars");
+  if (!el) return;
+  const denom = Math.max(1, totalCalls);
+  const tiers = [
+    { key: "L1", label: "L1 只读观测与元数据查询", color: "var(--emerald)", val: riskMap.L1 || 0 },
+    { key: "L2", label: "L2 网络探测与执行计划预检", color: "var(--amber)", val: riskMap.L2 || 0 },
+    { key: "L3", label: "L3 生产变更与带外人工审批", color: "var(--purple)", val: riskMap.L3 || 0 },
+    { key: "BLOCKED", label: "BLOCKED 高危拦截与越权阻断", color: "var(--danger)", val: riskMap.BLOCKED || 0 },
+  ];
+
+  el.innerHTML = tiers
+    .map((t) => {
+      const pct = totalCalls > 0 ? Math.round((t.val / denom) * 100) : 0;
+      return `
+        <div class="bullet-row">
+          <div class="bullet-head">
+            <span>${escapeHtml(t.label)}</span>
+            <span class="mono"><strong>${t.val}</strong> (${pct}%)</span>
+          </div>
+          <div class="bullet-track">
+            <div class="bullet-fill" style="width:${Math.max(pct, t.val > 0 ? 4 : 0)}%;background:${t.color};"></div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderTopAgentsPanel(topAgents) {
+  const el = document.getElementById("dash-top-agents");
+  if (!el) return;
+  if (!topAgents.length) {
+    el.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;padding:18px 0;text-align:center;">暂无智能体调用统计数据</div>`;
+    return;
+  }
+  el.innerHTML = topAgents
+    .map(
+      (a) => `
+      <div class="posture-item">
+        <div>
+          <div style="font-weight:600;">${escapeHtml(a.agent_name)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">累计请求 ${a.call_count} 次</div>
+        </div>
+        ${
+          a.block_count > 0
+            ? `<span class="pill pill-blocked">阻断 ${a.block_count}</span>`
+            : `<span class="pill pill-l1">合规正常</span>`
+        }
+      </div>
+    `
+    )
+    .join("");
+}
+
+/* -------------------- Policy Sandbox -------------------- */
 async function loadOverview() {
   try {
     const s = await apiFetch("/api/dashboard/stats");
-    document.getElementById("sidebar-version").textContent = s.version || "v0.3.0";
-    document.getElementById("stat-assets").textContent = s.assets_total;
-    document.getElementById("stat-agents").textContent = s.active_agents;
-    document.getElementById("stat-sessions").textContent = s.mcp_sessions_total ?? 0;
-    document.getElementById("stat-approvals").textContent = s.pending_approvals;
-    document.getElementById("stat-calls").textContent = s.total_calls;
-    document.getElementById("stat-blocked").textContent = s.blocked_calls;
+    document.getElementById("sidebar-version").textContent = s.version || "v0.7.0";
 
     const badge = document.getElementById("pending-badge");
     if (s.pending_approvals > 0) {
@@ -198,7 +532,7 @@ async function loadOverview() {
             <td>${riskPill(l.decision)}</td>
             <td>${
               l.session_id
-                ? `<button class="btn btn-secondary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">▶ 回放</button>`
+                ? `<button class="btn btn-secondary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">过程回放</button>`
                 : "-"
             }</td>
           </tr>`

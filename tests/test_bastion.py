@@ -96,7 +96,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.6.0"
+        assert h.json()["version"] == "0.7.0"
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -585,3 +585,25 @@ def test_configurable_danger_guardrail_toggle_and_custom_rules():
 
         # Re-enable guardrail
         client.put("/api/guardrails/settings", headers=admin_hdr, json={"enabled": True, "config": {"block_all_l3": False}})
+
+
+def test_executive_dashboard_analytics_and_multi_theme_ui():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
+        assert analytics.status_code == 200
+        data = analytics.json()
+        assert data["version"] == "v0.7.0"
+        assert len(data["hourly_trend"]) == 12
+        assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
+        assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
+        assert "danger_guard_enabled" in data["posture"]
+
+        html_page = client.get("/").text
+        css_sheet = client.get("/static/styles.css").text
+        assert 'id="tab-dashboard"' in html_page
+        for theme_id in ("tactical-dark", "enterprise-light", "aurora-glass", "cyber-matrix"):
+            assert theme_id in html_page
+            assert f'[data-theme="{theme_id}"]' in css_sheet

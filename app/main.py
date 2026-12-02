@@ -6,6 +6,7 @@ import html
 import io
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -615,6 +616,150 @@ def dashboard_stats(_user: Dict[str, Any] = Depends(require_viewer)):
             "total_calls": total_audits,
             "mcp_sessions_total": total_sessions,
             "blocked_calls": blocked_audits,
+            "recent_logs": recent_logs,
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/dashboard/analytics")
+def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
+    """Comprehensive telemetry & visual chart dataset for the Executive Operations Dashboard."""
+    now_dt = datetime.now(timezone.utc)
+    hours_buckets = [
+        (now_dt - timedelta(hours=i)).strftime("%Y-%m-%dT%H")
+        for i in range(11, -1, -1)
+    ]
+    cutoff_iso = hours_buckets[0] + ":00:00Z"
+
+    dg = get_danger_guard_settings()
+    mfa = get_mfa_settings(decrypt_secret=False)
+    ad = get_provider_settings("ad", decrypt_secret=False)
+    fs = get_provider_settings("feishu", decrypt_secret=False)
+
+    conn = get_conn()
+    try:
+        total_assets = conn.execute("SELECT COUNT(*) AS c FROM assets").fetchone()["c"]
+        enabled_assets = conn.execute("SELECT COUNT(*) AS c FROM assets WHERE enabled = 1").fetchone()["c"]
+        active_agents = conn.execute("SELECT COUNT(*) AS c FROM agents WHERE enabled = 1").fetchone()["c"]
+        active_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
+        total_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE enabled = 1").fetchone()["c"]
+        pending_approvals = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").fetchone()["c"]
+        total_sessions = conn.execute("SELECT COUNT(*) AS c FROM mcp_sessions").fetchone()["c"]
+        total_calls = conn.execute("SELECT COUNT(*) AS c FROM audit_logs").fetchone()["c"]
+        blocked_calls = conn.execute(
+            "SELECT COUNT(*) AS c FROM audit_logs WHERE decision IN ('blocked', 'unauthorized', 'rate_limited')"
+        ).fetchone()["c"]
+        enabled_rules = conn.execute("SELECT COUNT(*) AS c FROM danger_rules WHERE enabled = 1").fetchone()["c"]
+
+        proto_map = {p: 0 for p in ("ssh", "winrm", "sql", "api", "telnet")}
+        for r in conn.execute("SELECT protocol, COUNT(*) AS c FROM assets GROUP BY protocol").fetchall():
+            proto_map[r["protocol"]] = r["c"]
+
+        cat_map = {
+            r["category"]: r["c"]
+            for r in conn.execute("SELECT category, COUNT(*) AS c FROM assets GROUP BY category").fetchall()
+        }
+
+        risk_map = {"L1": 0, "L2": 0, "L3": 0, "BLOCKED": 0}
+        for r in conn.execute("SELECT risk_level, COUNT(*) AS c FROM audit_logs GROUP BY risk_level").fetchall():
+            if r["risk_level"] in risk_map:
+                risk_map[r["risk_level"]] = r["c"]
+
+        decision_map = {
+            r["decision"]: r["c"]
+            for r in conn.execute("SELECT decision, COUNT(*) AS c FROM audit_logs GROUP BY decision").fetchall()
+        }
+
+        # 12-hour time-series aggregation
+        trend_raw = conn.execute(
+            """
+            SELECT substr(created_at, 1, 13) AS hr,
+                   SUM(CASE WHEN decision IN ('allowed', 'approved_exec') THEN 1 ELSE 0 END) AS ok_cnt,
+                   SUM(CASE WHEN decision IN ('blocked', 'unauthorized', 'rate_limited') THEN 1 ELSE 0 END) AS blk_cnt,
+                   COUNT(*) AS total_cnt
+            FROM audit_logs
+            WHERE created_at >= ?
+            GROUP BY substr(created_at, 1, 13)
+            """,
+            (cutoff_iso,),
+        ).fetchall()
+        by_hr = {r["hr"]: r for r in trend_raw}
+        hourly_trend = []
+        for hb in hours_buckets:
+            row_h = by_hr.get(hb)
+            hourly_trend.append({
+                "hour": hb[-2:] + ":00",
+                "full_hour": hb + ":00Z",
+                "allowed": int(row_h["ok_cnt"]) if row_h else 0,
+                "blocked": int(row_h["blk_cnt"]) if row_h else 0,
+                "total": int(row_h["total_cnt"]) if row_h else 0,
+            })
+
+        top_agents = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT agent_name,
+                       COUNT(*) AS call_count,
+                       SUM(CASE WHEN decision IN ('blocked', 'unauthorized', 'rate_limited') THEN 1 ELSE 0 END) AS block_count
+                FROM audit_logs
+                GROUP BY agent_name
+                ORDER BY call_count DESC
+                LIMIT 5
+                """
+            ).fetchall()
+        ]
+
+        top_rules = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT rule_code, name, scope_protocol, severity, hit_count, enabled
+                FROM danger_rules
+                ORDER BY hit_count DESC, id ASC
+                LIMIT 6
+                """
+            ).fetchall()
+        ]
+
+        recent_logs = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8").fetchall()
+        ]
+
+        block_rate = round((blocked_calls / total_calls * 100.0), 1) if total_calls > 0 else 0.0
+
+        return {
+            "version": APP_TAG,
+            "generated_at": utc_now_iso(),
+            "kpis": {
+                "assets_total": total_assets,
+                "assets_enabled": enabled_assets,
+                "active_agents": active_agents,
+                "active_skills": active_skills,
+                "active_users": total_users,
+                "mcp_sessions": total_sessions,
+                "total_calls": total_calls,
+                "blocked_calls": blocked_calls,
+                "block_rate_pct": block_rate,
+                "pending_approvals": pending_approvals,
+                "enabled_danger_rules": enabled_rules,
+            },
+            "posture": {
+                "danger_guard_enabled": dg["enabled"],
+                "block_all_l3": bool(dg["config"].get("block_all_l3")),
+                "mcp_mfa_enabled": mfa["enabled"],
+                "ad_sso_enabled": ad["enabled"],
+                "feishu_sso_enabled": fs["enabled"],
+            },
+            "hourly_trend": hourly_trend,
+            "by_protocol": proto_map,
+            "by_category": cat_map,
+            "by_risk_level": risk_map,
+            "by_decision": decision_map,
+            "top_agents": top_agents,
+            "top_rules": top_rules,
             "recent_logs": recent_logs,
         }
     finally:
