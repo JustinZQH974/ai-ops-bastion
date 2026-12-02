@@ -1,0 +1,25 @@
+services:
+  ai-ops-bastion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+    image: ai-ops-bastion:v0.1.0
+    container_name: ai-ops-bastion
+    restart: unless-stopped
+    ports:
+      - "${BASTION_PORT:-8688}:8688"
+    environment:
+      - BASTION_ADMIN_USER=${BASTION_ADMIN_USER:-admin}
+      - BASTION_ADMIN_PASSWORD=${BASTION_ADMIN_PASSWORD:-ChangeMe_Bastion2026!}
+      - BASTION_MASTER_KEY=${BASTION_MASTER_KEY:-please-set-a-random-32byte-master-key}
+      - BASTION_JWT_EXPIRE_HOURS=${BASTION_JWT_EXPIRE_HOURS:-24}
+      - BASTION_DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    networks:
+      - ai-bastion-net
+
+networks:
+  ai-bastion-net:
+    driver: bridge

@@ -1,0 +1,780 @@
+/* Frontend Control Plane Logic for AI Ops Bastion */
+
+let authToken = localStorage.getItem("bastion_jwt") || "";
+let cachedAssets = [];
+let cachedSkills = [];
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  if (authToken) {
+    headers["Authorization"] = `Bearer ${authToken}`;
+  }
+  const resp = await fetch(path, Object.assign({}, options, { headers }));
+  if (resp.status === 401 && path !== "/api/auth/login") {
+    logout();
+    throw new Error("会话已失效，请重新登录");
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+function openModal(title, htmlContent) {
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").innerHTML = htmlContent;
+  document.getElementById("modal-backdrop").classList.remove("hidden");
+}
+
+function closeModal() {
+  document.getElementById("modal-backdrop").classList.add("hidden");
+}
+
+function logout() {
+  authToken = "";
+  localStorage.removeItem("bastion_jwt");
+  document.getElementById("app-view").classList.add("hidden");
+  document.getElementById("login-view").classList.remove("hidden");
+}
+
+document.getElementById("logout-btn").addEventListener("click", logout);
+
+document.getElementById("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("login-error");
+  errEl.classList.add("hidden");
+  try {
+    const username = document.getElementById("login-user").value.trim();
+    const password = document.getElementById("login-pass").value;
+    const res = await apiFetch("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    authToken = res.access_token;
+    localStorage.setItem("bastion_jwt", authToken);
+    document.getElementById("login-pass").value = "";
+    enterApp();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const tab = btn.dataset.tab;
+    document.querySelectorAll(".tab-section").forEach((sec) => sec.classList.add("hidden"));
+    document.getElementById(`tab-${tab}`).classList.remove("hidden");
+    if (tab === "overview") loadOverview();
+    if (tab === "assets") loadAssets();
+    if (tab === "agents") loadAgents();
+    if (tab === "skills") loadSkills();
+    if (tab === "approvals") loadApprovals();
+    if (tab === "audits") loadAudits();
+  });
+});
+
+function riskPill(level) {
+  const cls = "pill-" + String(level || "").toLowerCase();
+  return `<span class="pill ${escapeHtml(cls)}">${escapeHtml(level)}</span>`;
+}
+
+async function enterApp() {
+  document.getElementById("login-view").classList.add("hidden");
+  document.getElementById("app-view").classList.remove("hidden");
+  await loadOverview();
+}
+
+/* -------------------- Overview & Policy Simulator -------------------- */
+async function loadOverview() {
+  try {
+    const s = await apiFetch("/api/dashboard/stats");
+    document.getElementById("sidebar-version").textContent = s.version || "v0.1.0";
+    document.getElementById("stat-assets").textContent = s.assets_total;
+    document.getElementById("stat-agents").textContent = s.active_agents;
+    document.getElementById("stat-skills").textContent = s.active_skills;
+    document.getElementById("stat-approvals").textContent = s.pending_approvals;
+    document.getElementById("stat-calls").textContent = s.total_calls;
+    document.getElementById("stat-blocked").textContent = s.blocked_calls;
+
+    const badge = document.getElementById("pending-badge");
+    if (s.pending_approvals > 0) {
+      badge.textContent = s.pending_approvals;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+
+    const tbody = document.getElementById("overview-logs-tbody");
+    if (!s.recent_logs.length) {
+      tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-muted);text-align:center;">暂无 MCP 调用审计记录</td></tr>`;
+    } else {
+      tbody.innerHTML = s.recent_logs
+        .map(
+          (l) => `<tr>
+            <td class="mono">${escapeHtml(l.created_at)}</td>
+            <td>${escapeHtml(l.agent_name)}</td>
+            <td>${escapeHtml(l.asset_name)}</td>
+            <td><code>${escapeHtml(l.tool_name)}</code></td>
+            <td class="mono">${escapeHtml(l.action_summary)}</td>
+            <td>${riskPill(l.risk_level)}</td>
+            <td>${riskPill(l.decision)}</td>
+          </tr>`
+        )
+        .join("");
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function runPolicySim() {
+  const proto = document.getElementById("sim-proto").value;
+  const raw = document.getElementById("sim-input").value.trim();
+  const resBox = document.getElementById("sim-result");
+  let payload = { protocol: proto, action_type: "command", command: raw };
+  if (proto === "api") {
+    const parts = raw.split(/\s+/);
+    const method = parts.length > 1 ? parts[0].toUpperCase() : "GET";
+    const path = parts.length > 1 ? parts.slice(1).join(" ") : parts[0] || "/";
+    payload = { protocol: "api", action_type: "api", method, endpoint_path: path };
+  }
+  try {
+    const r = await apiFetch("/api/policy/simulate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    resBox.innerHTML = `判定结果：${riskPill(r.risk_level)} &nbsp; <span>${escapeHtml(r.reason)}</span>`;
+    resBox.classList.remove("hidden");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+/* -------------------- Multi-Protocol Assets -------------------- */
+async function loadAssets() {
+  try {
+    cachedAssets = await apiFetch("/api/assets");
+    const tbody = document.getElementById("assets-tbody");
+    if (!cachedAssets.length) {
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">尚未纳管任何基础设施资产，请点击右上角按钮添加</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = cachedAssets
+      .map((a) => {
+        const cs = a.credential_summary || {};
+        const credDesc = cs.has_private_key
+          ? "SSH私钥已加密"
+          : cs.has_password
+          ? `账号(${escapeHtml(cs.username || "-")})口令已加密`
+          : cs.has_token || cs.has_api_key
+          ? `API凭据(${escapeHtml(cs.auth_type || "token")})已加密`
+          : "未配置密钥";
+        return `<tr>
+          <td class="mono">#${a.id}</td>
+          <td><strong>${escapeHtml(a.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
+          <td>${escapeHtml(a.category)}</td>
+          <td><span class="pill pill-proto">${escapeHtml(a.protocol)}</span></td>
+          <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
+          <td><code>${escapeHtml(a.zone)}</code></td>
+          <td style="color:#34d399;font-size:12px;">${credDesc}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="testAsset(${a.id})">连通探测</button>
+            <button class="btn btn-danger btn-sm" onclick="removeAsset(${a.id})">移除</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderProtoFields(proto) {
+  if (proto === "ssh") {
+    return `
+      <div class="form-row">
+        <div class="form-group"><label>SSH 用户名</label><input type="text" id="f-user" value="root" /></div>
+        <div class="form-group"><label>SSH 密码（或留空改用私钥）</label><input type="password" id="f-pass" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>通道模式</label>
+          <select id="f-ssh-mode">
+            <option value="exec">Linux 标准 Exec 模式</option>
+            <option value="shell">网络/安全设备交互式 Shell 模式</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>设备去分页指令（仅交互 Shell 可选）</label>
+          <input type="text" id="f-paging" placeholder="如 screen-length 0 temporary 或 terminal length 0" />
+        </div>
+      </div>
+      <div class="form-group"><label>SSH 私钥 PEM（可选）</label><textarea id="f-pkey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></div>
+    `;
+  }
+  if (proto === "winrm") {
+    return `
+      <div class="form-row">
+        <div class="form-group"><label>Windows 管理员用户名</label><input type="text" id="f-user" value="Administrator" /></div>
+        <div class="form-group"><label>密码</label><input type="password" id="f-pass" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>WinRM 认证协议</label>
+          <select id="f-transport">
+            <option value="ntlm">NTLM（推荐）</option>
+            <option value="basic">Basic</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>HTTPS 加密通道</label>
+          <select id="f-ssl"><option value="false">HTTP (5985)</option><option value="true">HTTPS (5986)</option></select>
+        </div>
+      </div>
+    `;
+  }
+  if (proto === "telnet") {
+    return `
+      <div class="form-row">
+        <div class="form-group"><label>登录用户名（可选）</label><input type="text" id="f-user" /></div>
+        <div class="form-group"><label>登录密码</label><input type="password" id="f-pass" /></div>
+      </div>
+      <div class="form-group">
+        <label>去分页指令（可选）</label>
+        <input type="text" id="f-paging" placeholder="如 terminal length 0" />
+      </div>
+    `;
+  }
+  return `
+    <div class="form-row">
+      <div class="form-group">
+        <label>协议头 (Scheme)</label>
+        <select id="f-scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select>
+      </div>
+      <div class="form-group">
+        <label>认证注入类型</label>
+        <select id="f-auth-type">
+          <option value="bearer">Bearer Token</option>
+          <option value="api_key_header">自定义 Header API-Key</option>
+          <option value="basic">HTTP Basic Auth</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>Token / API Key / Basic密码</label><input type="password" id="f-token" /></div>
+      <div class="form-group"><label>Header 名称 或 Basic 用户名</label><input type="text" id="f-header-user" placeholder="如 X-API-Key 或 admin" /></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>基础路径前缀 (可选)</label><input type="text" id="f-basepath" placeholder="如 /api/v1" /></div>
+      <div class="form-group"><label>连通探测路径</label><input type="text" id="f-healthpath" value="/" /></div>
+    </div>
+  `;
+}
+
+function openAssetModal() {
+  openModal(
+    "纳管基础设施设备 / 云平台资产",
+    `
+    <div class="form-row">
+      <div class="form-group"><label>资产名称</label><input type="text" id="a-name" placeholder="如 prod-linux-app01 / core-fw-01" /></div>
+      <div class="form-group">
+        <label>设备/系统类别</label>
+        <select id="a-cat">
+          <option value="linux">Linux 服务器</option>
+          <option value="windows">Windows 服务器</option>
+          <option value="network">网络设备 (交换机/路由器)</option>
+          <option value="security">安全设备 (防火墙/WAF/态势)</option>
+          <option value="cloud">云平台 API 网关</option>
+          <option value="virtualization">虚拟化平台 (vCenter/PVE/KVM)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>对接协议</label>
+        <select id="a-proto" onchange="onProtoChange()">
+          <option value="ssh">SSH (Linux / 网络安全 CLI)</option>
+          <option value="winrm">WinRM (Windows PowerShell)</option>
+          <option value="api">REST API (云平台 / 安全设备)</option>
+          <option value="telnet">Telnet (传统网络终端)</option>
+        </select>
+      </div>
+      <div class="form-group"><label>所属安全域 (Zone)</label><input type="text" id="a-zone" value="prod-core" /></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>主机 IP 或域名</label><input type="text" id="a-host" placeholder="example.internal 或 IP" /></div>
+      <div class="form-group"><label>端口</label><input type="number" id="a-port" value="22" /></div>
+    </div>
+    <div id="proto-dynamic-fields">${renderProtoFields("ssh")}</div>
+    <div class="form-group"><label>用途备注</label><input type="text" id="a-desc" placeholder="承载核心业务说明" /></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitAsset()">加密保存资产</button>
+    </div>
+  `
+  );
+}
+
+window.onProtoChange = function () {
+  const proto = document.getElementById("a-proto").value;
+  const portMap = { ssh: 22, winrm: 5985, api: 443, telnet: 23 };
+  document.getElementById("a-port").value = portMap[proto] || 22;
+  document.getElementById("proto-dynamic-fields").innerHTML = renderProtoFields(proto);
+};
+
+window.submitAsset = async function () {
+  const proto = document.getElementById("a-proto").value;
+  let credentials = {};
+  let extra_config = {};
+
+  if (proto === "ssh") {
+    credentials = {
+      username: document.getElementById("f-user").value.trim(),
+      password: document.getElementById("f-pass").value,
+      private_key: document.getElementById("f-pkey").value.trim(),
+    };
+    extra_config = {
+      ssh_mode: document.getElementById("f-ssh-mode").value,
+      disable_paging_cmd: document.getElementById("f-paging").value.trim(),
+    };
+  } else if (proto === "winrm") {
+    credentials = {
+      username: document.getElementById("f-user").value.trim(),
+      password: document.getElementById("f-pass").value,
+    };
+    extra_config = {
+      transport: document.getElementById("f-transport").value,
+      use_ssl: document.getElementById("f-ssl").value === "true",
+    };
+  } else if (proto === "telnet") {
+    credentials = {
+      username: document.getElementById("f-user").value.trim(),
+      password: document.getElementById("f-pass").value,
+    };
+    extra_config = {
+      disable_paging_cmd: document.getElementById("f-paging").value.trim(),
+    };
+  } else if (proto === "api") {
+    const authType = document.getElementById("f-auth-type").value;
+    const secretVal = document.getElementById("f-token").value;
+    const headerOrUser = document.getElementById("f-header-user").value.trim();
+    credentials = { auth_type: authType };
+    if (authType === "bearer") credentials.token = secretVal;
+    if (authType === "api_key_header") {
+      credentials.api_key = secretVal;
+      credentials.header_name = headerOrUser || "X-API-Key";
+    }
+    if (authType === "basic") {
+      credentials.username = headerOrUser || "admin";
+      credentials.password = secretVal;
+    }
+    extra_config = {
+      scheme: document.getElementById("f-scheme").value,
+      base_path: document.getElementById("f-basepath").value.trim(),
+      health_path: document.getElementById("f-healthpath").value.trim() || "/",
+      verify_ssl: false,
+    };
+  }
+
+  try {
+    await apiFetch("/api/assets", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("a-name").value.trim(),
+        category: document.getElementById("a-cat").value,
+        protocol: proto,
+        host: document.getElementById("a-host").value.trim(),
+        port: Number(document.getElementById("a-port").value),
+        zone: document.getElementById("a-zone").value.trim() || "default",
+        description: document.getElementById("a-desc").value.trim(),
+        credentials,
+        extra_config,
+      }),
+    });
+    closeModal();
+    showToast("资产已加密纳管");
+    loadAssets();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.testAsset = async function (id) {
+  showToast("正在发起连通性探测...");
+  try {
+    const res = await apiFetch(`/api/assets/${id}/test`, { method: "POST" });
+    openModal(
+      `资产 #${id} 连通性探测结果`,
+      `
+      <p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">连通正常</span>' : '<span class="pill pill-blocked">连接失败</span>'} &nbsp; 耗时：<code>${res.duration_ms} ms</code></p>
+      <pre class="code-block">${escapeHtml(res.output || res.error || "(无输出)")}</pre>
+      `
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeAsset = async function (id) {
+  if (!confirm(`确定移除资产 #${id} 吗？`)) return;
+  try {
+    await apiFetch(`/api/assets/${id}`, { method: "DELETE" });
+    showToast("资产已移除");
+    loadAssets();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- MCP Agents Authorization -------------------- */
+async function loadAgents() {
+  try {
+    const list = await apiFetch("/api/agents");
+    const tbody = document.getElementById("agents-tbody");
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">尚未创建对外智能体授权，请点击右上角签发 MCP Token</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map(
+        (ag) => `<tr>
+          <td class="mono">#${ag.id}</td>
+          <td><strong>${escapeHtml(ag.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ag.description)}</div></td>
+          <td><code>${escapeHtml(ag.token_prefix)}</code></td>
+          <td>${riskPill(ag.max_risk_level)}</td>
+          <td>${ag.require_l3_approval ? '<span class="pill pill-l1">强制审批</span>' : '<span class="pill pill-l2">自动放行</span>'}</td>
+          <td><code>${escapeHtml((ag.allowed_zones || []).join(", "))}</code></td>
+          <td class="mono">${ag.rate_limit_per_min}/min</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(ag.last_used_at || "从未调用")}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="showMcpGuide('${escapeHtml(ag.name)}', '<YOUR_AGENT_TOKEN>')">接入配置</button>
+            <button class="btn btn-secondary btn-sm" onclick="rotateToken(${ag.id}, '${escapeHtml(ag.name)}')">轮换Token</button>
+            <button class="btn btn-danger btn-sm" onclick="removeAgent(${ag.id})">吊销</button>
+          </td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function openAgentModal() {
+  openModal(
+    "签发外部智能体 MCP 接入授权",
+    `
+    <div class="form-group"><label>智能体标识名称</label><input type="text" id="ag-name" placeholder="如 noc-巡检智能体 / sec-应急响应助手" /></div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>最高工具风险授权等级</label>
+        <select id="ag-level">
+          <option value="L1">L1 — 仅允许只读巡检与日志排查（推荐默认）</option>
+          <option value="L2">L2 — 允许只读 + 网络探测 / Dry-Run 预检</option>
+          <option value="L3">L3 — 允许发起生产变更请求</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>L3 变更带外人工审批</label>
+        <select id="ag-approval">
+          <option value="true">强制挂起并由人工审批（强烈推荐）</option>
+          <option value="false">允许直接执行（仅限受控自愈场景）</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>允许访问的安全域（逗号分隔，* 代表全部）</label><input type="text" id="ag-zones" value="*" /></div>
+      <div class="form-group"><label>速率熔断阈值（每分钟最大调用次数）</label><input type="number" id="ag-rate" value="30" /></div>
+    </div>
+    <div class="form-group"><label>用途说明</label><input type="text" id="ag-desc" placeholder="对接外部平台说明" /></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitAgent()">生成专属 MCP Token</button>
+    </div>
+    `
+  );
+}
+
+window.submitAgent = async function () {
+  const zones = document
+    .getElementById("ag-zones")
+    .value.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  try {
+    const created = await apiFetch("/api/agents", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("ag-name").value.trim(),
+        max_risk_level: document.getElementById("ag-level").value,
+        require_l3_approval: document.getElementById("ag-approval").value === "true",
+        allowed_zones: zones.length ? zones : ["*"],
+        rate_limit_per_min: Number(document.getElementById("ag-rate").value) || 30,
+        description: document.getElementById("ag-desc").value.trim(),
+      }),
+    });
+    loadAgents();
+    showMcpGuide(created.name, created.plain_token);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.showMcpGuide = function (agentName, token) {
+  const baseUrl = window.location.origin;
+  const streamCfg = JSON.stringify(
+    {
+      mcpServers: {
+        "ai-ops-bastion": {
+          url: `${baseUrl}/mcp`,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+  const sseUrl = `${baseUrl}/mcp/sse?token=${token}`;
+  openModal(
+    `智能体 [${agentName}] MCP 接入凭证`,
+    `
+    <p style="color:#fbbf24;font-size:13px;margin-bottom:12px;">请妥善复制保存下方专属 Token（平台数据库仅存储 SHA-256 哈希，关闭窗口后不再明文展示）：</p>
+    <div class="form-group">
+      <label>专属 Agent MCP Token</label>
+      <input type="text" readonly value="${escapeHtml(token)}" onclick="this.select()" style="font-family:var(--font-mono);color:#34d399;" />
+    </div>
+    <div class="form-group">
+      <label>方式一：Streamable HTTP 配置（适用于 Claude / Cursor / Antigravity / Dify 等）</label>
+      <pre class="code-block">${escapeHtml(streamCfg)}</pre>
+    </div>
+    <div class="form-group">
+      <label>方式二：SSE 单 URL 直连（适用于 FastGPT 等仅填 URL 的智能体平台）</label>
+      <pre class="code-block">${escapeHtml(sseUrl)}</pre>
+    </div>
+    `
+  );
+};
+
+window.rotateToken = async function (id, name) {
+  if (!confirm(`确定轮换智能体 [${name}] 的 Token 吗？旧 Token 将立即失效。`)) return;
+  try {
+    const res = await apiFetch(`/api/agents/${id}/rotate-token`, { method: "POST" });
+    loadAgents();
+    showMcpGuide(name, res.plain_token);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeAgent = async function (id) {
+  if (!confirm(`确定吊销并删除智能体授权 #${id} 吗？`)) return;
+  try {
+    await apiFetch(`/api/agents/${id}`, { method: "DELETE" });
+    showToast("智能体授权已吊销");
+    loadAgents();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- Ops Skills Library -------------------- */
+async function loadSkills() {
+  try {
+    cachedSkills = await apiFetch("/api/skills");
+    const tbody = document.getElementById("skills-tbody");
+    tbody.innerHTML = cachedSkills
+      .map(
+        (sk) => `<tr>
+          <td><code>${escapeHtml(sk.slug)}</code></td>
+          <td><strong>${escapeHtml(sk.title)}</strong></td>
+          <td><span class="pill pill-proto">${escapeHtml(sk.category)}</span></td>
+          <td style="color:var(--text-muted);">${escapeHtml(sk.description)}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(sk.updated_at)}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="viewSkill(${sk.id})">查看/编辑</button>
+            <button class="btn btn-danger btn-sm" onclick="removeSkill(${sk.id})">删除</button>
+          </td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+window.openSkillModal = function (skill = null) {
+  const isEdit = !!skill;
+  openModal(
+    isEdit ? `编辑运维 Skill: ${skill.slug}` : "新建集中式运维 Skill (SOP)",
+    `
+    <div class="form-row">
+      <div class="form-group"><label>唯一标识 (Slug)</label><input type="text" id="sk-slug" value="${escapeHtml(skill?.slug || "")}" placeholder="如 db-mysql-slowquery-sop" /></div>
+      <div class="form-group">
+        <label>领域分类</label>
+        <select id="sk-cat">
+          ${["linux", "windows", "network", "security", "cloud", "general"]
+            .map((c) => `<option value="${c}" ${skill?.category === c ? "selected" : ""}>${c}</option>`)
+            .join("")}
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>标题</label><input type="text" id="sk-title" value="${escapeHtml(skill?.title || "")}" /></div>
+    <div class="form-group"><label>摘要描述</label><input type="text" id="sk-desc" value="${escapeHtml(skill?.description || "")}" /></div>
+    <div class="form-group"><label>Markdown 标准作业规范正文</label><textarea id="sk-content" rows="11">${escapeHtml(skill?.content || "")}</textarea></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="saveSkill(${skill ? skill.id : "null"})">保存并同步至 MCP</button>
+    </div>
+    `
+  );
+};
+
+window.viewSkill = function (id) {
+  const sk = cachedSkills.find((x) => x.id === id);
+  if (sk) openSkillModal(sk);
+};
+
+window.saveSkill = async function (id) {
+  const body = {
+    slug: document.getElementById("sk-slug").value.trim(),
+    category: document.getElementById("sk-cat").value,
+    title: document.getElementById("sk-title").value.trim(),
+    description: document.getElementById("sk-desc").value.trim(),
+    content: document.getElementById("sk-content").value,
+    enabled: true,
+  };
+  try {
+    if (id) {
+      await apiFetch(`/api/skills/${id}`, { method: "PUT", body: JSON.stringify(body) });
+    } else {
+      await apiFetch("/api/skills", { method: "POST", body: JSON.stringify(body) });
+    }
+    closeModal();
+    showToast("运维 Skill 已保存");
+    loadSkills();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeSkill = async function (id) {
+  if (!confirm("确定删除该运维 Skill 吗？")) return;
+  try {
+    await apiFetch(`/api/skills/${id}`, { method: "DELETE" });
+    loadSkills();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- L3 Approvals -------------------- */
+async function loadApprovals() {
+  try {
+    const rows = await apiFetch("/api/approvals");
+    const tbody = document.getElementById("approvals-tbody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">当前没有 L3 变更审批记录</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((r) => {
+        const payloadText = JSON.stringify(r.payload);
+        const actions =
+          r.status === "pending"
+            ? `<button class="btn btn-success btn-sm" onclick="reviewTicket(${r.id}, 'approve')">批准并执行</button>
+               <button class="btn btn-danger btn-sm" onclick="reviewTicket(${r.id}, 'reject')">驳回</button>`
+            : `<button class="btn btn-secondary btn-sm" onclick='showApprovalOutput(${JSON.stringify(r.execution_output || r.review_note || "")})'>查看结果</button>`;
+        return `<tr>
+          <td class="mono">#${r.id}</td>
+          <td>${escapeHtml(r.agent_name)}</td>
+          <td>${escapeHtml(r.asset_name)} <span class="pill pill-proto">${escapeHtml(r.protocol)}</span></td>
+          <td><code>${escapeHtml(payloadText)}</code></td>
+          <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(r.reason)}</td>
+          <td>${riskPill(r.status)}</td>
+          <td>${actions}</td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+window.reviewTicket = async function (id, action) {
+  const label = action === "approve" ? "批准并立即由堡垒机下发执行" : "驳回";
+  const note = prompt(`确认【${label}】工单 #${id}？可输入审批备注：`, "");
+  if (note === null) return;
+  try {
+    const res = await apiFetch(`/api/approvals/${id}/review`, {
+      method: "POST",
+      body: JSON.stringify({ action, review_note: note }),
+    });
+    showToast(`工单 #${id} 已处理 (${res.status})`);
+    loadApprovals();
+    loadOverview();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.showApprovalOutput = function (text) {
+  openModal("审批单执行结果回显", `<pre class="code-block">${escapeHtml(text || "(无输出)")}</pre>`);
+};
+
+/* -------------------- Audit Logs -------------------- */
+async function loadAudits() {
+  try {
+    const filter = document.getElementById("audit-filter").value;
+    const qs = filter ? `?decision=${encodeURIComponent(filter)}&limit=150` : "?limit=150";
+    const rows = await apiFetch(`/api/audit-logs${qs}`);
+    const tbody = document.getElementById("audits-tbody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">暂无符合条件的审计日志</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map(
+        (l) => `<tr>
+          <td class="mono">#${l.id}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
+          <td>${escapeHtml(l.agent_name)}</td>
+          <td>${escapeHtml(l.asset_name)}</td>
+          <td><code>${escapeHtml(l.tool_name)}</code></td>
+          <td class="mono">${escapeHtml(l.action_summary)}</td>
+          <td>${riskPill(l.risk_level)}</td>
+          <td>${riskPill(l.decision)}</td>
+          <td class="mono">${l.duration_ms}ms</td>
+          <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.output_excerpt)}">${escapeHtml(l.output_excerpt)}</td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+/* Boot */
+if (authToken) {
+  enterApp();
+}

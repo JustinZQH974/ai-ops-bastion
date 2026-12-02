@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Ops Bastion — AI 时代的运维堡垒机</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 登录视图 -->
+  <div id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-header">
+        <div class="shield-icon">B</div>
+        <div>
+          <h2 style="font-size: 20px;">AI Ops Bastion</h2>
+          <p style="color: var(--text-muted); font-size: 12.5px;">AI 时代的运维堡垒机 · 集中式 MCP 与 Skill 管控台</p>
+        </div>
+      </div>
+      <form id="login-form">
+        <div class="form-group">
+          <label>管理员账号</label>
+          <input type="text" id="login-user" value="admin" required autocomplete="username" />
+        </div>
+        <div class="form-group">
+          <label>管理口令</label>
+          <input type="password" id="login-pass" placeholder="请输入管理员密码" required autocomplete="current-password" />
+        </div>
+        <div id="login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
+        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 11px;">登录管控台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主应用视图 -->
+  <div id="app-view" class="app-layout hidden">
+    <aside class="sidebar">
+      <div>
+        <div class="sidebar-brand">
+          <div class="shield-icon" style="width: 36px; height: 36px; font-size: 16px;">B</div>
+          <div>
+            <h1>AI Ops Bastion</h1>
+            <span id="sidebar-version" class="version-pill">v0.1.0</span>
+          </div>
+        </div>
+        <ul class="nav-list">
+          <li><button class="nav-btn active" data-tab="overview"><span>态势与策略沙箱</span></button></li>
+          <li><button class="nav-btn" data-tab="assets"><span>多协议设备资产</span></button></li>
+          <li><button class="nav-btn" data-tab="agents"><span>智能体 MCP 授权</span></button></li>
+          <li><button class="nav-btn" data-tab="skills"><span>运维 Skill 规范库</span></button></li>
+          <li>
+            <button class="nav-btn" data-tab="approvals">
+              <span>L3 人工审批中心</span>
+              <span id="pending-badge" class="badge-count hidden">0</span>
+            </button>
+          </li>
+          <li><button class="nav-btn" data-tab="audits"><span>全链路安全审计</span></button></li>
+        </ul>
+      </div>
+      <div style="border-top: 1px solid var(--border); padding-top: 14px;">
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+          MCP 端点: <code>/mcp</code> · <code>/mcp/sse</code>
+        </div>
+        <button id="logout-btn" class="btn btn-secondary" style="width: 100%;">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <!-- Tab 1: Overview -->
+      <section id="tab-overview" class="tab-section">
+        <div class="page-header">
+          <div>
+            <h2>安全态势与策略护栏总览</h2>
+            <p>集中收敛服务器、网络、安全与云平台凭据，对外部智能体实施零凭据接入与 L1/L2/L3 三级动作管控</p>
+          </div>
+          <button class="btn btn-secondary" onclick="loadOverview()">刷新数据</button>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">纳管设备/云平台资产</div>
+            <div class="stat-value" id="stat-assets">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">已授权 MCP 智能体</div>
+            <div class="stat-value" id="stat-agents" style="color: #60a5fa;">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">生效运维 Skill (SOP)</div>
+            <div class="stat-value" id="stat-skills" style="color: #34d399;">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">待人工审批 (L3 变更)</div>
+            <div class="stat-value" id="stat-approvals" style="color: #fbbf24;">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">累计 MCP 审计调用</div>
+            <div class="stat-value" id="stat-calls">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">已拦截高危/越权请求</div>
+            <div class="stat-value" id="stat-blocked" style="color: #f87171;">0</div>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>三级安全策略在线模拟器（验证命令 / API 风险定级）</span>
+          </div>
+          <div style="display: grid; grid-template-columns: 150px 1fr auto; gap: 10px; align-items: end;">
+            <div>
+              <label>协议类型</label>
+              <select id="sim-proto">
+                <option value="ssh">SSH (Linux/网络CLI)</option>
+                <option value="winrm">WinRM (Windows)</option>
+                <option value="telnet">Telnet (网络终端)</option>
+                <option value="api">REST API (云/安全)</option>
+              </select>
+            </div>
+            <div>
+              <label>输入测试命令 或 API 请求（如 <code>GET /api/v1/nodes</code>、<code>df -h</code>、<code>rm -rf /</code>）</label>
+              <input type="text" id="sim-input" value="ps aux --sort=-%cpu | head -n 10" />
+            </div>
+            <button class="btn btn-primary" onclick="runPolicySim()">测试定级</button>
+          </div>
+          <div id="sim-result" style="margin-top: 12px; font-size: 13px;" class="hidden"></div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>最近 MCP 安全审计流水</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间 (UTC)</th>
+                  <th>智能体</th>
+                  <th>目标资产</th>
+                  <th>工具 / 协议</th>
+                  <th>动作摘要</th>
+                  <th>风险定级</th>
+                  <th>网关决策</th>
+                </tr>
+              </thead>
+              <tbody id="overview-logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Assets -->
+      <section id="tab-assets" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>多协议基础设施资产纳管</h2>
+            <p>支持 Linux (SSH)、Windows (WinRM)、网络交换路由 (SSH Shell / Telnet)、云平台与安全设备 (REST API)，凭据采用 AES/Fernet 加密落盘</p>
+          </div>
+          <button class="btn btn-primary" onclick="openAssetModal()">+ 纳管新资产</button>
+        </div>
+        <div class="panel-box">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>资产名称</th>
+                  <th>分类</th>
+                  <th>对接协议</th>
+                  <th>连接地址</th>
+                  <th>安全域 (Zone)</th>
+                  <th>凭据保险箱</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="assets-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Agents -->
+      <section id="tab-agents" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>对外智能体 MCP 授权中心</h2>
+            <p>无需信任外部智能体本身：通过签发独立 MCP Token 限定其允许访问的安全域、最高风险等级（L1/L2/L3）与每分钟速率上限</p>
+          </div>
+          <button class="btn btn-primary" onclick="openAgentModal()">+ 签发智能体授权</button>
+        </div>
+        <div class="panel-box">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>智能体名称</th>
+                  <th>Token 前缀</th>
+                  <th>最高权限</th>
+                  <th>L3 人工审批</th>
+                  <th>授权安全域</th>
+                  <th>限流/分</th>
+                  <th>最近活跃</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="agents-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Skills -->
+      <section id="tab-skills" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>集中式运维 Skill 规范库 (SOP)</h2>
+            <p>Skill 负责定义标准化排障流程与变更红线，通过 MCP Tools 与 MCP Prompts 自动同步分发给所有授权智能体</p>
+          </div>
+          <button class="btn btn-primary" onclick="openSkillModal()">+ 新建运维 Skill</button>
+        </div>
+        <div class="panel-box">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>标识 (Slug)</th>
+                  <th>SOP 标题</th>
+                  <th>适用领域</th>
+                  <th>简要说明</th>
+                  <th>更新时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="skills-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Approvals -->
+      <section id="tab-approvals" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>L3 高危变更带外人工审批中心</h2>
+            <p>智能体发起的配置修改、服务控制与写 API 请求在此挂起，经管理员核验批准后由堡垒机直接执行（绕过 LLM 二次篡改）</p>
+          </div>
+          <button class="btn btn-secondary" onclick="loadApprovals()">刷新队列</button>
+        </div>
+        <div class="panel-box">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>工单号</th>
+                  <th>申请智能体</th>
+                  <th>目标资产</th>
+                  <th>待执行载荷</th>
+                  <th>触发原因说明</th>
+                  <th>状态</th>
+                  <th>审批操作</th>
+                </tr>
+              </thead>
+              <tbody id="approvals-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 6: Audits -->
+      <section id="tab-audits" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>全链路安全审计日志</h2>
+            <p>完整记录所有智能体的资产查询、命令执行、API 调用、敏感信息脱敏回显与拦截事件</p>
+          </div>
+          <div style="display: flex; gap: 10px;">
+            <select id="audit-filter" onchange="loadAudits()" style="width: 170px;">
+              <option value="">全部决策状态</option>
+              <option value="allowed">已自动放行 (Allowed)</option>
+              <option value="pending_approval">转人工审批 (Pending)</option>
+              <option value="approved_exec">审批后执行 (Approved)</option>
+              <option value="blocked">红线/越权拦截 (Blocked)</option>
+              <option value="unauthorized">资产未授权 (Unauthorized)</option>
+              <option value="rate_limited">触发限流熔断 (RateLimited)</option>
+            </select>
+            <button class="btn btn-secondary" onclick="loadAudits()">刷新</button>
+          </div>
+        </div>
+        <div class="panel-box">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>时间 (UTC)</th>
+                  <th>智能体</th>
+                  <th>目标资产</th>
+                  <th>MCP 工具</th>
+                  <th>动作详情</th>
+                  <th>等级</th>
+                  <th>决策结果</th>
+                  <th>耗时</th>
+                  <th>输出摘要</th>
+                </tr>
+              </thead>
+              <tbody id="audits-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 通用模态框容器 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">弹窗标题</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal()">关闭</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

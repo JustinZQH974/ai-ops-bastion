@@ -1,0 +1,98 @@
+# AI Ops Bastion — AI 时代的运维堡垒机
+
+[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](./README.md)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
+
+**AI Ops Bastion** 是一套面向企业 IT 基础架构运维设计的 **集中式 MCP（Model Context Protocol）与运维 Skill 安全管控平台**。
+
+在传统多智能体运维模式中，每个智能体直接持有服务器 SSH 私钥、Windows 管理员凭据或云/安全设备高权限 API Token，一旦智能体产生幻觉失控或遭受提示词注入攻击（Prompt Injection），极易引发严重生产事故。**AI Ops Bastion** 将安全边界从“概率性的大模型”拉回到“确定性的代码网关”，作为基础设施与 AI 智能体之间的唯一安全通道。
+
+---
+
+## 核心特性
+
+### 1. 多协议基础设施统一对接
+- **Linux 服务器 (`ssh`)**：基于 Paramiko 支持密码与私钥认证，内置阻塞命令超时与无限制 `ping` 自动收敛保护。
+- **网络与安全设备 CLI (`ssh` 交互式 Shell / `telnet`)**：支持华为 VRP、H3C Comware、Cisco IOS、FortiGate 等交换机/路由器/防火墙的交互式终端与自动去分页（如 `screen-length 0 temporary`、`terminal length 0`），原生实现 RFC 854 Socket Telnet 状态机，兼容 Python 3.12+。
+- **Windows Server (`winrm`)**：基于 WinRM 支持 PowerShell / CMD 远程诊断，支持 NTLM / Basic 认证及 HTTP(5985) / HTTPS(5986)。
+- **云平台、虚拟化与安全系统 (`api`)**：支持对接 vCenter、OpenStack、Proxmox VE、公有云网关及防火墙/WAF/态势感知 REST API，网关层自动注入 Bearer Token、自定义 Header API-Key 或 Basic 认证凭据，支持内网自签名证书环境。
+
+### 2. 智能体“零凭据化”与细粒度 MCP 授权
+- 所有底层设备账密与 API 密钥均通过 **Fernet (AES-128-CBC + HMAC-SHA256)** 加密落盘，API 与前端永不明文回显。
+- 对外智能体视为不可信客户端，仅需针对平台签发的独立 `mcp_bst_...` Token 授权**安全域（Zone）**、**最高风险等级（L1/L2/L3）**与**每分钟滑动窗口速率上限**，支持一键轮换或吊销。
+
+### 3. L1 / L2 / L3 三级动作护栏与带外人工审批（Out-of-Band HITL）
+- **红线硬拦截 (`BLOCKED`)**：内置跨系统毁灭性指令拦截规则（如 `rm -rf /`、`mkfs`、`dd`、Fork 炸弹、`Format-Volume`、`write erase`、`reset saved-configuration`、子 Shell 命令替换与管道解释器绕过等）。
+- **L1 只读观测**：匹配系统/网络只读白名单命令或 `GET` API 时自动放行，并对输出执行**敏感信息正则脱敏**（自动掩码密码、Token、私钥块、设备 Cipher 密文）后再返回给大模型。
+- **L2 探测与预检**：连通性测试（`ping` / `traceroute` / `Test-NetConnection`）与配置语法检查（`nginx -t` / `--dry-run`）。
+- **L3 生产变更挂起审批**：配置修改、服务控制与写操作 API（`POST`/`PUT`/`DELETE`）默认挂起生成人工审批工单；运维工程师在 Web 控制台核验无误后点击“批准并执行”，由堡垒机直接下发执行，彻底阻断大模型二次篡改。
+
+### 4. 集中式运维 Skill（SOP 规范库）同步分发
+- 内置 Linux、Windows、网络交换路由、安全防火墙封禁红线、云与虚拟化巡检 5 套标准化运维 SOP。
+- 同时通过 **MCP Tools** (`bastion_list_skills` / `bastion_get_skill`) 与原生 **MCP Prompts / Resources** 暴露给外部智能体，实现 **“Skill 管怎么做，MCP 管能不能做”**。
+
+---
+
+## 快速部署（Docker Compose）
+
+```bash
+# 1. 准备环境变量配置
+cp .env.example .env
+# 编辑 .env 修改 BASTION_ADMIN_PASSWORD 与 BASTION_MASTER_KEY
+
+# 2. 构建并启动容器
+docker compose up -d --build
+
+# 3. 验证健康状态
+curl http://YOUR_SERVER_IP:8688/api/health
+```
+
+启动后访问 `http://YOUR_SERVER_IP:8688` 登录可视化管控台。
+
+---
+
+## 智能体 MCP 接入配置示例
+
+在管控台 **「智能体 MCP 授权」** 页面签发 Token 后，支持两种标准 MCP 协议传输模式：
+
+### 方式一：MCP Streamable HTTP（推荐，兼容 Claude / Cursor / Antigravity / Dify 等）
+```json
+{
+  "mcpServers": {
+    "ai-ops-bastion": {
+      "url": "http://YOUR_SERVER_IP:8688/mcp",
+      "headers": {
+        "Authorization": "Bearer mcp_bst_your_generated_agent_token"
+      }
+    }
+  }
+}
+```
+
+### 方式二：MCP HTTP + SSE（兼容 FastGPT 等单 URL 接入客户端）
+```text
+http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token
+```
+
+---
+
+## 暴露的 MCP 工具清单
+
+| 工具名称 | 风险级别 | 功能说明 |
+| :--- | :--- | :--- |
+| `bastion_list_assets` | L1 | 查询当前智能体授权范围内的服务器、网络、安全与云平台资产列表 |
+| `bastion_list_skills` | L1 | 查询平台集中管理的运维排障与变更规范 SOP 目录 |
+| `bastion_get_skill` | L1 | 按 `slug` 读取指定运维 Skill 的完整 Markdown 规范正文 |
+| `bastion_exec_command` | L1~L3 动态判定 | 在 SSH / WinRM / Telnet 资产上执行受控命令（自动分级、脱敏或转审批） |
+| `bastion_call_api` | L1~L3 动态判定 | 调用云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
+| `bastion_get_approval` | L1 | 查询已挂起的 L3 人工审批工单进度与执行回显 |
+
+---
+
+## 版本号规范
+
+本项目严格遵循三位语义化版本号规范 `vX.Y.Z`：
+- **首位 (`X`)**：大版本（Major），架构里程碑升级或不兼容变更；
+- **中间位 (`Y`)**：功能版本（Minor），新增协议连接器、安全管控特性或模块扩展；
+- **末位 (`Z`)**：修复版本（Patch），Bug 修复、性能优化与安全补丁。
