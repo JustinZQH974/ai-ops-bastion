@@ -5,6 +5,8 @@ import json
 import os
 import secrets
 import sqlite3
+import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -224,6 +226,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT '',
                 agent_id INTEGER,
                 agent_name TEXT NOT NULL,
                 asset_id INTEGER,
@@ -231,16 +234,71 @@ def init_db() -> None:
                 protocol TEXT NOT NULL DEFAULT '-',
                 tool_name TEXT NOT NULL,
                 action_summary TEXT NOT NULL,
+                request_payload TEXT NOT NULL DEFAULT '',
                 risk_level TEXT NOT NULL,
                 decision TEXT NOT NULL,
                 status_code INTEGER NOT NULL DEFAULT 0,
                 output_excerpt TEXT NOT NULL DEFAULT '',
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 client_ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mcp_sessions (
+                session_id TEXT PRIMARY KEY,
+                agent_id INTEGER,
+                agent_name TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'streamable_http',
+                client_name TEXT NOT NULL DEFAULT '',
+                protocol_version TEXT NOT NULL DEFAULT '',
+                client_ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                event_count INTEGER NOT NULL DEFAULT 0,
+                tool_call_count INTEGER NOT NULL DEFAULT 0,
+                blocked_count INTEGER NOT NULL DEFAULT 0,
+                approval_count INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                started_epoch_ms INTEGER NOT NULL,
+                last_active_at TEXT NOT NULL,
+                ended_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_session_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                seq_no INTEGER NOT NULL,
+                offset_ms INTEGER NOT NULL DEFAULT 0,
+                direction TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                method_or_tool TEXT NOT NULL DEFAULT '',
+                risk_level TEXT NOT NULL DEFAULT 'INFO',
+                summary TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_session_events_sid ON mcp_session_events(session_id, seq_no);
             """
         )
+
+        # Idempotent schema migrations for existing v0.1.0 / v0.2.0 SQLite DBs BEFORE creating index on new columns
+        audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
+        for col_name, col_def in [
+            ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("request_payload", "TEXT NOT NULL DEFAULT ''"),
+            ("user_agent", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in audit_cols:
+                conn.execute(f"ALTER TABLE audit_logs ADD COLUMN {col_name} {col_def}")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_sid ON audit_logs(session_id)")
+
+        approval_cols = {r["name"] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+        if "session_id" not in approval_cols:
+            conn.execute("ALTER TABLE approvals ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
 
         # Ensure all built-in Ops Skills exist (idempotent across version upgrades)
         now = utc_now_iso()
@@ -328,6 +386,7 @@ def agent_can_access_asset(agent: Dict[str, Any], asset: Dict[str, Any]) -> bool
 
 def record_audit_log(
     *,
+    session_id: str = "",
     agent_id: Optional[int],
     agent_name: str,
     asset_id: Optional[int] = None,
@@ -335,24 +394,27 @@ def record_audit_log(
     protocol: str = "-",
     tool_name: str,
     action_summary: str,
+    request_payload: str = "",
     risk_level: str,
     decision: str,
     status_code: int = 0,
     output_excerpt: str = "",
     duration_ms: int = 0,
     client_ip: str = "",
-) -> None:
+    user_agent: str = "",
+) -> int:
     conn = get_conn()
     try:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO audit_logs (
-                agent_id, agent_name, asset_id, asset_name, protocol,
-                tool_name, action_summary, risk_level, decision,
-                status_code, output_excerpt, duration_ms, client_ip, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                session_id, agent_id, agent_name, asset_id, asset_name, protocol,
+                tool_name, action_summary, request_payload, risk_level, decision,
+                status_code, output_excerpt, duration_ms, client_ip, user_agent, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                session_id or "",
                 agent_id,
                 agent_name,
                 asset_id,
@@ -360,14 +422,222 @@ def record_audit_log(
                 protocol,
                 tool_name,
                 action_summary[:500],
+                (request_payload or "")[:8000],
                 risk_level,
                 decision,
                 status_code,
-                (output_excerpt or "")[:2000],
+                (output_excerpt or "")[:4000],
                 duration_ms,
                 client_ip,
+                (user_agent or "")[:300],
                 utc_now_iso(),
             ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def ensure_mcp_session(
+    *,
+    session_id: Optional[str] = None,
+    agent_id: Optional[int],
+    agent_name: str,
+    transport: str = "streamable_http",
+    client_ip: str = "",
+    user_agent: str = "",
+    force_new: bool = False,
+    status_val: str = "active",
+) -> str:
+    """Resolve an existing MCP session or open a new session trace for audit replay."""
+    now_iso = utc_now_iso()
+    now_ms = int(time.time() * 1000)
+    conn = get_conn()
+    try:
+        if session_id and not force_new:
+            row = conn.execute("SELECT session_id FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE mcp_sessions SET last_active_at = ? WHERE session_id = ?",
+                    (now_iso, session_id),
+                )
+                conn.commit()
+                return session_id
+
+        # For stateless Streamable HTTP clients that omit Mcp-Session-Id after initialize,
+        # reuse recent active session within 15 minutes from same agent + client_ip
+        if not session_id and not force_new and agent_id is not None and transport == "streamable_http":
+            cutoff_ms = now_ms - 15 * 60 * 1000
+            recent = conn.execute(
+                """
+                SELECT session_id FROM mcp_sessions
+                WHERE agent_id = ? AND client_ip = ? AND transport = 'streamable_http'
+                  AND status = 'active' AND started_epoch_ms >= ?
+                ORDER BY started_epoch_ms DESC LIMIT 1
+                """,
+                (agent_id, client_ip, cutoff_ms),
+            ).fetchone()
+            if recent:
+                sid = recent["session_id"]
+                conn.execute("UPDATE mcp_sessions SET last_active_at = ? WHERE session_id = ?", (now_iso, sid))
+                conn.commit()
+                return sid
+
+        new_sid = session_id or f"ms_{uuid.uuid4().hex[:20]}"
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO mcp_sessions (
+                session_id, agent_id, agent_name, transport, client_name, protocol_version,
+                client_ip, user_agent, status, event_count, tool_call_count, blocked_count,
+                approval_count, started_at, started_epoch_ms, last_active_at
+            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+            """,
+            (
+                new_sid,
+                agent_id,
+                agent_name,
+                transport,
+                (user_agent or "MCP-Client")[:120],
+                client_ip,
+                (user_agent or "")[:300],
+                status_val,
+                now_iso,
+                now_ms,
+                now_iso,
+            ),
+        )
+        conn.commit()
+        return new_sid
+    finally:
+        conn.close()
+
+
+def update_mcp_session_client_info(session_id: str, client_name: str, protocol_version: str) -> None:
+    if not session_id:
+        return
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE mcp_sessions
+            SET client_name = COALESCE(NULLIF(?, ''), client_name),
+                protocol_version = COALESCE(NULLIF(?, ''), protocol_version),
+                last_active_at = ?
+            WHERE session_id = ?
+            """,
+            (client_name[:120], protocol_version[:40], utc_now_iso(), session_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def append_session_event(
+    *,
+    session_id: str,
+    direction: str,
+    event_type: str,
+    method_or_tool: str = "",
+    risk_level: str = "INFO",
+    summary: str = "",
+    payload_obj: Any = None,
+    duration_ms: int = 0,
+    is_tool_call: bool = False,
+    is_blocked: bool = False,
+    is_approval: bool = False,
+) -> int:
+    """Append a protocol or execution frame into mcp_session_events for replay."""
+    if not session_id:
+        return 0
+    now_iso = utc_now_iso()
+    now_ms = int(time.time() * 1000)
+
+    if isinstance(payload_obj, str):
+        payload_str = payload_obj[:32000]
+    elif payload_obj is not None:
+        try:
+            payload_str = json.dumps(payload_obj, ensure_ascii=False, indent=2)[:32000]
+        except Exception:
+            payload_str = str(payload_obj)[:32000]
+    else:
+        payload_str = ""
+
+    conn = get_conn()
+    try:
+        sess = conn.execute(
+            "SELECT started_epoch_ms, event_count FROM mcp_sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if not sess:
+            return 0
+
+        offset_ms = max(0, now_ms - int(sess["started_epoch_ms"]))
+        seq_no = int(sess["event_count"]) + 1
+
+        cur = conn.execute(
+            """
+            INSERT INTO mcp_session_events (
+                session_id, seq_no, offset_ms, direction, event_type,
+                method_or_tool, risk_level, summary, payload_json, duration_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                seq_no,
+                offset_ms,
+                direction,
+                event_type,
+                method_or_tool[:120],
+                risk_level,
+                summary[:500],
+                payload_str,
+                duration_ms,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE mcp_sessions SET
+                event_count = ?,
+                tool_call_count = tool_call_count + ?,
+                blocked_count = blocked_count + ?,
+                approval_count = approval_count + ?,
+                last_active_at = ?
+            WHERE session_id = ?
+            """,
+            (
+                seq_no,
+                1 if is_tool_call else 0,
+                1 if is_blocked else 0,
+                1 if is_approval else 0,
+                now_iso,
+                session_id,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def close_mcp_session(session_id: str, reason: str = "连接已关闭") -> None:
+    if not session_id:
+        return
+    append_session_event(
+        session_id=session_id,
+        direction="bastion_guardrail",
+        event_type="conn_close",
+        method_or_tool="disconnect",
+        risk_level="INFO",
+        summary=reason,
+    )
+    conn = get_conn()
+    try:
+        now = utc_now_iso()
+        conn.execute(
+            "UPDATE mcp_sessions SET status = 'closed', ended_at = ?, last_active_at = ? WHERE session_id = ?",
+            (now, now, session_id),
         )
         conn.commit()
     finally:

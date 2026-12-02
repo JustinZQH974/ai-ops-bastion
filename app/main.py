@@ -1,12 +1,14 @@
 """Main FastAPI application for AI Ops Bastion — Admin Control Plane + MCP Gateway."""
 
 import asyncio
+import csv
+import io
 import json
 import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -16,6 +18,7 @@ from app.config import APP_DESCRIPTION, APP_NAME, APP_TAG, APP_VERSION
 from app.connectors import CONNECTORS, get_connector
 from app.crypto import decrypt_credentials, encrypt_credentials
 from app.database import (
+    append_session_event,
     generate_agent_token,
     get_asset_with_decrypted_creds,
     get_conn,
@@ -170,6 +173,7 @@ def dashboard_stats(_admin: Dict[str, Any] = Depends(require_admin)):
         total_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
         pending_approvals = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").fetchone()["c"]
         total_audits = conn.execute("SELECT COUNT(*) AS c FROM audit_logs").fetchone()["c"]
+        total_sessions = conn.execute("SELECT COUNT(*) AS c FROM mcp_sessions").fetchone()["c"]
         blocked_audits = conn.execute(
             "SELECT COUNT(*) AS c FROM audit_logs WHERE decision IN ('blocked', 'unauthorized', 'rate_limited')"
         ).fetchone()["c"]
@@ -186,6 +190,7 @@ def dashboard_stats(_admin: Dict[str, Any] = Depends(require_admin)):
             "active_skills": total_skills,
             "pending_approvals": pending_approvals,
             "total_calls": total_audits,
+            "mcp_sessions_total": total_sessions,
             "blocked_calls": blocked_audits,
             "recent_logs": recent_logs,
         }
@@ -606,6 +611,7 @@ async def review_approval(
 
     reviewer = admin.get("sub", "admin")
     now = utc_now_iso()
+    sess_id = ticket.get("session_id") or ""
 
     if req.action == "reject":
         conn = get_conn()
@@ -621,7 +627,20 @@ async def review_approval(
         finally:
             conn.close()
 
+        if sess_id:
+            append_session_event(
+                session_id=sess_id,
+                direction="admin_review",
+                event_type="human_approval",
+                method_or_tool=f"Approval #{approval_id}",
+                risk_level="BLOCKED",
+                summary=f"管理员 [{reviewer}] 驳回 L3 变更工单 #{approval_id}",
+                payload_obj={"approval_id": approval_id, "reviewer": reviewer, "action": "reject", "note": req.review_note},
+                is_blocked=True,
+            )
+
         record_audit_log(
+            session_id=sess_id,
             agent_id=ticket["agent_id"],
             agent_name=ticket["agent_name"],
             asset_id=ticket["asset_id"],
@@ -663,7 +682,26 @@ async def review_approval(
     finally:
         conn.close()
 
+    if sess_id:
+        append_session_event(
+            session_id=sess_id,
+            direction="admin_review",
+            event_type="human_approval",
+            method_or_tool=f"Approval #{approval_id} -> {asset['name']}",
+            risk_level="L3",
+            summary=f"管理员 [{reviewer}] 批准并代执行工单 #{approval_id} ({final_status}, {exec_res.duration_ms}ms)",
+            payload_obj={
+                "approval_id": approval_id,
+                "reviewer": reviewer,
+                "status": final_status,
+                "payload": payload,
+                "execution_output": sanitized_out[:8000],
+            },
+            duration_ms=exec_res.duration_ms,
+        )
+
     record_audit_log(
+        session_id=sess_id,
         agent_id=ticket["agent_id"],
         agent_name=ticket["agent_name"],
         asset_id=asset["id"],
@@ -671,10 +709,11 @@ async def review_approval(
         protocol=asset["protocol"],
         tool_name="approval_execute",
         action_summary=f"批准执行审批单 #{approval_id}: {json.dumps(payload, ensure_ascii=False)[:200]}",
+        request_payload=json.dumps(payload, ensure_ascii=False),
         risk_level="L3",
         decision="approved_exec",
         status_code=exec_res.exit_code,
-        output_excerpt=sanitized_out[:1000],
+        output_excerpt=sanitized_out[:2000],
         duration_ms=exec_res.duration_ms,
     )
     return {
@@ -686,12 +725,116 @@ async def review_approval(
     }
 
 
-# -------------------- Audit Logs --------------------
+# -------------------- MCP Sessions & Audit Replay --------------------
+
+@app.get("/api/mcp-sessions")
+def list_mcp_sessions(
+    limit: int = Query(default=100, ge=1, le=500),
+    agent_name: Optional[str] = Query(default=None),
+    transport: Optional[str] = Query(default=None),
+    has_blocked: Optional[bool] = Query(default=None),
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    clauses: List[str] = []
+    params: List[Any] = []
+    if agent_name:
+        clauses.append("agent_name LIKE ?")
+        params.append(f"%{agent_name.strip()}%")
+    if transport:
+        clauses.append("transport = ?")
+        params.append(transport.strip())
+    if has_blocked is True:
+        clauses.append("blocked_count > 0")
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM mcp_sessions {where_sql} ORDER BY started_epoch_ms DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/mcp-sessions/{session_id}/replay")
+def get_mcp_session_replay(session_id: str, _admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        s_row = conn.execute("SELECT * FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if not s_row:
+            raise HTTPException(status_code=404, detail="MCP 会话记录不存在")
+        e_rows = conn.execute(
+            "SELECT * FROM mcp_session_events WHERE session_id = ? ORDER BY seq_no ASC",
+            (session_id,),
+        ).fetchall()
+        events = []
+        for r in e_rows:
+            d = dict(r)
+            raw_p = d.pop("payload_json", "")
+            if raw_p:
+                try:
+                    d["payload"] = json.loads(raw_p)
+                except Exception:
+                    d["payload"] = raw_p
+            else:
+                d["payload"] = None
+            events.append(d)
+        total_span_ms = events[-1]["offset_ms"] if events else 0
+        return {
+            "session": dict(s_row),
+            "total_duration_ms": total_span_ms,
+            "event_count": len(events),
+            "events": events,
+        }
+    finally:
+        conn.close()
+
+
+# -------------------- Audit Logs & Compliance Export --------------------
 
 @app.get("/api/audit-logs")
 def list_audit_logs(
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=150, ge=1, le=1000),
     decision: Optional[str] = Query(default=None),
+    agent_name: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None),
+    keyword: Optional[str] = Query(default=None),
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    clauses: List[str] = []
+    params: List[Any] = []
+    if decision:
+        clauses.append("decision = ?")
+        params.append(decision.strip())
+    if agent_name:
+        clauses.append("agent_name LIKE ?")
+        params.append(f"%{agent_name.strip()}%")
+    if session_id:
+        clauses.append("session_id = ?")
+        params.append(session_id.strip())
+    if keyword:
+        kw = f"%{keyword.strip()}%"
+        clauses.append("(action_summary LIKE ? OR asset_name LIKE ? OR tool_name LIKE ?)")
+        params.extend([kw, kw, kw])
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/audit-logs/export/csv")
+def export_audit_logs_csv(
+    decision: Optional[str] = Query(default=None),
+    limit: int = Query(default=1000, ge=1, le=5000),
     _admin: Dict[str, Any] = Depends(require_admin),
 ):
     conn = get_conn()
@@ -703,7 +846,39 @@ def list_audit_logs(
             ).fetchall()
         else:
             rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
+
+        buf = io.StringIO()
+        buf.write("\ufeff")  # UTF-8 BOM for Excel compatibility
+        writer = csv.writer(buf)
+        writer.writerow([
+            "ID", "CreatedAt(UTC)", "SessionID", "AgentName", "ClientIP",
+            "AssetName", "Protocol", "ToolName", "RiskLevel", "Decision",
+            "StatusCode", "DurationMs", "ActionSummary", "OutputExcerpt",
+        ])
+        for r in rows:
+            writer.writerow([
+                r["id"], r["created_at"], r["session_id"], r["agent_name"], r["client_ip"],
+                r["asset_name"], r["protocol"], r["tool_name"], r["risk_level"], r["decision"],
+                r["status_code"], r["duration_ms"], r["action_summary"], r["output_excerpt"],
+            ])
+        csv_bytes = buf.getvalue().encode("utf-8")
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="bastion_mcp_audit_logs.csv"'},
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/audit-logs/{log_id}")
+def get_audit_log_detail(log_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="审计记录不存在")
+        return dict(row)
     finally:
         conn.close()
 

@@ -1,8 +1,17 @@
-/* Frontend Control Plane Logic for AI Ops Bastion */
+/* Frontend Control Plane & Interactive MCP Session Replay Player for AI Ops Bastion v0.3.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
 let cachedAssets = [];
 let cachedSkills = [];
+
+// Replay Player State
+let replayState = {
+  data: null,
+  idx: 0,
+  playing: false,
+  speed: 1,
+  timer: null,
+};
 
 function showToast(msg) {
   const el = document.getElementById("toast");
@@ -37,17 +46,23 @@ async function apiFetch(path, options = {}) {
   return data;
 }
 
-function openModal(title, htmlContent) {
+function openModal(title, htmlContent, wide = false) {
+  stopReplayTimer();
+  const box = document.getElementById("modal-box");
+  if (wide) box.classList.add("modal-wide");
+  else box.classList.remove("modal-wide");
   document.getElementById("modal-title").textContent = title;
   document.getElementById("modal-body").innerHTML = htmlContent;
   document.getElementById("modal-backdrop").classList.remove("hidden");
 }
 
 function closeModal() {
+  stopReplayTimer();
   document.getElementById("modal-backdrop").classList.add("hidden");
 }
 
 function logout() {
+  stopReplayTimer();
   authToken = "";
   localStorage.removeItem("bastion_jwt");
   document.getElementById("app-view").classList.add("hidden");
@@ -89,6 +104,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     if (tab === "agents") loadAgents();
     if (tab === "skills") loadSkills();
     if (tab === "approvals") loadApprovals();
+    if (tab === "replays") loadSessions();
     if (tab === "audits") loadAudits();
   });
 });
@@ -108,10 +124,10 @@ async function enterApp() {
 async function loadOverview() {
   try {
     const s = await apiFetch("/api/dashboard/stats");
-    document.getElementById("sidebar-version").textContent = s.version || "v0.1.0";
+    document.getElementById("sidebar-version").textContent = s.version || "v0.3.0";
     document.getElementById("stat-assets").textContent = s.assets_total;
     document.getElementById("stat-agents").textContent = s.active_agents;
-    document.getElementById("stat-skills").textContent = s.active_skills;
+    document.getElementById("stat-sessions").textContent = s.mcp_sessions_total ?? 0;
     document.getElementById("stat-approvals").textContent = s.pending_approvals;
     document.getElementById("stat-calls").textContent = s.total_calls;
     document.getElementById("stat-blocked").textContent = s.blocked_calls;
@@ -126,7 +142,7 @@ async function loadOverview() {
 
     const tbody = document.getElementById("overview-logs-tbody");
     if (!s.recent_logs.length) {
-      tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-muted);text-align:center;">暂无 MCP 调用审计记录</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="color:var(--text-muted);text-align:center;">暂无 MCP 调用审计记录</td></tr>`;
     } else {
       tbody.innerHTML = s.recent_logs
         .map(
@@ -138,6 +154,11 @@ async function loadOverview() {
             <td class="mono">${escapeHtml(l.action_summary)}</td>
             <td>${riskPill(l.risk_level)}</td>
             <td>${riskPill(l.decision)}</td>
+            <td>${
+              l.session_id
+                ? `<button class="btn btn-secondary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">▶ 回放</button>`
+                : "-"
+            }</td>
           </tr>`
         )
         .join("");
@@ -170,7 +191,7 @@ async function runPolicySim() {
   }
 }
 
-/* -------------------- Multi-Protocol Assets -------------------- */
+/* -------------------- Multi-Protocol & SQL Assets -------------------- */
 async function loadAssets() {
   try {
     cachedAssets = await apiFetch("/api/assets");
@@ -324,10 +345,10 @@ function renderProtoFields(proto) {
 
 function openAssetModal() {
   openModal(
-    "纳管基础设施设备 / 云平台资产",
+    "纳管基础设施设备 / 数据库 / 云平台资产",
     `
     <div class="form-row">
-      <div class="form-group"><label>资产名称</label><input type="text" id="a-name" placeholder="如 prod-linux-app01 / core-fw-01" /></div>
+      <div class="form-group"><label>资产名称</label><input type="text" id="a-name" placeholder="如 prod-linux-01 / prod-pg-db01" /></div>
       <div class="form-group">
         <label>设备/系统类别</label>
         <select id="a-cat">
@@ -372,18 +393,14 @@ window.onProtoChange = function () {
   const proto = document.getElementById("a-proto").value;
   const portMap = { ssh: 22, winrm: 5985, sql: 5432, api: 443, telnet: 23 };
   document.getElementById("a-port").value = portMap[proto] || 22;
-  if (proto === "sql") {
-    document.getElementById("a-cat").value = "database";
-  }
+  if (proto === "sql") document.getElementById("a-cat").value = "database";
   document.getElementById("proto-dynamic-fields").innerHTML = renderProtoFields(proto);
 };
 
 window.onSqlEngineChange = function () {
   const eng = document.getElementById("f-db-engine")?.value;
   const dbPorts = { postgresql: 5432, mysql: 3306, sqlserver: 1433, oracle: 1521 };
-  if (eng && dbPorts[eng]) {
-    document.getElementById("a-port").value = dbPorts[eng];
-  }
+  if (eng && dbPorts[eng]) document.getElementById("a-port").value = dbPorts[eng];
 };
 
 window.submitAsset = async function () {
@@ -541,13 +558,13 @@ function openAgentModal() {
   openModal(
     "签发外部智能体 MCP 接入授权",
     `
-    <div class="form-group"><label>智能体标识名称</label><input type="text" id="ag-name" placeholder="如 noc-巡检智能体 / sec-应急响应助手" /></div>
+    <div class="form-group"><label>智能体标识名称</label><input type="text" id="ag-name" placeholder="如 noc-巡检智能体 / dba-诊断助手" /></div>
     <div class="form-row">
       <div class="form-group">
         <label>最高工具风险授权等级</label>
         <select id="ag-level">
           <option value="L1">L1 — 仅允许只读巡检与日志排查（推荐默认）</option>
-          <option value="L2">L2 — 允许只读 + 网络探测 / Dry-Run 预检</option>
+          <option value="L2">L2 — 允许只读 + 网络探测 / EXPLAIN 预检</option>
           <option value="L3">L3 — 允许发起生产变更请求</option>
         </select>
       </div>
@@ -800,12 +817,254 @@ window.showApprovalOutput = function (text) {
   openModal("审批单执行结果回显", `<pre class="code-block">${escapeHtml(text || "(无输出)")}</pre>`);
 };
 
-/* -------------------- Audit Logs -------------------- */
+/* -------------------- MCP Session Audit & Interactive Replay Player -------------------- */
+const DIRECTION_LABELS = {
+  agent_to_bastion: "Agent → 堡垒机",
+  bastion_guardrail: "堡垒机安全护栏",
+  bastion_to_asset: "堡垒机 → 目标资产",
+  admin_review: "管理员带外审批",
+  bastion_to_agent: "堡垒机 → Agent",
+};
+
+async function loadSessions() {
+  try {
+    const ag = document.getElementById("replay-agent-filter").value.trim();
+    const tr = document.getElementById("replay-transport-filter").value;
+    const rk = document.getElementById("replay-risk-filter").value;
+    const params = new URLSearchParams({ limit: "120" });
+    if (ag) params.set("agent_name", ag);
+    if (tr) params.set("transport", tr);
+    if (rk === "true") params.set("has_blocked", "true");
+
+    const rows = await apiFetch(`/api/mcp-sessions?${params.toString()}`);
+    const tbody = document.getElementById("sessions-tbody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">暂无智能体 MCP 对接录制会话</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((s) => {
+        const riskSummary =
+          s.blocked_count > 0
+            ? `<span class="pill pill-blocked">拦截 ${s.blocked_count}</span> `
+            : `<span class="pill pill-l1">无违规</span> `;
+        const apprBadge =
+          s.approval_count > 0 ? `<span class="pill pill-l3">L3审批 ${s.approval_count}</span>` : "";
+        return `<tr>
+          <td><code>${escapeHtml(s.session_id)}</code></td>
+          <td><strong>${escapeHtml(s.agent_name)}</strong></td>
+          <td style="font-size:12px;">${escapeHtml(s.client_name || "-")} ${s.protocol_version ? `<span class="mono">(${escapeHtml(s.protocol_version)})</span>` : ""}</td>
+          <td><span class="pill pill-proto">${escapeHtml(s.transport)}</span></td>
+          <td class="mono">${escapeHtml(s.client_ip || "-")}</td>
+          <td class="mono">${s.event_count} 帧 / ${s.tool_call_count} 次调用</td>
+          <td>${riskSummary}${apprBadge}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(s.started_at)}</td>
+          <td>
+            <button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(s.session_id)}')">▶ 过程回放</button>
+            <button class="btn btn-secondary btn-sm" onclick="downloadSessionReplay('${escapeHtml(s.session_id)}')">⬇ 归档</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function stopReplayTimer() {
+  replayState.playing = false;
+  if (replayState.timer) {
+    clearTimeout(replayState.timer);
+    replayState.timer = null;
+  }
+}
+
+window.openReplayPlayer = async function (sessionId) {
+  try {
+    const rep = await apiFetch(`/api/mcp-sessions/${encodeURIComponent(sessionId)}/replay`);
+    replayState = { data: rep, idx: 0, playing: false, speed: 1, timer: null };
+
+    const s = rep.session;
+    const maxIdx = Math.max(0, rep.events.length - 1);
+    openModal(
+      `MCP 对接全过程审计回放 — [${s.agent_name}] (${s.session_id})`,
+      `
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+        <span>通道: <code>${escapeHtml(s.transport)}</code> · 客户端: <code>${escapeHtml(s.client_name || "-")}</code> · 来源IP: <code>${escapeHtml(s.client_ip || "-")}</code></span>
+        <span>建连时间: <code>${escapeHtml(s.started_at)}</code> · 总录制帧数: <strong>${rep.events.length}</strong></span>
+      </div>
+      <div class="replay-toolbar">
+        <button id="rp-play-btn" class="btn btn-primary btn-sm" onclick="toggleReplayPlay()">▶ 自动回放</button>
+        <button class="btn btn-secondary btn-sm" onclick="seekReplay(0)">⏮ 首帧</button>
+        <button class="btn btn-secondary btn-sm" onclick="stepReplay(-1)">◀ 上一帧</button>
+        <button class="btn btn-secondary btn-sm" onclick="stepReplay(1)">下一帧 ▶</button>
+        <select id="rp-speed" onchange="changeReplaySpeed()" style="width:86px;padding:5px 8px;font-size:12px;">
+          <option value="1">1.0x 倍速</option>
+          <option value="2">2.0x 倍速</option>
+          <option value="4">4.0x 倍速</option>
+        </select>
+        <input type="range" id="rp-scrubber" class="replay-scrubber" min="0" max="${maxIdx}" value="0" oninput="seekReplay(Number(this.value))" />
+        <span id="rp-progress-label" class="mono" style="min-width:140px;text-align:right;">帧 1/${rep.events.length} (+0ms)</span>
+      </div>
+      <div class="replay-grid">
+        <div id="rp-timeline" class="replay-timeline"></div>
+        <div id="rp-inspector" class="replay-inspector"></div>
+      </div>
+      `,
+      true
+    );
+    renderReplayFrame();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function renderReplayFrame() {
+  const rep = replayState.data;
+  if (!rep || !rep.events.length) {
+    document.getElementById("rp-timeline").innerHTML = `<div style="color:var(--text-muted);padding:20px;">该会话暂无录制帧</div>`;
+    return;
+  }
+  const cur = replayState.idx;
+  const ev = rep.events[cur];
+
+  const playBtn = document.getElementById("rp-play-btn");
+  if (playBtn) playBtn.textContent = replayState.playing ? "⏸ 暂停回放" : "▶ 自动回放";
+
+  const scrubber = document.getElementById("rp-scrubber");
+  if (scrubber) scrubber.value = String(cur);
+
+  const prog = document.getElementById("rp-progress-label");
+  if (prog) prog.textContent = `帧 ${cur + 1}/${rep.events.length} (+${ev.offset_ms}ms)`;
+
+  const timelineEl = document.getElementById("rp-timeline");
+  timelineEl.innerHTML = rep.events
+    .map((item, i) => {
+      const stateCls = i === cur ? "current" : i < cur ? "passed" : "future";
+      const dirLabel = DIRECTION_LABELS[item.direction] || item.direction;
+      return `
+        <div id="rp-step-${i}" class="replay-step ${stateCls}" onclick="seekReplay(${i})">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <span class="dir-tag dir-${escapeHtml(item.direction)}">#${item.seq_no} ${escapeHtml(dirLabel)}</span>
+            <span class="mono" style="font-size:11px;color:var(--text-muted);">+${item.offset_ms}ms</span>
+          </div>
+          <div style="font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;gap:6px;">
+            <span>${escapeHtml(item.method_or_tool || item.event_type)}</span>
+            ${item.risk_level && item.risk_level !== "INFO" ? riskPill(item.risk_level) : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(item.summary)}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const activeStepEl = document.getElementById(`rp-step-${cur}`);
+  if (activeStepEl) {
+    activeStepEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  const payloadFormatted =
+    typeof ev.payload === "string"
+      ? ev.payload
+      : ev.payload !== null && ev.payload !== undefined
+      ? JSON.stringify(ev.payload, null, 2)
+      : "(无附加报文载荷)";
+
+  document.getElementById("rp-inspector").innerHTML = `
+    <div class="inspector-meta">
+      <div><span style="color:var(--text-muted);">帧序号：</span><code>#${ev.seq_no} (${escapeHtml(ev.event_type)})</code></div>
+      <div><span style="color:var(--text-muted);">交互流向：</span><strong>${escapeHtml(DIRECTION_LABELS[ev.direction] || ev.direction)}</strong></div>
+      <div><span style="color:var(--text-muted);">发生时间：</span><code style="font-size:11.5px;">${escapeHtml(ev.created_at)}</code></div>
+      <div><span style="color:var(--text-muted);">耗时 / 偏移：</span><code>${ev.duration_ms}ms / +${ev.offset_ms}ms</code></div>
+    </div>
+    <div>
+      <div style="font-size:13px;font-weight:600;margin-bottom:6px;">事件摘要：${escapeHtml(ev.summary)}</div>
+      <label>双向协议报文 / 策略裁决 / 脱敏终端回显详情</label>
+      <pre class="code-block" style="max-height:370px;">${escapeHtml(payloadFormatted)}</pre>
+    </div>
+  `;
+}
+
+function scheduleNextReplayTick() {
+  if (!replayState.playing || !replayState.data) return;
+  const events = replayState.data.events;
+  if (replayState.idx >= events.length - 1) {
+    stopReplayTimer();
+    renderReplayFrame();
+    showToast("会话过程回放已完成");
+    return;
+  }
+  const curOffset = events[replayState.idx].offset_ms;
+  const nextOffset = events[replayState.idx + 1].offset_ms;
+  // Compress long idle thinking pauses to max 1400ms, minimum 420ms for visual readability
+  const rawDelta = Math.min(Math.max(nextOffset - curOffset, 450), 1400);
+  const waitMs = Math.max(150, Math.round(rawDelta / replayState.speed));
+
+  replayState.timer = setTimeout(() => {
+    replayState.idx += 1;
+    renderReplayFrame();
+    scheduleNextReplayTick();
+  }, waitMs);
+}
+
+window.toggleReplayPlay = function () {
+  if (!replayState.data || !replayState.data.events.length) return;
+  if (replayState.playing) {
+    stopReplayTimer();
+    renderReplayFrame();
+  } else {
+    if (replayState.idx >= replayState.data.events.length - 1) {
+      replayState.idx = 0;
+    }
+    replayState.playing = true;
+    renderReplayFrame();
+    scheduleNextReplayTick();
+  }
+};
+
+window.seekReplay = function (targetIdx) {
+  stopReplayTimer();
+  if (!replayState.data) return;
+  const max = Math.max(0, replayState.data.events.length - 1);
+  replayState.idx = Math.min(Math.max(0, targetIdx), max);
+  renderReplayFrame();
+};
+
+window.stepReplay = function (delta) {
+  if (!replayState.data) return;
+  seekReplay(replayState.idx + delta);
+};
+
+window.changeReplaySpeed = function () {
+  const sp = Number(document.getElementById("rp-speed")?.value || 1);
+  replayState.speed = sp;
+};
+
+window.downloadSessionReplay = async function (sessionId) {
+  try {
+    const rep = await apiFetch(`/api/mcp-sessions/${encodeURIComponent(sessionId)}/replay`);
+    const blob = new Blob([JSON.stringify(rep, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `mcp_session_replay_${sessionId}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- Full Audit Logs & CSV Export -------------------- */
 async function loadAudits() {
   try {
     const filter = document.getElementById("audit-filter").value;
-    const qs = filter ? `?decision=${encodeURIComponent(filter)}&limit=150` : "?limit=150";
-    const rows = await apiFetch(`/api/audit-logs${qs}`);
+    const kw = document.getElementById("audit-kw").value.trim();
+    const params = new URLSearchParams({ limit: "200" });
+    if (filter) params.set("decision", filter);
+    if (kw) params.set("keyword", kw);
+
+    const rows = await apiFetch(`/api/audit-logs?${params.toString()}`);
     const tbody = document.getElementById("audits-tbody");
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">暂无符合条件的审计日志</td></tr>`;
@@ -816,14 +1075,21 @@ async function loadAudits() {
         (l) => `<tr>
           <td class="mono">#${l.id}</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
-          <td>${escapeHtml(l.agent_name)}</td>
+          <td><strong>${escapeHtml(l.agent_name)}</strong><div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(l.client_ip || "-")}</div></td>
           <td>${escapeHtml(l.asset_name)}</td>
           <td><code>${escapeHtml(l.tool_name)}</code></td>
-          <td class="mono">${escapeHtml(l.action_summary)}</td>
+          <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
           <td>${riskPill(l.risk_level)}</td>
           <td>${riskPill(l.decision)}</td>
           <td class="mono">${l.duration_ms}ms</td>
-          <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.output_excerpt)}">${escapeHtml(l.output_excerpt)}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="inspectAuditLog(${l.id})">报文详情</button>
+            ${
+              l.session_id
+                ? `<button class="btn btn-primary btn-sm" onclick="openReplayPlayer('${escapeHtml(l.session_id)}')">▶ 回放</button>`
+                : ""
+            }
+          </td>
         </tr>`
       )
       .join("");
@@ -831,6 +1097,64 @@ async function loadAudits() {
     showToast(err.message);
   }
 }
+
+window.inspectAuditLog = async function (logId) {
+  try {
+    const d = await apiFetch(`/api/audit-logs/${logId}`);
+    openModal(
+      `安全审计事件详情 #${d.id}`,
+      `
+      <div class="inspector-meta" style="margin-bottom:14px;">
+        <div><span style="color:var(--text-muted);">时间：</span><code>${escapeHtml(d.created_at)}</code></div>
+        <div><span style="color:var(--text-muted);">智能体：</span><strong>${escapeHtml(d.agent_name)}</strong></div>
+        <div><span style="color:var(--text-muted);">来源 IP：</span><code>${escapeHtml(d.client_ip || "-")}</code></div>
+        <div><span style="color:var(--text-muted);">关联会话：</span><code>${escapeHtml(d.session_id || "-")}</code></div>
+        <div><span style="color:var(--text-muted);">目标资产：</span><code>${escapeHtml(d.asset_name)} (${escapeHtml(d.protocol)})</code></div>
+        <div><span style="color:var(--text-muted);">风险 / 决策：</span>${riskPill(d.risk_level)} ${riskPill(d.decision)}</div>
+      </div>
+      <div class="form-group">
+        <label>客户端 User-Agent</label>
+        <pre class="code-block">${escapeHtml(d.user_agent || "-")}</pre>
+      </div>
+      <div class="form-group">
+        <label>请求入参载荷 (已脱敏)</label>
+        <pre class="code-block">${escapeHtml(d.request_payload || d.action_summary || "-")}</pre>
+      </div>
+      <div class="form-group">
+        <label>执行回显 / 拦截原因摘要 (已脱敏)</label>
+        <pre class="code-block">${escapeHtml(d.output_excerpt || "-")}</pre>
+      </div>
+      ${
+        d.session_id
+          ? `<div class="modal-footer"><button class="btn btn-primary" onclick="openReplayPlayer('${escapeHtml(d.session_id)}')">▶ 打开完整会话过程回放</button></div>`
+          : ""
+      }
+      `
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.exportAuditsCsv = async function () {
+  try {
+    const filter = document.getElementById("audit-filter").value;
+    const qs = filter ? `?decision=${encodeURIComponent(filter)}` : "";
+    const resp = await fetch(`/api/audit-logs/export/csv${qs}`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!resp.ok) throw new Error("导出审计报表失败");
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `bastion_mcp_audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
 
 /* Boot */
 if (authToken) {

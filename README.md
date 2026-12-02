@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -30,8 +30,12 @@
 - **L3 生产变更挂起审批**：配置修改、服务控制与写操作 API（`POST`/`PUT`/`DELETE`）默认挂起生成人工审批工单；运维工程师在 Web 控制台核验无误后点击“批准并执行”，由堡垒机直接下发执行，彻底阻断大模型二次篡改。
 
 ### 4. 集中式运维 Skill（SOP 规范库）同步分发
-- 内置 Linux、Windows、网络交换路由、安全防火墙封禁红线、云与虚拟化巡检 5 套标准化运维 SOP。
+- 内置 Linux、Windows、企业数据库、网络交换路由、安全防火墙封禁红线、云与虚拟化巡检 6 套标准化运维 SOP。
 - 同时通过 **MCP Tools** (`bastion_list_skills` / `bastion_get_skill`) 与原生 **MCP Prompts / Resources** 暴露给外部智能体，实现 **“Skill 管怎么做，MCP 管能不能做”**。
+
+### 5. 智能体对接 MCP 全链路审计与交互式过程回放 (`v0.3.0+`)
+- **全生命周期会话录制**：自动捕获智能体接入鉴权（含非法/吊销 Token 探测告警）、`initialize` 协议握手、工具发现、每次 `JSON-RPC` 双向报文、安全护栏风险裁决、底层设备/数据库执行耗时以及管理员带外人工审批事件。
+- **交互式过程回放播放器**：Web 管控台内置可视化时序回放器（支持 `1x` / `2x` / `4x` 倍速自动回放、单步调试、时间轴拖拽、双向报文检视与单会话 JSON 取证录像归档导出），并提供全链路审计日志 CSV 合规报表导出。
 
 ---
 
