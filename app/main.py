@@ -14,6 +14,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.ai_defense import (
+    ensure_default_ai_defense_settings,
+    get_ai_defense_settings,
+    llm_proxy_router,
+    save_ai_defense_settings,
+)
 from app.audit_chain import verify_audit_hash_chain
 from app.auth import (
     create_totp_preauth_jwt,
@@ -61,6 +67,13 @@ from app.guardrail import (
     save_danger_guard_settings,
     validate_rule_pattern,
 )
+from app.jit_service import (
+    create_jit_grant,
+    list_config_snapshots,
+    list_jit_grants,
+    record_config_snapshot,
+    revoke_jit_grant,
+)
 from app.mcp_gateway import mcp_router
 from app.mfa import (
     ensure_default_mfa_provider,
@@ -95,6 +108,7 @@ async def lifespan(app: FastAPI):
     ensure_default_admin_and_providers()
     ensure_default_mfa_provider()
     ensure_default_danger_guard()
+    ensure_default_ai_defense_settings()
     yield
 
 
@@ -106,6 +120,7 @@ app = FastAPI(
 )
 
 app.include_router(mcp_router)
+app.include_router(llm_proxy_router)
 
 
 # -------------------- Pydantic Request Schemas --------------------
@@ -239,6 +254,7 @@ class AssetCreateRequest(BaseModel):
     extra_config: Dict[str, Any] = Field(default_factory=dict)
     tags: str = ""
     description: str = ""
+    is_honeypot: bool = False
     enabled: bool = True
 
 
@@ -253,6 +269,7 @@ class AssetUpdateRequest(BaseModel):
     extra_config: Optional[Dict[str, Any]] = None
     tags: Optional[str] = None
     description: Optional[str] = None
+    is_honeypot: Optional[bool] = None
     enabled: Optional[bool] = None
 
 
@@ -338,6 +355,27 @@ class DangerRuleUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
+class AiDefenseSettingsRequest(BaseModel):
+    config: Dict[str, Any] = Field(default_factory=dict)
+    secrets: Dict[str, Any] = Field(default_factory=dict)
+
+
+class KillSwitchToggleRequest(BaseModel):
+    active: bool
+    reason: str = ""
+
+
+class JitGrantCreateRequest(BaseModel):
+    ticket_no: str = Field(default="", max_length=80)
+    grantee_type: str = Field(default="user", pattern="^(user|agent)$")
+    grantee_ident: str = Field(..., min_length=1, max_length=100)
+    asset_ids: List[Any] = Field(default_factory=lambda: ["*"])
+    elevated_risk_level: str = Field(default="L2", pattern="^(L1|L2|L3)$")
+    duration_minutes: int = Field(default=30, ge=1, le=1440)
+    bypass_change_window: bool = False
+    reason: str = Field(..., min_length=2, max_length=300)
+
+
 # -------------------- Public Health & Console Local Auth Endpoints --------------------
 
 GRANTABLE_MCP_TOOLS = [
@@ -355,6 +393,7 @@ GRANTABLE_MCP_TOOLS = [
 @app.get("/api/health")
 def health_check():
     pol = get_security_policy()
+    ai_def = get_ai_defense_settings(decrypt_secret=False)["config"]
     return {
         "status": "healthy",
         "name": APP_NAME,
@@ -365,6 +404,12 @@ def health_check():
         "directory_sources": ["ad", "feishu", "manual"],
         "mlps_20_audit_chain": True,
         "four_eyes_approval": pol["four_eyes_enabled"],
+        "ai_native_defense": {
+            "prompt_firewall": bool(ai_def.get("prompt_firewall_enabled", True)),
+            "indirect_output_sanitizer": bool(ai_def.get("sanitize_indirect_output", True)),
+            "panic_kill_switch": bool(ai_def.get("panic_kill_switch", False)),
+            "llm_context_proxy": "/llm/v1/chat/completions",
+        },
         "mcp_endpoints": {
             "streamable_http": "/mcp",
             "sse": "/mcp/sse",
@@ -1293,6 +1338,8 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
     mfa = get_mfa_settings(decrypt_secret=False)
     ad = get_provider_settings("ad", decrypt_secret=False)
     fs = get_provider_settings("feishu", decrypt_secret=False)
+    ai_def = get_ai_defense_settings(decrypt_secret=False)["config"]
+    active_jits = len(list_jit_grants(active_only=True))
 
     conn = get_conn()
     try:
@@ -1408,6 +1455,9 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "enabled_danger_rules": enabled_rules,
                 "file_transfers": conn.execute("SELECT COUNT(*) AS c FROM file_transfers").fetchone()["c"],
                 "rbac_roles": conn.execute("SELECT COUNT(*) AS c FROM rbac_roles").fetchone()["c"],
+                "active_jit_grants": active_jits,
+                "honeypot_assets": conn.execute("SELECT COUNT(*) AS c FROM assets WHERE is_honeypot = 1").fetchone()["c"],
+                "config_snapshots": conn.execute("SELECT COUNT(*) AS c FROM config_snapshots").fetchone()["c"],
             },
             "posture": {
                 "danger_guard_enabled": dg["enabled"],
@@ -1417,6 +1467,8 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "feishu_dir_enabled": fs["enabled"],
                 "four_eyes_enabled": get_security_policy()["four_eyes_enabled"],
                 "mlps20_worm_active": True,
+                "panic_kill_switch": bool(ai_def.get("panic_kill_switch", False)),
+                "prompt_firewall_enabled": bool(ai_def.get("prompt_firewall_enabled", True)),
             },
             "hourly_trend": hourly_trend,
             "by_protocol": proto_map,
@@ -1465,8 +1517,8 @@ def create_asset(req: AssetCreateRequest, _admin: Dict[str, Any] = Depends(requi
             """
             INSERT INTO assets (
                 name, category, protocol, host, port, zone,
-                encrypted_credentials, extra_config, tags, description, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                encrypted_credentials, extra_config, tags, description, is_honeypot, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.name.strip(),
@@ -1479,6 +1531,7 @@ def create_asset(req: AssetCreateRequest, _admin: Dict[str, Any] = Depends(requi
                 json.dumps(req.extra_config or {}, ensure_ascii=False),
                 req.tags.strip(),
                 req.description.strip(),
+                1 if req.is_honeypot else 0,
                 1 if req.enabled else 0,
                 now,
                 now,
@@ -1516,12 +1569,13 @@ def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] 
             raise HTTPException(status_code=400, detail=f"不支持的协议: {new_proto}")
 
         new_extra = json.dumps(req.extra_config, ensure_ascii=False) if req.extra_config is not None else current["extra_config"]
+        new_hp = (1 if req.is_honeypot else 0) if req.is_honeypot is not None else int(current.get("is_honeypot") or 0)
         conn.execute(
             """
             UPDATE assets SET
                 name = ?, category = ?, protocol = ?, host = ?, port = ?, zone = ?,
                 encrypted_credentials = ?, extra_config = ?, tags = ?, description = ?,
-                enabled = ?, updated_at = ?
+                is_honeypot = ?, enabled = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -1535,6 +1589,7 @@ def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] 
                 new_extra,
                 req.tags if req.tags is not None else current["tags"],
                 req.description if req.description is not None else current["description"],
+                new_hp,
                 (1 if req.enabled else 0) if req.enabled is not None else current["enabled"],
                 utc_now_iso(),
                 asset_id,
@@ -2061,7 +2116,31 @@ async def review_approval(
     payload = json.loads(ticket["payload_json"])
 
     if ticket["action_type"] == "file_upload":
+        before_txt = ""
+        if (payload.get("encoding") or "utf-8").lower() == "utf-8":
+            try:
+                dl_res, _, _ = await asyncio.to_thread(
+                    execute_file_transfer,
+                    asset,
+                    creds,
+                    {"direction": "download", "remote_path": payload.get("remote_path", "")},
+                )
+                if dl_res.success and dl_res.output.startswith("[文件:") and "\n" in dl_res.output:
+                    before_txt = dl_res.output.split("\n", 1)[1]
+            except Exception:
+                before_txt = ""
+
         exec_res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, payload)
+        if exec_res.success and (payload.get("encoding") or "utf-8").lower() == "utf-8":
+            record_config_snapshot(
+                approval_id=approval_id,
+                session_id=sess_id,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                target_path=payload.get("remote_path", ""),
+                before_content=before_txt,
+                after_content=payload.get("content", ""),
+            )
         conn_ft = get_conn()
         try:
             conn_ft.execute(
@@ -2561,6 +2640,120 @@ def delete_guardrail_rule(rule_id: int, _admin: Dict[str, Any] = Depends(require
         return {"deleted": True, "id": rule_id}
     finally:
         conn.close()
+
+
+# -------------------- AI-Native Defense, Kill-Switch, JIT Grants & Config Diff Snapshots --------------------
+
+@app.get("/api/ai-defense/settings")
+def get_ai_defense_overview(_user: Dict[str, Any] = Depends(require_viewer)):
+    return get_ai_defense_settings(decrypt_secret=False)
+
+
+@app.put("/api/ai-defense/settings")
+def update_ai_defense_overview(
+    req: AiDefenseSettingsRequest,
+    user: Dict[str, Any] = Depends(require_perm("guardrails:write", "iam:manage")),
+):
+    updated = save_ai_defense_settings(req.config, req.secrets)
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{user.get('sub', 'admin')}",
+        tool_name="ai_defense_settings_update",
+        action_summary=f"更新 AI 原生防御与网关配置 (提示词防火墙={updated['config'].get('prompt_firewall_enabled')}, 紧急熔断={updated['config'].get('panic_kill_switch')})",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return updated
+
+
+@app.post("/api/ai-defense/kill-switch")
+def toggle_emergency_kill_switch(
+    req: KillSwitchToggleRequest,
+    user: Dict[str, Any] = Depends(require_perm("guardrails:write", "iam:manage")),
+):
+    updated = save_ai_defense_settings({"panic_kill_switch": bool(req.active)})
+    state_str = "【激活一键紧急熔断 Lockdown】暂停全部外部智能体通道" if req.active else "【解除一键紧急熔断】恢复外部智能体正常接入"
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{user.get('sub', 'admin')}",
+        tool_name="emergency_kill_switch",
+        action_summary=f"{state_str}" + (f" | 原因: {req.reason}" if req.reason else ""),
+        risk_level="L3" if req.active else "L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return {"panic_kill_switch": bool(req.active), "settings": updated}
+
+
+@app.get("/api/jit-grants")
+def api_list_jit_grants(
+    active_only: bool = Query(default=False),
+    _user: Dict[str, Any] = Depends(require_perm("directory:view", "agents:view")),
+):
+    return list_jit_grants(active_only=active_only)
+
+
+@app.post("/api/jit-grants", status_code=201)
+def api_create_jit_grant(
+    req: JitGrantCreateRequest,
+    user: Dict[str, Any] = Depends(require_perm("directory:write", "agents:write", "iam:manage")),
+):
+    t_no = (req.ticket_no or "").strip() or f"JIT-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    grant = create_jit_grant(
+        ticket_no=t_no,
+        grantee_type=req.grantee_type,
+        grantee_ident=req.grantee_ident,
+        asset_ids=req.asset_ids,
+        elevated_risk_level=req.elevated_risk_level,
+        duration_minutes=req.duration_minutes,
+        bypass_change_window=req.bypass_change_window,
+        reason=req.reason,
+        granted_by=user.get("sub", "admin"),
+    )
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{user.get('sub', 'admin')}",
+        tool_name="jit_grant_issue",
+        action_summary=f"签发 JIT 限时动态提权工单 [{t_no}] -> {req.grantee_type}:{req.grantee_ident} ({req.elevated_risk_level}, 有效期 {req.duration_minutes} 分钟)",
+        risk_level="L2",
+        decision="allowed",
+        status_code=201,
+        output_excerpt=req.reason,
+    )
+    return grant
+
+
+@app.post("/api/jit-grants/{grant_id}/revoke")
+def api_revoke_jit_grant(
+    grant_id: int,
+    user: Dict[str, Any] = Depends(require_perm("directory:write", "agents:write", "iam:manage")),
+):
+    ok = revoke_jit_grant(grant_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="JIT 授权记录不存在")
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{user.get('sub', 'admin')}",
+        tool_name="jit_grant_revoke",
+        action_summary=f"提前回收 JIT 限时动态授权 #{grant_id}",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return {"revoked": True, "id": grant_id}
+
+
+@app.get("/api/config-snapshots")
+def api_list_config_snapshots(
+    limit: int = Query(default=80, ge=1, le=300),
+    _user: Dict[str, Any] = Depends(require_perm("audits:view")),
+):
+    return list_config_snapshots(limit=limit)
 
 
 # -------------------- Static Web Console --------------------

@@ -10,6 +10,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.ai_defense import (
+    freeze_compromised_agent,
+    get_ai_defense_settings,
+    inspect_prompt_injection,
+    is_within_change_window,
+    record_agent_security_violation,
+    sanitize_indirect_prompt_injection,
+)
 from app.auth import extract_agent_from_request
 from app.config import APP_NAME, APP_VERSION
 from app.connectors import get_connector
@@ -40,6 +48,7 @@ from app.iam import (
     user_can_use_mcp_tool,
     verify_ad_employee_credentials,
 )
+from app.jit_service import find_active_jit_grant, record_config_snapshot
 from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
     RISK_LEVEL_ORDER,
@@ -502,6 +511,72 @@ async def execute_mcp_tool(
         finally:
             conn.close()
 
+    # 00A. Global Emergency Kill-Switch (Panic Lockdown)
+    ai_def_cfg = get_ai_defense_settings(decrypt_secret=False)["config"]
+    if ai_def_cfg.get("panic_kill_switch"):
+        kill_msg = "【全局紧急熔断 Kill-Switch 已激活】管理员已暂停所有外部智能体 MCP 操作通道，待安全事件解除后恢复。"
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="kill_switch_block",
+            method_or_tool=tool_name,
+            risk_level="BLOCKED",
+            summary=kill_msg,
+            is_blocked=True,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=conv_id,
+            agent_id=agent["id"],
+            agent_name=agent["name"],
+            tool_name=tool_name,
+            action_summary="全局紧急熔断开关 (Kill-Switch) 阻断",
+            request_payload=req_json_str,
+            risk_level="BLOCKED",
+            decision="blocked",
+            status_code=503,
+            output_excerpt=kill_msg,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(kill_msg, is_error=True)
+
+    # 00B. AI Prompt Injection & Jailbreak Firewall on incoming tool arguments
+    inspect_blob = " \n ".join(
+        str(arguments.get(k) or "")
+        for k in ("command", "sql", "reason", "user_prompt", "agent_reasoning", "endpoint_path")
+    )
+    pi_hit = inspect_prompt_injection(inspect_blob)
+    if pi_hit:
+        _, pi_reason = pi_hit
+        record_agent_security_violation(agent["id"], agent["name"], pi_reason)
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="prompt_firewall_block",
+            method_or_tool=tool_name,
+            risk_level="BLOCKED",
+            summary=pi_reason,
+            payload_obj={"arguments": _sanitize_json_obj(arguments)},
+            is_blocked=True,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=conv_id,
+            agent_id=agent["id"],
+            agent_name=agent["name"],
+            tool_name=tool_name,
+            action_summary=pi_reason,
+            request_payload=req_json_str,
+            risk_level="BLOCKED",
+            decision="blocked",
+            status_code=403,
+            output_excerpt=pi_reason,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(pi_reason, is_error=True)
+
     ok_rate, current_count = rate_limiter.check_and_record(
         agent["id"], int(agent.get("rate_limit_per_min") or 30)
     )
@@ -720,13 +795,24 @@ async def execute_mcp_tool(
         )
         return _mcp_text_result(deny_msg, is_error=True)
 
+    # Check for active Just-In-Time (JIT) Ephemeral Elevation Grant
+    req_asset_id = int(arguments.get("asset_id") or 0) if arguments.get("asset_id") else None
+    active_jit = find_active_jit_grant(
+        agent_id=agent["id"],
+        dir_username=dir_user["username"] if dir_user else "",
+        asset_id=req_asset_id,
+    )
+    if active_jit:
+        actor_label = f"{actor_label} [JIT:{active_jit['ticket_no']}]"
+
     # 0D. Enforce Per-User Allowed MCP Tool Scope & Identity Verification Mode
     if dir_user:
-        if not user_can_use_mcp_tool(dir_user, tool_name):
+        if not user_can_use_mcp_tool(dir_user, tool_name) and not active_jit:
             msg = (
                 f"人员 MCP 工具越权拦截：员工 [{dir_user['display_name']} ({dir_user['username']})]"
                 f" 未被授权使用工具 [{tool_name}]（其可用工具范围: {', '.join(dir_user['allowed_mcp_tools'])}）"
             )
+            record_agent_security_violation(agent["id"], agent["name"], msg)
             append_session_event(
                 session_id=session_id,
                 direction="bastion_guardrail",
@@ -844,6 +930,41 @@ async def execute_mcp_tool(
     effective_max_risk = _effective_max_risk(
         agent["max_risk_level"], dir_user["max_risk_level"] if dir_user else None
     )
+    if active_jit:
+        jit_lvl = active_jit["elevated_risk_level"]
+        if RISK_LEVEL_ORDER.get(jit_lvl, 1) > RISK_LEVEL_ORDER.get(effective_max_risk, 1):
+            effective_max_risk = jit_lvl
+
+    def _sanitize_remote_output(raw_out: str, asset_label: str) -> str:
+        cleaned, pi_hits = sanitize_indirect_prompt_injection(raw_out)
+        if pi_hits:
+            warn = f"检测到并剥离来自资产 [{asset_label}] 输出中的间接提示词注入载荷: {'; '.join(pi_hits)}"
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="indirect_prompt_sanitized",
+                method_or_tool=tool_name,
+                risk_level="L2",
+                summary=warn,
+                payload_obj={"hits": pi_hits},
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                event_category="context",
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=asset_label,
+                tool_name="indirect_prompt_firewall",
+                action_summary=warn,
+                risk_level="L2",
+                decision="allowed",
+                status_code=200,
+                output_excerpt=warn,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+        return cleaned
 
     # 1. List authorized assets (filtered by BOTH agent scope AND matched user's granted assets!)
     if tool_name == "bastion_list_assets":
@@ -855,10 +976,16 @@ async def execute_mcp_tool(
             visible = []
             for r in rows:
                 a = serialize_asset(r, include_cred_meta=False)
-                if not agent_can_access_asset(agent, a):
-                    continue
-                if dir_user and not user_can_access_asset(dir_user, a):
-                    continue
+                jit_for_asset = find_active_jit_grant(
+                    agent_id=agent["id"],
+                    dir_username=dir_user["username"] if dir_user else "",
+                    asset_id=a["id"],
+                )
+                if not jit_for_asset:
+                    if not agent_can_access_asset(agent, a):
+                        continue
+                    if dir_user and not user_can_access_asset(dir_user, a):
+                        continue
                 if cat_filter and a["category"].lower() != cat_filter:
                     continue
                 if zone_filter and a["zone"].lower() != zone_filter:
@@ -874,6 +1001,9 @@ async def execute_mcp_tool(
                     "tags": a["tags"],
                     "description": a["description"],
                 }
+                if jit_for_asset:
+                    item_info["jit_grant_ticket"] = jit_for_asset["ticket_no"]
+                    item_info["jit_expires_at"] = jit_for_asset["expires_at"]
                 if a["protocol"] == "sql":
                     ext = a.get("extra_config") or {}
                     item_info["db_engine"] = ext.get("db_engine", "postgresql")
@@ -1005,16 +1135,40 @@ async def execute_mcp_tool(
         finally:
             conn.close()
 
-    # Helper to verify both agent AND matched person asset access
+    # Helper to verify Honeypot Trap, Agent Scope, Matched Person Scope, JIT Grant & Change Window
     def _verify_asset_permission(target_asset: Dict[str, Any], action_text: str) -> Optional[str]:
+        # Canary Honeypot Trap: touching a decoy asset immediately freezes compromised Agent Token!
+        if target_asset.get("is_honeypot"):
+            if ai_def_cfg.get("auto_freeze_on_honeypot", True):
+                freeze_compromised_agent(
+                    agent["id"], f"触碰高交互蜜罐诱捕资产 [{target_asset['name']}]，疑似智能体失控或遭提示词劫持"
+                )
+            return (
+                f"【蜜罐诱捕告警 HONEYPOT_TRAP】检测到智能体 [{agent['name']}] 试图访问欺骗诱捕资产 [{target_asset['name']}]！"
+                f" 已自动熔断并冻结当前 Agent Token，事件已记入等保 2.0 不可篡改哈希链。"
+            )
+
+        if active_jit:
+            return None
+
         if not agent_can_access_asset(agent, target_asset):
+            record_agent_security_violation(agent["id"], agent["name"], f"越权探测资产 {target_asset['name']}")
             return f"拒绝访问：智能体 [{agent['name']}] 无权操作资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
         if dir_user and not user_can_access_asset(dir_user, target_asset):
+            record_agent_security_violation(agent["id"], agent["name"], f"员工越权探测资产 {target_asset['name']}")
             return (
                 f"人员资产匹配越权拦截：员工 [{dir_user['display_name']} ({dir_user['username']})]"
                 f" 未被授权访问资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
             )
         return None
+
+    def _check_change_window_for_l3(risk_lvl: str) -> Optional[str]:
+        if risk_lvl != "L3":
+            return None
+        if active_jit and active_jit.get("bypass_change_window"):
+            return None
+        in_win, win_err = is_within_change_window()
+        return None if in_win else win_err
 
     # 5. Execute CLI Command (SSH / WinRM / Telnet)
     if tool_name == "bastion_exec_command":
@@ -1093,6 +1247,7 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            record_agent_security_violation(agent["id"], agent["name"], decision.reason)
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
@@ -1120,6 +1275,28 @@ async def execute_mcp_tool(
                 user_agent=user_agent,
             )
             return _mcp_text_result(decision.reason, is_error=True)
+
+        win_err = _check_change_window_for_l3(decision.risk_level)
+        if win_err:
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                tool_name=tool_name,
+                action_summary=command,
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt=win_err,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(win_err, is_error=True)
 
         exec_payload = {"command": command, "shell": shell}
         if decision.requires_approval:
@@ -1173,7 +1350,10 @@ async def execute_mcp_tool(
         res = await asyncio.to_thread(connector.execute, asset, creds, exec_payload)
         safe_out = redact_sensitive_output(res.output)
         safe_err = redact_sensitive_output(res.error)
-        combined = safe_out if not safe_err else f"{safe_out}\n[STDERR/ERROR]\n{safe_err}".strip()
+        combined = _sanitize_remote_output(
+            safe_out if not safe_err else f"{safe_out}\n[STDERR/ERROR]\n{safe_err}".strip(),
+            asset["name"],
+        )
 
         append_session_event(
             session_id=session_id,
@@ -1281,6 +1461,7 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            record_agent_security_violation(agent["id"], agent["name"], decision.reason)
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
@@ -1366,7 +1547,10 @@ async def execute_mcp_tool(
         res = await asyncio.to_thread(connector.execute, asset, creds, api_payload)
         safe_out = redact_sensitive_output(res.output)
         safe_err = redact_sensitive_output(res.error)
-        combined = safe_out if not safe_err else f"{safe_out}\n{safe_err}".strip()
+        combined = _sanitize_remote_output(
+            safe_out if not safe_err else f"{safe_out}\n{safe_err}".strip(),
+            asset["name"],
+        )
 
         append_session_event(
             session_id=session_id,
@@ -1473,6 +1657,7 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            record_agent_security_violation(agent["id"], agent["name"], decision.reason)
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
@@ -1560,7 +1745,10 @@ async def execute_mcp_tool(
         res = await asyncio.to_thread(connector.execute, asset, creds, sql_payload)
         safe_out = redact_sensitive_output(res.output)
         safe_err = redact_sensitive_output(res.error)
-        combined = safe_out if not safe_err else f"{safe_out}\n[SQL ERROR]\n{safe_err}".strip()
+        combined = _sanitize_remote_output(
+            safe_out if not safe_err else f"{safe_out}\n[SQL ERROR]\n{safe_err}".strip(),
+            asset["name"],
+        )
 
         append_session_event(
             session_id=session_id,
@@ -1804,8 +1992,35 @@ async def execute_mcp_tool(
                 )
             )
 
+        before_txt = ""
+        if direction == "upload" and encoding == "utf-8":
+            try:
+                dl_pre, _, _ = await asyncio.to_thread(
+                    execute_file_transfer,
+                    asset,
+                    creds,
+                    {"direction": "download", "remote_path": remote_path},
+                )
+                if dl_pre.success and dl_pre.output.startswith("[文件:") and "\n" in dl_pre.output:
+                    before_txt = dl_pre.output.split("\n", 1)[1]
+            except Exception:
+                before_txt = ""
+
         res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, ft_payload)
-        safe_out = redact_sensitive_output((res.output + ("\n" + res.error if res.error else "")).strip())
+        if direction == "upload" and encoding == "utf-8" and res.success:
+            record_config_snapshot(
+                approval_id=None,
+                session_id=session_id,
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                target_path=remote_path,
+                before_content=before_txt,
+                after_content=raw_content,
+            )
+        safe_out = _sanitize_remote_output(
+            redact_sensitive_output((res.output + ("\n" + res.error if res.error else "")).strip()),
+            asset["name"],
+        )
         record_file_transfer_ledger(
             session_id=session_id,
             conversation_id=conv_id,
@@ -1992,9 +2207,10 @@ async def handle_jsonrpc_message(
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         elif method == "tools/list":
-            # Dynamically filter tools according to the matched user's allowed_mcp_tools!
+            # Dynamically filter tools according to the matched user's allowed_mcp_tools (or active JIT grant)!
             if dir_user:
-                filtered_tools = [t for t in MCP_TOOLS_SCHEMA if user_can_use_mcp_tool(dir_user, t["name"])]
+                has_jit = find_active_jit_grant(agent_id=agent["id"], dir_username=dir_user["username"]) is not None
+                filtered_tools = MCP_TOOLS_SCHEMA if has_jit else [t for t in MCP_TOOLS_SCHEMA if user_can_use_mcp_tool(dir_user, t["name"])]
             elif agent.get("require_user_match") or header_user_hint:
                 filtered_tools = [t for t in MCP_TOOLS_SCHEMA if t["name"] in ("bastion_authenticate_user", "bastion_verify_mfa")]
             else:

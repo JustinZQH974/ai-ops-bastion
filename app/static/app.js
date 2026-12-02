@@ -1,4 +1,4 @@
-/* Frontend Control Plane, MLPS 2.0 Hash-Chain Audit, Four-Eyes Approval & Custom RBAC for AI Ops Bastion v0.9.0 */
+/* Frontend Control Plane, AI-Native Defense, JIT Grants, MLPS 2.0 Audit & Custom RBAC for AI Ops Bastion v1.0.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
 let pendingPreauthToken = "";
@@ -182,6 +182,7 @@ window.switchTabProgrammatically = function (tab) {
   if (tab === "directory") loadDirectoryCenter();
   if (tab === "agents") loadAgents();
   if (tab === "guardrails") loadDangerGuardrails();
+  if (tab === "aidefense") loadAiDefenseCenter();
   if (tab === "skills") loadSkills();
   if (tab === "approvals") loadApprovals();
   if (tab === "replays") loadSessions();
@@ -246,8 +247,9 @@ async function loadDashboard(silent = false) {
   try {
     const d = await apiFetch("/api/dashboard/analytics");
     cachedAnalytics = d;
-    document.getElementById("sidebar-version").textContent = d.version || "v0.8.0";
+    document.getElementById("sidebar-version").textContent = d.version || "v1.0.0";
     document.getElementById("topbar-updated-at").textContent = `更新于 ${d.generated_at}`;
+    syncTopbarKillSwitchUi(!!d.posture?.panic_kill_switch);
 
     const k = d.kpis || {};
     document.getElementById("d-kpi-assets").textContent = k.assets_total ?? 0;
@@ -441,6 +443,12 @@ function renderSecurityPosture(posture, kpis) {
   if (!el) return;
   const rows = [
     {
+      name: "AI 提示词防火墙与蜜罐诱捕",
+      sub: `双向注入过滤 · 蜜罐资产 ${kpis.honeypot_assets || 0} 台 · JIT提权 ${kpis.active_jit_grants || 0} 笔`,
+      on: posture.prompt_firewall_enabled !== false,
+      tab: "aidefense",
+    },
+    {
       name: "等保 2.0 哈希链防篡改存储",
       sub: `SHA-256 链 + WORM 触发器保护 · 文件传输 ${kpis.file_transfers || 0} 次`,
       on: posture.mlps20_worm_active !== false,
@@ -624,9 +632,12 @@ async function loadAssets() {
           a.protocol === "sql" && a.extra_config && a.extra_config.db_engine
             ? `sql · ${a.extra_config.db_engine}`
             : a.protocol;
+        const hpBadge = a.is_honeypot
+          ? ` <span class="pill pill-blocked" title="高交互欺骗诱捕资产：任何智能体触碰将立即冻结 Token">蜜罐诱捕</span>`
+          : "";
         return `<tr>
           <td class="mono">#${a.id}</td>
-          <td><strong>${escapeHtml(a.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
+          <td><strong>${escapeHtml(a.name)}</strong>${hpBadge}<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
           <td>${escapeHtml(a.category)}</td>
           <td><span class="pill pill-proto">${escapeHtml(protoBadge)}</span></td>
           <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
@@ -791,6 +802,11 @@ function openAssetModal() {
     </div>
     <div id="proto-dynamic-fields">${renderProtoFields("ssh")}</div>
     <div class="form-group"><label>用途备注</label><input type="text" id="a-desc" placeholder="承载核心业务说明" /></div>
+    <div class="form-group" style="background:var(--bg-hover);padding:10px 12px;border-radius:var(--radius-sm);border:1px dashed var(--danger);">
+      <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--danger);font-weight:600;">
+        <input type="checkbox" id="a-honeypot" /> 设为高交互蜜罐诱捕资产（Canary Honeypot：一旦有智能体试图连接操作，立即阻断并自动冻结其 Token）
+      </label>
+    </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" onclick="submitAsset()">加密保存资产</button>
@@ -892,6 +908,7 @@ window.submitAsset = async function () {
         port: Number(document.getElementById("a-port").value),
         zone: document.getElementById("a-zone").value.trim() || "default",
         description: document.getElementById("a-desc").value.trim(),
+        is_honeypot: !!document.getElementById("a-honeypot")?.checked,
         credentials,
         extra_config,
       }),
@@ -2950,6 +2967,329 @@ window.submitCreateDangerRule = async function () {
   } catch (err) {
     showToast(err.message);
   }
+};
+
+/* -------------------- AI-Native Defense, Global Kill-Switch, JIT Grants & Config Diff Snapshots -------------------- */
+let globalKillSwitchActive = false;
+let cachedConfigSnapshots = [];
+
+function syncTopbarKillSwitchUi(isActive) {
+  globalKillSwitchActive = !!isActive;
+  const btn = document.getElementById("topbar-killswitch-btn");
+  const dot = document.getElementById("topbar-pulse-dot");
+  const txt = document.getElementById("topbar-gw-status");
+  const pill = document.getElementById("af-kill-pill");
+
+  if (btn) {
+    btn.textContent = isActive ? "解除紧急熔断 (恢复智能体通道)" : "一键紧急熔断 (Kill-Switch)";
+    btn.className = isActive ? "btn btn-success btn-sm" : "btn btn-danger btn-sm";
+  }
+  if (dot) {
+    dot.style.background = isActive ? "var(--danger)" : "var(--emerald)";
+  }
+  if (txt) {
+    txt.textContent = isActive ? "KILL-SWITCH LOCKDOWN (外部智能体已暂停)" : "MCP GATEWAY ONLINE";
+    txt.style.color = isActive ? "var(--danger)" : "";
+  }
+  if (pill) {
+    pill.textContent = isActive ? "紧急熔断冻结中" : "正常放行态";
+    pill.className = isActive ? "pill pill-blocked" : "pill pill-l1";
+  }
+}
+
+window.toggleGlobalKillSwitch = async function () {
+  const target = !globalKillSwitchActive;
+  const confirmMsg = target
+    ? "确认立即激活【全局紧急熔断 (Kill-Switch)】？\n激活后所有外部智能体的 /mcp 与 /llm/v1 调用将立即被阻断（503），直至您手动解除。"
+    : "确认解除全局紧急熔断，恢复外部智能体正常接入？";
+  if (!confirm(confirmMsg)) return;
+  try {
+    const res = await apiFetch("/api/ai-defense/kill-switch", {
+      method: "POST",
+      body: JSON.stringify({ active: target, reason: target ? "控制台顶部栏人工触发紧急熔断" : "控制台人工解除紧急熔断" }),
+    });
+    syncTopbarKillSwitchUi(res.panic_kill_switch);
+    showToast(res.panic_kill_switch ? "已激活全局紧急熔断，外部智能体通道已暂停！" : "已解除紧急熔断，网关恢复正常服务");
+    if (!document.getElementById("tab-dashboard").classList.contains("hidden")) loadDashboard(true);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.loadAiDefenseCenter = async function () {
+  try {
+    const [defRes, _assets] = await Promise.all([
+      apiFetch("/api/ai-defense/settings"),
+      cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets").then((a) => (cachedAssets = a)),
+    ]);
+    const cfg = defRes.config || {};
+    syncTopbarKillSwitchUi(!!cfg.panic_kill_switch);
+
+    document.getElementById("af-prompt-fw").checked = cfg.prompt_firewall_enabled !== false;
+    document.getElementById("af-indirect-clean").checked = cfg.sanitize_indirect_output !== false;
+    document.getElementById("af-honeypot-freeze").checked = cfg.auto_freeze_on_honeypot !== false;
+    document.getElementById("af-auto-breaker").checked = cfg.auto_breaker_enabled !== false;
+    document.getElementById("af-breaker-thresh").value = cfg.auto_breaker_threshold || 6;
+    document.getElementById("af-win-enabled").checked = !!cfg.change_window_enabled;
+    document.getElementById("af-win-start").value = cfg.change_window_start_utc || "16:00";
+    document.getElementById("af-win-end").value = cfg.change_window_end_utc || "22:00";
+    document.getElementById("af-llm-url").value = cfg.llm_proxy_upstream_url || "https://api.openai.com/v1";
+    document.getElementById("af-llm-key").value = "";
+    document.getElementById("af-llm-key-hint").textContent = defRes.secret_summary?.has_llm_upstream_api_key ? "（已加密托管）" : "";
+    document.getElementById("af-syslog-enabled").checked = !!cfg.syslog_enabled;
+    document.getElementById("af-syslog-host").value = cfg.syslog_host || "siem.example.com";
+    document.getElementById("af-syslog-port").value = cfg.syslog_port || 514;
+    document.getElementById("af-syslog-proto").value = cfg.syslog_proto || "udp";
+
+    await Promise.all([loadJitGrants(), loadConfigSnapshots()]);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveAiDefenseForm = async function () {
+  try {
+    const secrets = {};
+    const newKey = document.getElementById("af-llm-key").value.trim();
+    if (newKey) secrets.llm_upstream_api_key = newKey;
+    const res = await apiFetch("/api/ai-defense/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        config: {
+          prompt_firewall_enabled: document.getElementById("af-prompt-fw").checked,
+          sanitize_indirect_output: document.getElementById("af-indirect-clean").checked,
+          auto_freeze_on_honeypot: document.getElementById("af-honeypot-freeze").checked,
+          auto_breaker_enabled: document.getElementById("af-auto-breaker").checked,
+          auto_breaker_threshold: Number(document.getElementById("af-breaker-thresh").value) || 6,
+          change_window_enabled: document.getElementById("af-win-enabled").checked,
+          change_window_start_utc: document.getElementById("af-win-start").value.trim() || "16:00",
+          change_window_end_utc: document.getElementById("af-win-end").value.trim() || "22:00",
+          llm_proxy_upstream_url: document.getElementById("af-llm-url").value.trim() || "https://api.openai.com/v1",
+          syslog_enabled: document.getElementById("af-syslog-enabled").checked,
+          syslog_host: document.getElementById("af-syslog-host").value.trim(),
+          syslog_port: Number(document.getElementById("af-syslog-port").value) || 514,
+          syslog_proto: document.getElementById("af-syslog-proto").value,
+        },
+        secrets,
+      }),
+    });
+    document.getElementById("af-llm-key").value = "";
+    document.getElementById("af-llm-key-hint").textContent = res.secret_summary?.has_llm_upstream_api_key ? "（已加密托管）" : "";
+    showToast("AI 原生防御与 /llm/v1 代理网关策略已保存生效");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.loadJitGrants = async function () {
+  try {
+    const grants = await apiFetch("/api/jit-grants");
+    const activeCnt = grants.filter((g) => g.status === "active").length;
+    const badge = document.getElementById("jit-count-badge");
+    if (badge) badge.textContent = `生效中: ${activeCnt} / 历史共 ${grants.length} 笔`;
+
+    const tbody = document.getElementById("jit-grants-tbody");
+    if (!grants.length) {
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">暂无 JIT 限时动态提权记录</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = grants
+      .map((g) => {
+        const assetText = (g.asset_ids || []).includes("*")
+          ? "全部纳管资产 (*)"
+          : (g.asset_ids || []).map((id) => `#${id}`).join(", ");
+        const stPill =
+          g.status === "active"
+            ? `<span class="pill pill-l1">生效中</span>`
+            : g.status === "revoked"
+            ? `<span class="pill pill-blocked">已提前回收</span>`
+            : `<span class="pill pill-l2">已到期失效</span>`;
+        const remText =
+          g.status === "active" && g.remaining_seconds
+            ? ` (剩 ${Math.ceil(g.remaining_seconds / 60)} 分钟)`
+            : "";
+        return `<tr>
+          <td class="mono">#${g.id} · <strong>${escapeHtml(g.ticket_no)}</strong></td>
+          <td><code>${escapeHtml(g.grantee_type)}:${escapeHtml(g.grantee_ident)}</code></td>
+          <td class="mono">${escapeHtml(assetText)}</td>
+          <td>${riskPill(g.elevated_risk_level)}</td>
+          <td>${g.bypass_change_window ? '<span class="pill pill-l3">豁免时间窗</span>' : "-"}</td>
+          <td>${escapeHtml(g.reason)}</td>
+          <td>${escapeHtml(g.granted_by)}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(g.expires_at)}${escapeHtml(remText)}</td>
+          <td>${stPill}</td>
+          <td>${
+            g.status === "active"
+              ? `<button class="btn btn-danger btn-sm" onclick="revokeJitNow(${g.id})">提前回收</button>`
+              : "-"
+          }</td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openCreateJitModal = async function () {
+  if (!cachedAssets.length) {
+    cachedAssets = await apiFetch("/api/assets").catch(() => []);
+  }
+  const assetCheckboxes = cachedAssets
+    .map(
+      (a) => `<label style="display:inline-flex;align-items:center;gap:5px;margin-right:10px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" class="jit-asset-chk" value="${a.id}" /> #${a.id} ${escapeHtml(a.name)}
+      </label>`
+    )
+    .join("");
+
+  openModal(
+    "签发 JIT 限时动态提权工单（到期自动回收权限）",
+    `
+    <div class="form-row">
+      <div class="form-group">
+        <label>关联变更/抢修工单号（留空自动生成）</label>
+        <input type="text" id="jit-ticket" placeholder="如 INC-20261203-01" class="mono" />
+      </div>
+      <div class="form-group">
+        <label>授权对象类型</label>
+        <select id="jit-gtype">
+          <option value="user">企业目录员工账号 (AD / 飞书 Username)</option>
+          <option value="agent">对外智能体 ID (Agent ID)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>被授权员工账号 或 智能体数字 ID</label>
+        <input type="text" id="jit-ident" placeholder="如 liming 或 1" />
+      </div>
+      <div class="form-group">
+        <label>临时提权风险上限与有效时长（分钟）</label>
+        <div style="display:flex;gap:8px;">
+          <select id="jit-risk" style="flex:1;">
+            <option value="L2">L2 — 允许探测与文件读取</option>
+            <option value="L3">L3 — 允许生产变更（仍受四眼审批保护）</option>
+            <option value="L1">L1 — 仅临时开放只读资产</option>
+          </select>
+          <input type="number" id="jit-mins" value="30" min="1" max="1440" style="width:110px;" />
+        </div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>临时放行目标资产（不勾选默认放行全部资产 *）</label>
+      <div style="background:var(--bg-hover);padding:8px 10px;border-radius:var(--radius-sm);max-height:110px;overflow:auto;">
+        ${assetCheckboxes || '<span style="color:var(--text-muted);font-size:12px;">全部资产 (*)</span>'}
+      </div>
+    </div>
+    <div class="form-group">
+      <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
+        <input type="checkbox" id="jit-bypass-win" checked /> 同时豁免「生产变更维护时间窗」限制（适用于非窗口期紧急故障抢修）
+      </label>
+    </div>
+    <div class="form-group">
+      <label>签发提权原因说明（记入等保 2.0 哈希链审计）</label>
+      <input type="text" id="jit-reason" placeholder="如 核心数据库慢查询紧急排障临时授权 30 分钟" />
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitCreateJitGrant()">立即签发限时授权</button>
+    </div>
+    `
+  );
+};
+
+window.submitCreateJitGrant = async function () {
+  const checkedIds = Array.from(document.querySelectorAll(".jit-asset-chk:checked")).map((el) => Number(el.value));
+  try {
+    await apiFetch("/api/jit-grants", {
+      method: "POST",
+      body: JSON.stringify({
+        ticket_no: document.getElementById("jit-ticket").value.trim(),
+        grantee_type: document.getElementById("jit-gtype").value,
+        grantee_ident: document.getElementById("jit-ident").value.trim(),
+        asset_ids: checkedIds.length ? checkedIds : ["*"],
+        elevated_risk_level: document.getElementById("jit-risk").value,
+        duration_minutes: Number(document.getElementById("jit-mins").value) || 30,
+        bypass_change_window: document.getElementById("jit-bypass-win").checked,
+        reason: document.getElementById("jit-reason").value.trim(),
+      }),
+    });
+    closeModal();
+    showToast("JIT 限时动态授权已签发生效");
+    loadJitGrants();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.revokeJitNow = async function (id) {
+  if (!confirm(`确认立即提前回收 JIT 临时授权 #${id}？回收后该员工/智能体的临时权限将秒级失效。`)) return;
+  try {
+    await apiFetch(`/api/jit-grants/${id}/revoke`, { method: "POST" });
+    showToast(`JIT 授权 #${id} 已提前回收`);
+    loadJitGrants();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.loadConfigSnapshots = async function () {
+  try {
+    cachedConfigSnapshots = await apiFetch("/api/config-snapshots");
+    const tbody = document.getElementById("config-snapshots-tbody");
+    if (!tbody) return;
+    if (!cachedConfigSnapshots.length) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">暂无文件变更前后快照记录（智能体通过受控文件上传修改配置时自动生成 Unified Diff）</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = cachedConfigSnapshots
+      .map(
+        (s) => `<tr>
+          <td class="mono">#${s.id}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(s.created_at)}</td>
+          <td><strong>${escapeHtml(s.asset_name)}</strong> (#${s.asset_id})</td>
+          <td class="mono">${escapeHtml(s.target_path)}</td>
+          <td class="mono">${s.approval_id ? `工单 #${s.approval_id}` : "-"} ${s.session_id ? `· ${escapeHtml(s.session_id.slice(0, 12))}` : ""}</td>
+          <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml((s.unified_diff || "").slice(0, 90))}</td>
+          <td><button class="btn btn-secondary btn-sm" onclick="inspectSnapshotDiff(${s.id})">查看 Diff 对比</button></td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.inspectSnapshotDiff = function (id) {
+  const s = cachedConfigSnapshots.find((x) => x.id === id);
+  if (!s) return;
+  openModal(
+    `配置文件变更前后 Unified Diff 快照 #${s.id} — ${s.asset_name}`,
+    `
+    <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+      目标路径：<code class="mono">${escapeHtml(s.target_path)}</code> · 采集时间：<span class="mono">${escapeHtml(s.created_at)}</span>
+    </div>
+    <div class="form-group">
+      <label>Unified Diff 变更行级对比</label>
+      <pre class="mono" style="background:var(--bg-main);border:1px solid var(--border);padding:12px;border-radius:var(--radius-sm);max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;">${escapeHtml(s.unified_diff || "(无差异)")}</pre>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>变更前原始基线备份 (可用于一键回滚恢复)</label>
+        <textarea readonly rows="7" class="mono" style="font-size:12px;">${escapeHtml(s.before_content || "(新创建文件，无旧基线)")}</textarea>
+      </div>
+      <div class="form-group">
+        <label>变更后写入内容</label>
+        <textarea readonly rows="7" class="mono" style="font-size:12px;">${escapeHtml(s.after_content || "")}</textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+    </div>
+    `,
+    true
+  );
 };
 
 /* Boot */

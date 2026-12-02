@@ -403,8 +403,41 @@ def init_db() -> None:
                 client_ip TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS jit_grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_no TEXT NOT NULL,
+                grantee_type TEXT NOT NULL DEFAULT 'user',
+                grantee_ident TEXT NOT NULL,
+                asset_ids_json TEXT NOT NULL DEFAULT '["*"]',
+                elevated_risk_level TEXT NOT NULL DEFAULT 'L3',
+                bypass_change_window INTEGER NOT NULL DEFAULT 1,
+                reason TEXT NOT NULL DEFAULT '',
+                granted_by TEXT NOT NULL,
+                expires_epoch INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS config_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                approval_id INTEGER,
+                session_id TEXT NOT NULL DEFAULT '',
+                asset_id INTEGER NOT NULL,
+                asset_name TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                before_content TEXT NOT NULL DEFAULT '',
+                after_content TEXT NOT NULL DEFAULT '',
+                unified_diff TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             """
         )
+
+        asset_cols = {r["name"] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+        if "is_honeypot" not in asset_cols:
+            conn.execute("ALTER TABLE assets ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0")
 
         # Idempotent schema migrations for existing SQLite DBs BEFORE creating indexes
         agent_cols = {r["name"] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
@@ -497,6 +530,7 @@ def serialize_asset(row: sqlite3.Row, include_cred_meta: bool = True) -> Dict[st
     except Exception:
         d["extra_config"] = {}
     d["enabled"] = bool(d.get("enabled"))
+    d["is_honeypot"] = bool(d.get("is_honeypot"))
     if include_cred_meta:
         creds = decrypt_credentials(enc)
         d["credential_summary"] = mask_credential_summary(creds)
@@ -663,7 +697,7 @@ def record_audit_log(
                 ),
             )
             conn.execute("COMMIT")
-            return int(cur.lastrowid)
+            new_id = int(cur.lastrowid)
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -672,6 +706,27 @@ def record_audit_log(
             raise
         finally:
             conn.close()
+
+    try:
+        from app.ai_defense import forward_audit_to_syslog_cef
+
+        forward_audit_to_syslog_cef(
+            {
+                "id": new_id,
+                "created_at": created_iso,
+                "event_category": cat,
+                "agent_name": agent_name,
+                "asset_name": asset_name,
+                "tool_name": tool_name,
+                "risk_level": risk_level,
+                "decision": decision,
+                "action_summary": act_sum,
+                "entry_hash": entry_h,
+            }
+        )
+    except Exception:
+        pass
+    return new_id
 
 
 def ensure_mcp_session(

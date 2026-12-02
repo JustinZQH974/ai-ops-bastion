@@ -81,7 +81,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v0.9.0</span>
+            <span id="sidebar-version" class="version-pill">v1.0.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -130,6 +130,14 @@
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
                 <span>高危操作自动拦截</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button class="nav-btn" data-tab="aidefense">
+              <span class="nav-btn-inner">
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+                <span>AI 原生防御与 JIT 授权</span>
               </span>
             </button>
           </li>
@@ -198,11 +206,16 @@
     <div class="content-shell">
       <!-- 全局顶部栏（多套 UI 界面实时切换器 + 遥测时钟） -->
       <header class="app-topbar">
-        <div class="live-indicator">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span>MCP GATEWAY ONLINE</span>
-          <span>·</span>
-          <span id="topbar-updated-at">同步就绪</span>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div class="live-indicator">
+            <span id="topbar-pulse-dot" class="pulse-dot" aria-hidden="true"></span>
+            <span id="topbar-gw-status">MCP GATEWAY ONLINE</span>
+            <span>·</span>
+            <span id="topbar-updated-at">同步就绪</span>
+          </div>
+          <button type="button" id="topbar-killswitch-btn" class="btn btn-danger btn-sm" onclick="toggleGlobalKillSwitch()" title="紧急情况下一键冻结或恢复全部外部智能体 MCP 与 LLM 代理流量">
+            一键紧急熔断 (Kill-Switch)
+          </button>
         </div>
 
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -742,6 +755,148 @@
           </div>
         </section>
 
+        <!-- Tab 3.8: AI-Native Defense, LLM Proxy, JIT Grants & Config Diff Snapshots -->
+        <section id="tab-aidefense" class="tab-section hidden">
+          <div class="page-header">
+            <div>
+              <h2>AI 原生纵深防御、透明全上下文代理与 JIT 限时动态授权</h2>
+              <p>面向智能体运维场景打造：双向提示词注入防火墙、失控连续违规自动熔断、高交互蜜罐诱捕、/llm/v1 透明全上下文录制、JIT 限时提权与变更前后 Diff 快照</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-secondary" onclick="loadAiDefenseCenter()">刷新状态</button>
+              <button class="btn btn-primary" onclick="openCreateJitModal()">+ 签发 JIT 限时动态提权</button>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>AI 原生安全引擎、生产变更时间窗、/llm/v1 代理网关与 Syslog 外发策略</span>
+              <span id="af-kill-pill" class="pill pill-l1">正常放行态</span>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-bottom:16px;">
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="af-prompt-fw" /> 启用正向提示词注入与越狱防火墙（扫描用户提问、工具参数与 /llm/v1 消息流）
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="af-indirect-clean" /> 启用间接提示词注入清洗（自动剥离服务器日志/数据库返回内容中的恶意劫持指令）
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="af-honeypot-freeze" /> 高交互蜜罐诱捕自动冻结（智能体一旦触碰蜜罐资产立即自动禁用其 MCP Token）
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="af-auto-breaker" /> 失控智能体连续违规自动熔断（时间窗内高危阻断超阈值自动冻结 Token）
+              </label>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label>失控自动熔断阈值（5 分钟内连续高危阻断次数）</label>
+                <input type="number" id="af-breaker-thresh" value="6" min="2" max="50" />
+              </div>
+              <div class="form-group">
+                <label style="display:flex;align-items:center;justify-content:space-between;">
+                  <span>生产变更维护时间窗限制 (L3 变更仅允许在窗口内执行)</span>
+                  <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                    <input type="checkbox" id="af-win-enabled" /> 启用时间窗管控
+                  </span>
+                </label>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <input type="text" id="af-win-start" value="16:00" placeholder="16:00" class="mono" />
+                  <span>至 (UTC)</span>
+                  <input type="text" id="af-win-end" value="22:00" placeholder="22:00" class="mono" />
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label>OpenAI 兼容透明全上下文审计代理 (/llm/v1) 上游大模型 Base URL</label>
+                <input type="text" id="af-llm-url" placeholder="https://api.openai.com/v1 或企业私有 vLLM / Ollama 地址" />
+              </div>
+              <div class="form-group">
+                <label>上游大模型 API Key（加密托管，智能体仅需持堡垒机 Token 访问 /llm/v1） <span id="af-llm-key-hint" style="color:var(--emerald);"></span></label>
+                <input type="password" id="af-llm-key" placeholder="留空保持已加密密钥不变" />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label style="display:flex;align-items:center;justify-content:space-between;">
+                  <span>等保 2.0 异地 SIEM 态势感知实时审计外发 (RFC 5424 / CEF)</span>
+                  <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                    <input type="checkbox" id="af-syslog-enabled" /> 启用 Syslog 外发
+                  </span>
+                </label>
+                <input type="text" id="af-syslog-host" placeholder="siem.example.com" />
+              </div>
+              <div class="form-group">
+                <label>Syslog 端口与传输协议</label>
+                <div style="display:flex;gap:8px;">
+                  <input type="number" id="af-syslog-port" value="514" min="1" max="65535" style="flex:1;" />
+                  <select id="af-syslog-proto" style="flex:1;">
+                    <option value="udp">UDP (低延迟无阻塞)</option>
+                    <option value="tcp">TCP (可靠传输)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;justify-content:flex-end;">
+              <button class="btn btn-primary" onclick="saveAiDefenseForm()">保存 AI 原生防御与代理网关配置</button>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>JIT 限时动态提权工单台账（Just-In-Time 零常驻特权，到期自动失效）</span>
+              <span class="mono" style="font-size:12px;color:var(--text-muted);" id="jit-count-badge">生效中: 0</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID / 工单号</th>
+                    <th>被授权主体</th>
+                    <th>临时放行资产范围</th>
+                    <th>临时提权等级</th>
+                    <th>变更窗豁免</th>
+                    <th>授权原因</th>
+                    <th>签发人</th>
+                    <th>到期时间 (UTC) / 剩余</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="jit-grants-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>配置文件变更前后 Unified Diff 快照对比台账（支持一键回滚基线取证）</span>
+              <button class="btn btn-secondary btn-sm" onclick="loadConfigSnapshots()">刷新快照</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>快照 ID</th>
+                    <th>时间 (UTC)</th>
+                    <th>目标资产</th>
+                    <th>变更文件路径</th>
+                    <th>关联审批单 / 会话</th>
+                    <th>代码差异预览</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="config-snapshots-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <!-- Tab 4: Skills -->
         <section id="tab-skills" class="tab-section hidden">
           <div class="page-header">
@@ -814,10 +969,11 @@
             </div>
             <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
               <input type="text" id="replay-agent-filter" placeholder="按智能体名称筛选..." style="width: 170px;" />
-              <select id="replay-transport-filter" style="width: 155px;">
+              <select id="replay-transport-filter" style="width: 175px;">
                 <option value="">全部传输通道</option>
                 <option value="streamable_http">Streamable HTTP</option>
                 <option value="sse">HTTP + SSE</option>
+                <option value="llm_proxy">LLM 全上下文代理 (/llm/v1)</option>
               </select>
               <select id="replay-risk-filter" style="width: 155px;">
                 <option value="">全部安全状态</option>

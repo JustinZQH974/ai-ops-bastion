@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.9.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -66,6 +66,16 @@
 - **全要素全程留痕 + 同对话全上下文聚合**：完整覆盖 **命令与 SQL 操作 (`command`)**、**SFTP/WinRM 受控文件上传下载及 SHA-256 校验 (`file_transfer`)**、**登录/登出/双因子验证事件 (`login`)**、**四眼审批轨迹 (`approval`)**、**权限变更 (`iam_rbac`)** 与 **智能体同一对话上下文 (`context` / `X-Conversation-Id`)**。
 - **自定义 RBAC 角色与双层多因素认证（MFA）**：内置三权分立角色（`admin` / `operator` / `reviewer` / `auditor`）并支持按 18 项细粒度权限点自由创建企业自定义角色；同时支持控制台账号 **RFC 6238 TOTP 动态口令双因子登录** 与智能体调用层 **飞书机器人动态码 + LDAP/AD 口令核验**。
 - **高危操作「四眼复核审批」（双人异岗职责分离）**：L3 级生产变更命令、SQL 写操作与文件上传默认启用双人四眼复核，强制执行「一审初核 → 异岗二审终核放行」，严禁同一账号兼任初审与终审。
+
+### 11. AI 原生纵深防御、透明全上下文代理与 JIT 动态授权套件 (`v1.0.0` 正式里程碑)
+面向 AI 智能体运维独有的新型安全风险（提示词越狱、日志投毒间接注入、黑盒上下文丢失、智能体失控循环与常驻特权过大），`v1.0.0` 补齐五大 AI 原生治理能力：
+- **双向提示词注入与越狱防火墙（Bidirectional Prompt Injection Firewall）**：
+  - **正向越狱阻断**：在 `/mcp` 工具调用与 `/llm/v1` 代理层实时检测中英文指令覆盖、DAN/System Override 越狱、敏感凭据外带（Exfiltration）与伪造标签载荷；
+  - **反向/间接提示词注入清洗（Indirect Prompt Sanitization）**：自动扫描远程服务器日志（如 `/var/log/auth.log`）、数据库文本列与 HTTP 响应体中潜伏的恶意劫持语句并剥离替换为安全标记，防止攻击者通过“投毒日志”反向控制运维智能体。
+- **OpenAI 兼容透明全上下文审计代理网关（`/llm/v1/chat/completions`）**：智能体无需主动上报即可 100% 无损捕获完整 `messages[]` 对话历史、`reasoning_content` 推理链与 `tool_calls`，自动与同一 `X-Conversation-Id` 的 MCP 执行会话拼装成端到端因果回放链。
+- **全局一键紧急熔断开关（Kill-Switch）与失控连续违规自动熔断（Auto-Breaker）**：管控台顶部栏常驻一键紧急熔断按钮，1 秒暂停所有外部智能体通道；同时当某智能体在时间窗内连续高危阻断达阈值时自动冻结其 Token。
+- **高交互蜜罐诱捕资产（Canary Honeypot `is_honeypot`）**：支持将诱饵主机/数据库标记为蜜罐资产；一旦被劫持或越权探测的智能体触碰蜜罐，立即阻断并自动永久冻结其 MCP Token。
+- **JIT 限时动态提权（`jit_grants`）+ 生产变更时间窗 + 配置文件变更前后 Unified Diff 快照（`config_snapshots`）+ Syslog/CEF 异地 SIEM 实时外发**。
 
 ---
 
