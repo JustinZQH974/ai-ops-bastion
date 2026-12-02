@@ -326,6 +326,24 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_mfa_agent_sess ON mfa_challenges(agent_id, session_id, status);
+
+            CREATE TABLE IF NOT EXISTS danger_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                scope_protocol TEXT NOT NULL DEFAULT '*',
+                match_type TEXT NOT NULL DEFAULT 'regex',
+                pattern TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'critical',
+                action TEXT NOT NULL DEFAULT 'block',
+                reason TEXT NOT NULL,
+                builtin INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                last_hit_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 

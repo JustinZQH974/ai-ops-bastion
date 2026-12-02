@@ -130,6 +130,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     if (tab === "overview") loadOverview();
     if (tab === "assets") loadAssets();
     if (tab === "agents") loadAgents();
+    if (tab === "guardrails") loadDangerGuardrails();
     if (tab === "skills") loadSkills();
     if (tab === "approvals") loadApprovals();
     if (tab === "replays") loadSessions();
@@ -1601,6 +1602,178 @@ window.removeIamUser = async function (id) {
     await apiFetch(`/api/iam/users/${id}`, { method: "DELETE" });
     showToast("用户已删除");
     loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- High-Risk Operation Interceptor (Danger Guardrails) -------------------- */
+let cachedDangerRules = [];
+
+async function loadDangerGuardrails() {
+  try {
+    const proto = document.getElementById("dg-proto-filter")?.value || "";
+    const qs = proto ? `?protocol=${encodeURIComponent(proto)}` : "";
+    const [overview, rules] = await Promise.all([
+      apiFetch("/api/guardrails/settings"),
+      apiFetch(`/api/guardrails/rules${qs}`),
+    ]);
+    cachedDangerRules = rules;
+
+    document.getElementById("dg-enabled").checked = !!overview.enabled;
+    const cfg = overview.config || {};
+    document.getElementById("dg-block-l3").checked = !!cfg.block_all_l3;
+    document.getElementById("dg-sql-nowhere").checked = cfg.block_sql_no_where !== false;
+    document.getElementById("dg-sql-stacked").checked = cfg.block_sql_stacked !== false;
+    document.getElementById("dg-notify-feishu").checked = !!cfg.notify_feishu_on_block;
+
+    const st = overview.stats || {};
+    document.getElementById("dg-stat-enabled").textContent = st.enabled_rules ?? 0;
+    document.getElementById("dg-stat-builtin").textContent = st.builtin_rules ?? 0;
+    document.getElementById("dg-stat-custom").textContent = st.custom_rules ?? 0;
+    document.getElementById("dg-stat-hits").textContent = st.total_hits ?? 0;
+
+    const isAdmin = currentUser?.role === "admin";
+    document.getElementById("btn-save-dg").classList.toggle("hidden", !isAdmin);
+    document.getElementById("btn-add-danger-rule").classList.toggle("hidden", !isAdmin);
+
+    const tbody = document.getElementById("dg-rules-tbody");
+    tbody.innerHTML = rules
+      .map((r) => {
+        const actionBadge =
+          r.action === "block"
+            ? '<span class="pill pill-blocked">自动拦截</span>'
+            : '<span class="pill pill-l3">强制审批</span>';
+        const toggleBtn = isAdmin
+          ? `<button class="btn btn-secondary btn-sm" onclick="toggleDangerRule(${r.id}, ${!r.enabled})">${r.enabled ? "禁用" : "启用"}</button>`
+          : "";
+        const delBtn = isAdmin && !r.builtin
+          ? `<button class="btn btn-danger btn-sm" onclick="deleteDangerRule(${r.id})">删除</button>`
+          : "";
+        return `<tr>
+          <td><code>${escapeHtml(r.rule_code)}</code> ${r.builtin ? '<span class="pill pill-proto">预置</span>' : '<span class="pill pill-l1">自定义</span>'}</td>
+          <td><strong>${escapeHtml(r.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(r.reason)}</div></td>
+          <td><span class="pill pill-proto">${escapeHtml(r.scope_protocol)}</span></td>
+          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.pattern)}"><code>[${escapeHtml(r.match_type)}] ${escapeHtml(r.pattern)}</code></td>
+          <td>${actionBadge}</td>
+          <td class="mono">${r.hit_count} 次</td>
+          <td>${r.enabled ? '<span class="pill pill-l1">生效中</span>' : '<span class="pill pill-l2">已停用</span>'}</td>
+          <td>${toggleBtn} ${delBtn}</td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+window.saveDangerGuardSettings = async function () {
+  const enabled = document.getElementById("dg-enabled").checked;
+  const config = {
+    block_all_l3: document.getElementById("dg-block-l3").checked,
+    block_sql_no_where: document.getElementById("dg-sql-nowhere").checked,
+    block_sql_stacked: document.getElementById("dg-sql-stacked").checked,
+    notify_feishu_on_block: document.getElementById("dg-notify-feishu").checked,
+  };
+  try {
+    await apiFetch("/api/guardrails/settings", {
+      method: "PUT",
+      body: JSON.stringify({ enabled, config }),
+    });
+    showToast(`高危操作自动拦截引擎已更新（当前状态：${enabled ? "开启" : "关闭"}）`);
+    loadDangerGuardrails();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.toggleDangerRule = async function (id, enableVal) {
+  try {
+    await apiFetch(`/api/guardrails/rules/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: enableVal }),
+    });
+    loadDangerGuardrails();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.deleteDangerRule = async function (id) {
+  if (!confirm(`确定删除自定义高危拦截规则 #${id} 吗？`)) return;
+  try {
+    await apiFetch(`/api/guardrails/rules/${id}`, { method: "DELETE" });
+    showToast("自定义规则已删除");
+    loadDangerGuardrails();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openCreateDangerRuleModal = function () {
+  openModal(
+    "新增企业自定义高危操作拦截规则",
+    `
+    <div class="form-row">
+      <div class="form-group"><label>规则唯一编码</label><input type="text" id="dr-code" placeholder="如 CUS-ERP-001" /></div>
+      <div class="form-group">
+        <label>适用协议范围</label>
+        <select id="dr-proto">
+          <option value="*">*（全部协议通用）</option>
+          <option value="ssh">SSH (Linux / 网络设备)</option>
+          <option value="winrm">WinRM (Windows)</option>
+          <option value="sql">SQL (MySQL/PG/MSSQL/Oracle)</option>
+          <option value="api">REST API (云平台/安全设备)</option>
+          <option value="telnet">Telnet</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>规则名称</label><input type="text" id="dr-name" placeholder="如 禁止重启核心交易中间件服务 / 禁止封禁核心内网网关" /></div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>匹配模式</label>
+        <select id="dr-mtype">
+          <option value="regex">正则表达式匹配 (Regex，忽略大小写)</option>
+          <option value="keyword">子串关键字包含匹配 (Keyword)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>命中处置动作</label>
+        <select id="dr-action">
+          <option value="block">自动硬拦截阻断 (BLOCKED)</option>
+          <option value="force_approval">强制升级转入 L3 人工审批</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>匹配表达式</label><input type="text" id="dr-pattern" placeholder="如 systemctl\\s+(stop|restart)\\s+payment-core" class="mono" /></div>
+    <div class="form-group"><label>拦截提示说明</label><input type="text" id="dr-reason" placeholder="返回给智能体与审计日志的阻断说明" /></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitCreateDangerRule()">保存并立即生效</button>
+    </div>
+    `
+  );
+};
+
+window.submitCreateDangerRule = async function () {
+  try {
+    await apiFetch("/api/guardrails/rules", {
+      method: "POST",
+      body: JSON.stringify({
+        rule_code: document.getElementById("dr-code").value.trim(),
+        scope_protocol: document.getElementById("dr-proto").value,
+        name: document.getElementById("dr-name").value.trim(),
+        match_type: document.getElementById("dr-mtype").value,
+        action: document.getElementById("dr-action").value,
+        pattern: document.getElementById("dr-pattern").value,
+        severity: "critical",
+        reason: document.getElementById("dr-reason").value.trim(),
+        enabled: true,
+      }),
+    });
+    closeModal();
+    showToast("自定义高危拦截规则已生效");
+    loadDangerGuardrails();
   } catch (err) {
     showToast(err.message);
   }

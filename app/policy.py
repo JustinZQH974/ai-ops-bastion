@@ -1,4 +1,4 @@
-"""Three-tier security policy engine, CLI/API/SQL classifiers, output redactor, and rate limiter."""
+"""Three-tier security policy engine integrated with configurable High-Risk Guardrail Interceptor."""
 
 import re
 import time
@@ -6,6 +6,8 @@ import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Dict, Deque, List, Tuple
+
+from app.guardrail import get_danger_guard_settings, match_danger_guardrail
 
 RISK_LEVEL_ORDER = {"L1": 1, "L2": 2, "L3": 3}
 
@@ -18,33 +20,6 @@ class PolicyDecision:
     reason: str
 
 
-# Hard-blocked destructive patterns across Linux, Windows, and Network/Security OS
-HARD_BLOCK_PATTERNS: List[Tuple[re.Pattern, str]] = [
-    (re.compile(r"\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|--recursive)\s+(/|\*)", re.I), "禁止执行根目录递归删除高危命令"),
-    (re.compile(r"\b(mkfs|mkfs\.[a-z0-9]+|fdisk|parted|wipefs)\b", re.I), "禁止执行磁盘格式化与分区破坏命令"),
-    (re.compile(r"\bdd\s+if=", re.I), "禁止执行底层块设备覆写命令 dd"),
-    (re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:", re.I), "检测到 Fork 炸弹恶意载荷"),
-    (re.compile(r"\b(shutdown|poweroff|halt|init\s+0|init\s+6)\b", re.I), "禁止直接关机或断电宿主机"),
-    (re.compile(r"\b(Format-Volume|Clear-Disk|Initialize-Disk|Stop-Computer)\b", re.I), "禁止执行 Windows 磁盘清理或关机高危指令"),
-    (re.compile(r"\b(write\s+erase|erase\s+startup-config|reset\s+saved-configuration|format\s+flash:?)\b", re.I), "禁止清空网络/安全设备启动配置或存储"),
-    (re.compile(r"(/etc/shadow|\.ssh/id_rsa|\.ssh/id_ed25519)", re.I), "禁止直接读取系统密码哈希文件或 SSH 私钥"),
-    (re.compile(r"\|\s*(ba)?sh\b|\|\s*powershell\b|\|\s*cmd(\.exe)?\b", re.I), "禁止通过管道动态执行脚本解释器"),
-    (re.compile(r"`[^`]+`|\$\([^)]+\)", re.I), "禁止使用命令替换子 Shell 语法绕过审计"),
-]
-
-# Hard-blocked SQL destructive / OS-escape patterns across MySQL, PostgreSQL, SQL Server, and Oracle
-SQL_HARD_BLOCK_PATTERNS: List[Tuple[re.Pattern, str]] = [
-    (re.compile(r"\bDROP\s+(DATABASE|SCHEMA|TABLE|TABLESPACE|USER|LOGIN|ROLE)\b", re.I), "禁止执行 DROP 删库/删表/删用户高危 DDL"),
-    (re.compile(r"\bTRUNCATE\s+(TABLE\s+)?\S+", re.I), "禁止执行 TRUNCATE 清空数据表"),
-    (re.compile(r"\b(ALTER\s+SYSTEM|ALTER\s+DATABASE|SHUTDOWN)\b", re.I), "禁止修改数据库实例级系统配置或停库"),
-    (re.compile(r"\b(GRANT|REVOKE)\b|\b(CREATE|ALTER)\s+(USER|LOGIN|ROLE)\b", re.I), "禁止通过智能体直接变更数据库账号与权限体系"),
-    (re.compile(r"\b(xp_cmdshell|sp_oacreate|sp_configure|OPENROWSET|OPENDATASOURCE)\b", re.I), "禁止调用 SQL Server 操作系统穿透或高危存储过程"),
-    (re.compile(r"\bINTO\s+(OUTFILE|DUMPFILE)\b|\bLOAD_FILE\s*\(|\bLOAD\s+DATA\b", re.I), "禁止执行 MySQL 文件读写穿透指令"),
-    (re.compile(r"\bCOPY\b[\s\S]*\bPROGRAM\b|\b(pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export)\b", re.I), "禁止执行 PostgreSQL 服务端文件/命令穿透函数"),
-    (re.compile(r"\b(DBMS_SCHEDULER|UTL_FILE|UTL_HTTP|UTL_TCP|UTL_SMTP|DBMS_JAVA)\b", re.I), "禁止调用 Oracle 外部文件/网络/调度高危包"),
-]
-
-# Shell chaining or redirection indicators that invalidate simple L1 read-only commands
 SHELL_MUTATION_CHARS = re.compile(r"(;|&&|\|\||>>?|<<)")
 
 SAFE_PIPE_FILTERS = re.compile(
@@ -107,7 +82,7 @@ REDACTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
 
 
 def redact_sensitive_output(text: str) -> str:
-    """Scrub passwords, tokens, private keys, and device ciphers before returning output to LLM agents."""
+    """Scrub passwords, tokens, private keys, OTPs, and device ciphers before returning output to LLM agents."""
     if not text:
         return text
     sanitized = text
@@ -117,48 +92,38 @@ def redact_sensitive_output(text: str) -> str:
 
 
 def _strip_sql_comments_and_literals(sql: str) -> str:
-    """Remove SQL comments and string literals for structural keyword & semicolon inspection."""
     no_block_comments = re.sub(r"/\*[\s\S]*?\*/", " ", sql)
     no_line_comments = re.sub(r"--[^\r\n]*", " ", no_block_comments)
     no_single_quotes = re.sub(r"'(?:''|\\'|[^'])*'", "''", no_line_comments)
     return no_single_quotes.strip()
 
 
-def classify_sql_query(sql: str) -> Tuple[str, str]:
-    """Classify a SQL statement across MySQL / PostgreSQL / SQL Server / Oracle into BLOCKED, L1, L2, or L3."""
+def classify_sql_query(sql: str, record_hit: bool = False) -> Tuple[str, str]:
+    """Classify a SQL statement across MySQL / PostgreSQL / SQL Server / Oracle."""
     raw = (sql or "").strip()
     if not raw:
         return "BLOCKED", "SQL 语句不能为空"
 
-    # Trim trailing single semicolon
+    # 1. Dynamic High-Risk Guardrail Check (active when enabled by admin)
+    guard_hit = match_danger_guardrail("sql", raw, record_hit=record_hit)
+    if guard_hit:
+        if guard_hit["action"] == "block":
+            return "BLOCKED", guard_hit["reason"]
+        return "L3", guard_hit["reason"]
+
     trimmed = raw.rstrip(";").strip()
     skeleton = _strip_sql_comments_and_literals(trimmed)
     if not skeleton:
         return "BLOCKED", "SQL 有效语句为空"
 
-    # Block stacked multi-statement SQL queries
-    if ";" in skeleton:
-        return "BLOCKED", "禁止执行多语句堆叠 SQL（每次调用仅允许执行单条语句）"
-
-    for pat, reason in SQL_HARD_BLOCK_PATTERNS:
-        if pat.search(skeleton):
-            return "BLOCKED", reason
-
-    # Block unconditional UPDATE / DELETE (missing WHERE or tautology WHERE 1=1)
     if re.match(r"^(DELETE|UPDATE)\b", skeleton, re.I):
-        if not re.search(r"\bWHERE\b", skeleton, re.I):
-            return "BLOCKED", "禁止执行不带 WHERE 过滤条件的全表 UPDATE / DELETE 操作"
-        if re.search(r"\bWHERE\s+(1\s*=\s*1|true|'a'\s*=\s*'a')\s*$", skeleton, re.I):
-            return "BLOCKED", "检测到恒真 WHERE 条件（如 WHERE 1=1），禁止全表变更"
-        return "L3", "带过滤条件的数据库 DML 修改语句（UPDATE/DELETE），纳入 L3 人工审批管控"
+        return "L3", "数据库 DML 修改语句（UPDATE/DELETE），纳入 L3 人工审批管控"
 
-    # L2 Execution Plan Inspection
     if re.match(r"^EXPLAIN\b", skeleton, re.I):
         if re.search(r"\bANALYZE\b", skeleton, re.I) and re.search(r"\b(INSERT|UPDATE|DELETE|MERGE)\b", skeleton, re.I):
             return "L3", "EXPLAIN ANALYZE 包含写操作语句会触发真实执行，纳入 L3 管控"
         return "L2", "SQL 执行计划分析语句 (EXPLAIN)"
 
-    # L1 Read-Only Queries & Metadata Inspection
     if re.match(r"^(SELECT|WITH)\b", skeleton, re.I):
         if re.search(r"\bINTO\b[\s\S]+\bFROM\b", skeleton, re.I):
             return "L3", "检测到 SELECT ... INTO 写表语法，纳入 L3 管控"
@@ -172,20 +137,25 @@ def classify_sql_query(sql: str) -> Tuple[str, str]:
     return "L3", "涉及数据写入、结构变更或会话控制的 SQL 语句，纳入 L3 人工审批管控"
 
 
-def classify_command(protocol: str, command: str) -> Tuple[str, str]:
+def classify_command(protocol: str, command: str, record_hit: bool = False) -> Tuple[str, str]:
     """Classify a CLI command (or SQL if protocol=='sql') into BLOCKED, L1, L2, or L3."""
-    if (protocol or "").lower().strip() == "sql":
-        return classify_sql_query(command)
+    proto_key = (protocol or "ssh").lower().strip()
+    if proto_key == "sql":
+        return classify_sql_query(command, record_hit=record_hit)
 
     cmd = (command or "").strip()
     if not cmd:
         return "BLOCKED", "命令内容不能为空"
+
+    # 1. Dynamic High-Risk Guardrail Check (active when enabled by admin)
+    guard_hit = match_danger_guardrail(proto_key, cmd, record_hit=record_hit)
+    if guard_hit:
+        if guard_hit["action"] == "block":
+            return "BLOCKED", guard_hit["reason"]
+        return "L3", guard_hit["reason"]
+
     if "\n" in cmd or "\r" in cmd:
         return "L3", "包含多行脚本或批量命令，归类为 L3 变更级管控"
-
-    for pattern, reason in HARD_BLOCK_PATTERNS:
-        if pattern.search(cmd):
-            return "BLOCKED", reason
 
     has_mutation_op = bool(SHELL_MUTATION_CHARS.search(cmd))
     if not has_mutation_op:
@@ -197,7 +167,6 @@ def classify_command(protocol: str, command: str) -> Tuple[str, str]:
             return "L3", "find 命令包含修改/执行动作，升级为 L3 管控"
 
         if filters_ok:
-            proto_key = protocol.lower()
             for pat in L1_READONLY_PATTERNS.get(proto_key, []):
                 if pat.match(primary):
                     return "L1", "匹配 L1 只读观测白名单命令"
@@ -208,7 +177,7 @@ def classify_command(protocol: str, command: str) -> Tuple[str, str]:
     return "L3", "涉及配置变更、服务控制或非白名单指令，纳入 L3 高危管控"
 
 
-def classify_api_call(method: str, endpoint_path: str) -> Tuple[str, str]:
+def classify_api_call(method: str, endpoint_path: str, record_hit: bool = False) -> Tuple[str, str]:
     """Classify an HTTP REST API request for cloud or security appliances."""
     m = (method or "GET").upper().strip()
     path = (endpoint_path or "").strip()
@@ -216,6 +185,13 @@ def classify_api_call(method: str, endpoint_path: str) -> Tuple[str, str]:
         return "BLOCKED", "API 路径必须以 / 开头（禁止覆盖 Base URL 发起 SSRF 请求）"
     if ".." in path or "://" in path:
         return "BLOCKED", "检测到非法路径穿越或外部协议注入"
+
+    combined_req = f"{m} {path}"
+    guard_hit = match_danger_guardrail("api", combined_req, record_hit=record_hit)
+    if guard_hit:
+        if guard_hit["action"] == "block":
+            return "BLOCKED", guard_hit["reason"]
+        return "L3", guard_hit["reason"]
 
     if m in ("GET", "HEAD", "OPTIONS"):
         return "L1", f"只读 API 查询请求 ({m})"
@@ -232,13 +208,23 @@ def evaluate_policy(
     classified_level: str,
     reason: str,
 ) -> PolicyDecision:
-    """Evaluate final policy decision given agent's max level and action classification."""
+    """Evaluate final policy decision given agent's max level, danger guardrail settings, and classification."""
     if classified_level == "BLOCKED":
         return PolicyDecision(
             allowed=False,
             risk_level="BLOCKED",
             requires_approval=False,
-            reason=f"触发安全红线拦截：{reason}",
+            reason=f"触发高危操作自动拦截：{reason}",
+        )
+
+    # Check if admin enabled Lockdown mode (auto-block ALL L3 mutations)
+    guard_settings = get_danger_guard_settings()
+    if guard_settings["enabled"] and guard_settings["config"].get("block_all_l3") and classified_level == "L3":
+        return PolicyDecision(
+            allowed=False,
+            risk_level="BLOCKED",
+            requires_approval=False,
+            reason=f"触发封网高危自动拦截模式（已开启自动阻断全部 L3 写/变更操作）：{reason}",
         )
 
     max_ord = RISK_LEVEL_ORDER.get(agent_max_level.upper(), 1)

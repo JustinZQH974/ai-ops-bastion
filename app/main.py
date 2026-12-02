@@ -44,6 +44,13 @@ from app.iam import (
     update_provider_settings,
     verify_user_password,
 )
+from app.guardrail import (
+    ensure_default_danger_guard,
+    get_danger_guard_settings,
+    list_danger_rules,
+    save_danger_guard_settings,
+    validate_rule_pattern,
+)
 from app.mcp_gateway import mcp_router
 from app.mfa import (
     ensure_default_mfa_provider,
@@ -60,6 +67,7 @@ async def lifespan(app: FastAPI):
     init_db()
     ensure_default_admin_and_providers()
     ensure_default_mfa_provider()
+    ensure_default_danger_guard()
     yield
 
 
@@ -196,6 +204,34 @@ class PolicySimulateRequest(BaseModel):
     command: str = ""
     method: str = "GET"
     endpoint_path: str = "/"
+
+
+class DangerGuardSettingsRequest(BaseModel):
+    enabled: bool = True
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DangerRuleCreateRequest(BaseModel):
+    rule_code: str = Field(..., min_length=2, max_length=40)
+    name: str = Field(..., min_length=2, max_length=120)
+    scope_protocol: str = Field(default="*", pattern="^(\\*|ssh|winrm|telnet|sql|api)$")
+    match_type: str = Field(default="regex", pattern="^(regex|keyword)$")
+    pattern: str = Field(..., min_length=1, max_length=1000)
+    severity: str = Field(default="critical", pattern="^(critical|high)$")
+    action: str = Field(default="block", pattern="^(block|force_approval)$")
+    reason: str = Field(..., min_length=2, max_length=300)
+    enabled: bool = True
+
+
+class DangerRuleUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    scope_protocol: Optional[str] = Field(default=None, pattern="^(\\*|ssh|winrm|telnet|sql|api)$")
+    match_type: Optional[str] = Field(default=None, pattern="^(regex|keyword)$")
+    pattern: Optional[str] = None
+    severity: Optional[str] = Field(default=None, pattern="^(critical|high)$")
+    action: Optional[str] = Field(default=None, pattern="^(block|force_approval)$")
+    reason: Optional[str] = None
+    enabled: Optional[bool] = None
 
 
 # -------------------- Public Health & Multi-Provider Auth Endpoints --------------------
@@ -569,6 +605,7 @@ def dashboard_stats(_user: Dict[str, Any] = Depends(require_viewer)):
         return {
             "version": APP_TAG,
             "mcp_mfa_enabled": get_mfa_settings(decrypt_secret=False)["enabled"],
+            "danger_guard_enabled": get_danger_guard_settings()["enabled"],
             "assets_total": total_assets,
             "by_protocol": {r["protocol"]: r["c"] for r in proto_rows},
             "by_category": {r["category"]: r["c"] for r in cat_rows},
@@ -1269,6 +1306,147 @@ def get_audit_log_detail(log_id: int, _user: Dict[str, Any] = Depends(require_vi
         if not row:
             raise HTTPException(status_code=404, detail="审计记录不存在")
         return dict(row)
+    finally:
+        conn.close()
+
+
+# -------------------- High-Risk Operation Interceptor (Danger Guardrails) --------------------
+
+@app.get("/api/guardrails/settings")
+def get_guardrail_overview(_user: Dict[str, Any] = Depends(require_viewer)):
+    settings = get_danger_guard_settings()
+    rules = list_danger_rules()
+    return {
+        "enabled": settings["enabled"],
+        "config": settings["config"],
+        "updated_at": settings.get("updated_at"),
+        "stats": {
+            "total_rules": len(rules),
+            "enabled_rules": sum(1 for r in rules if r["enabled"]),
+            "builtin_rules": sum(1 for r in rules if r["builtin"]),
+            "custom_rules": sum(1 for r in rules if not r["builtin"]),
+            "total_hits": sum(int(r["hit_count"]) for r in rules),
+        },
+    }
+
+
+@app.put("/api/guardrails/settings")
+def update_guardrail_settings(req: DangerGuardSettingsRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    return save_danger_guard_settings(req.enabled, req.config)
+
+
+@app.get("/api/guardrails/rules")
+def get_guardrail_rules(
+    protocol: Optional[str] = Query(default=None),
+    _user: Dict[str, Any] = Depends(require_viewer),
+):
+    return list_danger_rules(protocol)
+
+
+@app.post("/api/guardrails/rules", status_code=201)
+def create_guardrail_rule(req: DangerRuleCreateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        validate_rule_pattern(req.match_type, req.pattern)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    now = utc_now_iso()
+    code = req.rule_code.strip().upper()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO danger_rules (
+                rule_code, name, scope_protocol, match_type, pattern,
+                severity, action, reason, builtin, enabled, hit_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+            """,
+            (
+                code,
+                req.name.strip(),
+                req.scope_protocol,
+                req.match_type,
+                req.pattern,
+                req.severity,
+                req.action,
+                req.reason.strip(),
+                1 if req.enabled else 0,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM danger_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
+        d = dict(row)
+        d["builtin"] = bool(d["builtin"])
+        d["enabled"] = bool(d["enabled"])
+        return d
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"规则编码 [{code}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.put("/api/guardrails/rules/{rule_id}")
+def update_guardrail_rule(rule_id: int, req: DangerRuleUpdateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM danger_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="拦截规则不存在")
+        c = dict(row)
+
+        new_mtype = req.match_type if req.match_type is not None else c["match_type"]
+        new_pat = req.pattern if req.pattern is not None else c["pattern"]
+        try:
+            validate_rule_pattern(new_mtype, new_pat)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        conn.execute(
+            """
+            UPDATE danger_rules SET
+                name = ?, scope_protocol = ?, match_type = ?, pattern = ?,
+                severity = ?, action = ?, reason = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                req.name.strip() if req.name is not None else c["name"],
+                req.scope_protocol if req.scope_protocol is not None else c["scope_protocol"],
+                new_mtype,
+                new_pat,
+                req.severity if req.severity is not None else c["severity"],
+                req.action if req.action is not None else c["action"],
+                req.reason.strip() if req.reason is not None else c["reason"],
+                (1 if req.enabled else 0) if req.enabled is not None else c["enabled"],
+                utc_now_iso(),
+                rule_id,
+            ),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM danger_rules WHERE id = ?", (rule_id,)).fetchone()
+        d = dict(updated)
+        d["builtin"] = bool(d["builtin"])
+        d["enabled"] = bool(d["enabled"])
+        return d
+    finally:
+        conn.close()
+
+
+@app.delete("/api/guardrails/rules/{rule_id}")
+def delete_guardrail_rule(rule_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT builtin FROM danger_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="拦截规则不存在")
+        if row["builtin"]:
+            raise HTTPException(status_code=400, detail="系统预置核心拦截规则不可删除，您可将其设为【禁用】")
+        conn.execute("DELETE FROM danger_rules WHERE id = ?", (rule_id,))
+        conn.commit()
+        return {"deleted": True, "id": rule_id}
     finally:
         conn.close()
 

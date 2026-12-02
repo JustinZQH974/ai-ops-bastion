@@ -25,6 +25,7 @@ from app.database import (
     update_mcp_session_client_info,
     utc_now_iso,
 )
+from app.guardrail import send_feishu_danger_alert
 from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
     classify_api_call,
@@ -623,7 +624,7 @@ async def execute_mcp_tool(
                 is_error=True,
             )
 
-        classified_lvl, cls_reason = classify_command(asset["protocol"], command)
+        classified_lvl, cls_reason = classify_command(asset["protocol"], command, record_hit=True)
         decision = evaluate_policy(
             agent_max_level=agent["max_risk_level"],
             require_l3_approval=agent["require_l3_approval"],
@@ -652,6 +653,15 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            if decision.risk_level == "BLOCKED":
+                await asyncio.to_thread(
+                    send_feishu_danger_alert,
+                    agent_name=agent["name"],
+                    asset_name=asset["name"],
+                    protocol=asset["protocol"],
+                    action_text=command,
+                    block_reason=decision.reason,
+                )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
@@ -805,7 +815,7 @@ async def execute_mcp_tool(
                 is_error=True,
             )
 
-        classified_lvl, cls_reason = classify_api_call(method, endpoint_path)
+        classified_lvl, cls_reason = classify_api_call(method, endpoint_path, record_hit=True)
         decision = evaluate_policy(
             agent_max_level=agent["max_risk_level"],
             require_l3_approval=agent["require_l3_approval"],
@@ -826,6 +836,15 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            if decision.risk_level == "BLOCKED":
+                await asyncio.to_thread(
+                    send_feishu_danger_alert,
+                    agent_name=agent["name"],
+                    asset_name=asset["name"],
+                    protocol="api",
+                    action_text=action_desc,
+                    block_reason=decision.reason,
+                )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
@@ -982,7 +1001,7 @@ async def execute_mcp_tool(
                 is_error=True,
             )
 
-        classified_lvl, cls_reason = classify_sql_query(sql)
+        classified_lvl, cls_reason = classify_sql_query(sql, record_hit=True)
         decision = evaluate_policy(
             agent_max_level=agent["max_risk_level"],
             require_l3_approval=agent["require_l3_approval"],
@@ -1004,6 +1023,15 @@ async def execute_mcp_tool(
         )
 
         if not decision.allowed:
+            if decision.risk_level == "BLOCKED":
+                await asyncio.to_thread(
+                    send_feishu_danger_alert,
+                    agent_name=agent["name"],
+                    asset_name=asset["name"],
+                    protocol="sql",
+                    action_text=sql,
+                    block_reason=decision.reason,
+                )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],

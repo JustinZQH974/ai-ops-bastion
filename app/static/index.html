@@ -51,13 +51,14 @@
           <div class="shield-icon" style="width: 36px; height: 36px; font-size: 16px;">B</div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v0.5.0</span>
+            <span id="sidebar-version" class="version-pill">v0.6.0</span>
           </div>
         </div>
         <ul class="nav-list">
           <li><button class="nav-btn active" data-tab="overview"><span>态势与策略沙箱</span></button></li>
           <li><button class="nav-btn" data-tab="assets"><span>多协议设备与数据库</span></button></li>
           <li><button class="nav-btn" data-tab="agents"><span>智能体 MCP 授权</span></button></li>
+          <li><button class="nav-btn" data-tab="guardrails"><span>高危操作自动拦截</span></button></li>
           <li><button class="nav-btn" data-tab="skills"><span>运维 Skill 规范库</span></button></li>
           <li>
             <button class="nav-btn" data-tab="approvals">
@@ -228,6 +229,83 @@
                 </tr>
               </thead>
               <tbody id="agents-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3.5: High-Risk Operation Interceptor (Danger Guardrails) -->
+      <section id="tab-guardrails" class="tab-section hidden">
+        <div class="page-header">
+          <div>
+            <h2>高危操作自动拦截中心</h2>
+            <p>管理员开启后，自动识别并硬阻断服务器毁灭命令、网络设备配置擦除、数据库删库/无条件删改及云资源销毁等高危操作</p>
+          </div>
+          <button id="btn-add-danger-rule" class="btn btn-primary" onclick="openCreateDangerRuleModal()">+ 新增自定义拦截规则</button>
+        </div>
+
+        <div class="panel-box" style="border-color: rgba(239, 68, 68, 0.45);">
+          <div class="panel-title">
+            <span>🛑 危险操作自动拦截全局主控（管理员可随时开关）</span>
+            <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:#f87171;font-weight:700;font-size:14px;">
+              <input type="checkbox" id="dg-enabled" /> 启用高危操作自动拦截引擎
+            </label>
+          </div>
+
+          <div class="stats-grid" style="margin-bottom:16px;">
+            <div class="stat-card"><div class="stat-label">生效拦截规则</div><div class="stat-value" id="dg-stat-enabled" style="color:#34d399;">0</div></div>
+            <div class="stat-card"><div class="stat-label">预置核心规则</div><div class="stat-value" id="dg-stat-builtin">0</div></div>
+            <div class="stat-card"><div class="stat-label">自定义业务规则</div><div class="stat-value" id="dg-stat-custom" style="color:#60a5fa;">0</div></div>
+            <div class="stat-card"><div class="stat-label">规则累计自动阻断</div><div class="stat-value" id="dg-stat-hits" style="color:#f87171;">0</div></div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-bottom:14px;">
+            <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="dg-block-l3" /> 重保/封网模式：自动拦截全部 L3 级变更与写操作（不进审批直接阻断）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="dg-sql-nowhere" /> SQL 防删库：自动拦截无 WHERE 或恒真条件的全表 UPDATE / DELETE
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="dg-sql-stacked" /> SQL 防注入：自动拦截分号堆叠多语句执行
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="dg-notify-feishu" /> 飞书实时告警：触发高危拦截时自动向飞书机器人推送红色安全告警
+            </label>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btn-save-dg" class="btn btn-primary" onclick="saveDangerGuardSettings()">保存全局拦截开关与策略</button>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>多协议危险操作特征规则库</span>
+            <select id="dg-proto-filter" onchange="loadDangerGuardrails()" style="width:180px;">
+              <option value="">全部协议范围</option>
+              <option value="ssh">SSH (Linux/网络)</option>
+              <option value="winrm">WinRM (Windows)</option>
+              <option value="sql">SQL (四大数据库)</option>
+              <option value="api">REST API (云/安全)</option>
+              <option value="telnet">Telnet</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>规则编码</th>
+                  <th>规则名称 / 拦截原因</th>
+                  <th>协议范围</th>
+                  <th>匹配表达式</th>
+                  <th>等级 / 动作</th>
+                  <th>累计拦截</th>
+                  <th>状态</th>
+                  <th>管理</th>
+                </tr>
+              </thead>
+              <tbody id="dg-rules-tbody"></tbody>
             </table>
           </div>
         </div>

@@ -18,8 +18,17 @@ os.environ["BASTION_MASTER_KEY"] = "unit-test-master-secret-key-32bytes!"
 from app.connectors.base import ExecutionResult
 from app.connectors.sql_conn import SQLConnector
 from app.crypto import decrypt_credentials, encrypt_credentials, mask_credential_summary
+from app.database import init_db
+from app.guardrail import ensure_default_danger_guard
+from app.iam import ensure_default_admin_and_providers
 from app.main import app
+from app.mfa import ensure_default_mfa_provider
 from app.policy import classify_api_call, classify_command, classify_sql_query, redact_sensitive_output
+
+init_db()
+ensure_default_admin_and_providers()
+ensure_default_mfa_provider()
+ensure_default_danger_guard()
 
 
 def test_credential_encryption_and_masking():
@@ -87,7 +96,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.5.0"
+        assert h.json()["version"] == "0.6.0"
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -476,3 +485,103 @@ def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
         rev_res = client.post("/api/iam/providers/mcp_mfa/revoke-sessions", headers=admin_hdr).json()
         assert rev_res["revoked_count"] >= 1
         client.put("/api/iam/providers/mcp_mfa", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})
+
+
+def test_configurable_danger_guardrail_toggle_and_custom_rules():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Verify built-in guardrail rules are seeded
+        ov = client.get("/api/guardrails/settings", headers=admin_hdr).json()
+        assert ov["enabled"] is True
+        assert ov["stats"]["builtin_rules"] >= 14
+
+        # 2. Create SSH asset & L3 agent
+        ssh_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={"name": "prod-pay-node", "category": "linux", "protocol": "ssh", "host": "198.51.100.88", "port": 22, "zone": "pay"},
+        ).json()["id"]
+        ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={"name": "pay-ops-agent", "max_risk_level": "L3", "require_l3_approval": True, "allowed_zones": ["pay"]},
+        ).json()
+        ag_hdr = {"Authorization": f"Bearer {ag['plain_token']}"}
+
+        # 3. Admin adds custom high-risk rule blocking stop/restart of payment-core
+        custom_rule = client.post(
+            "/api/guardrails/rules",
+            headers=admin_hdr,
+            json={
+                "rule_code": "CUS-PAY-001",
+                "name": "禁止停止核心支付清算服务",
+                "scope_protocol": "ssh",
+                "match_type": "regex",
+                "pattern": r"systemctl\s+(stop|restart)\s+payment-core",
+                "severity": "critical",
+                "action": "block",
+                "reason": "核心支付服务禁止由智能体停止或重启",
+            },
+        ).json()
+        rule_id = custom_rule["id"]
+
+        # 4. Agent tries to stop payment-core -> Automatically BLOCKED and hit_count increments!
+        blk_call = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": ssh_id, "command": "systemctl stop payment-core"}},
+            },
+        ).json()["result"]
+        assert blk_call["isError"] is True
+        assert "CUS-PAY-001" in blk_call["content"][0]["text"]
+
+        rules_after = client.get("/api/guardrails/rules?protocol=ssh", headers=admin_hdr).json()
+        matched_r = next(r for r in rules_after if r["id"] == rule_id)
+        assert matched_r["hit_count"] == 1
+
+        # 5. Admin enables Lockdown mode (block_all_l3=True) -> even normal L3 command is immediately auto-blocked
+        client.put(
+            "/api/guardrails/settings",
+            headers=admin_hdr,
+            json={"enabled": True, "config": {"block_all_l3": True, "block_sql_no_where": True, "block_sql_stacked": True}},
+        )
+        lockdown_call = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": ssh_id, "command": "systemctl reload nginx"}},
+            },
+        ).json()["result"]
+        assert lockdown_call["isError"] is True
+        assert "封网高危自动拦截模式" in lockdown_call["content"][0]["text"]
+
+        # 6. Admin toggles global Danger Guardrail OFF -> command falls back to L3 pending approval instead of hard block
+        client.put(
+            "/api/guardrails/settings",
+            headers=admin_hdr,
+            json={"enabled": False, "config": {"block_all_l3": False}},
+        )
+        fallback_call = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": ssh_id, "command": "systemctl stop payment-core"}},
+            },
+        ).json()["result"]
+        assert fallback_call["isError"] is False
+        assert "PENDING_APPROVAL" in fallback_call["content"][0]["text"]
+
+        # Re-enable guardrail
+        client.put("/api/guardrails/settings", headers=admin_hdr, json={"enabled": True, "config": {"block_all_l3": False}})
