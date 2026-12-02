@@ -96,7 +96,8 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.7.0"
+        assert h.json()["version"] == "0.8.0"
+        assert h.json()["console_auth"] == "local_only"
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -234,20 +235,25 @@ def test_mcp_session_recording_replay_and_audit_export():
         assert mcp_sid in csv_resp.text
 
 
-def test_multi_source_iam_local_ad_feishu_and_rbac():
-    from urllib.parse import parse_qs, urlparse
-
+def test_local_console_auth_and_ad_feishu_personnel_asset_mcp_matching():
     with TestClient(app) as client:
         admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         assert admin_login.status_code == 200
         admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 
-        # 1. Prevent locking out sole admin
-        me = client.get("/api/auth/me", headers=admin_hdr).json()
-        lockout_try = client.put(f"/api/iam/users/{me['id']}", headers=admin_hdr, json={"enabled": False})
-        assert lockout_try.status_code == 400
+        # 1. Architectural check: Platform Web Console ONLY accepts self-built local accounts; AD/Feishu console SSO rejected
+        ad_console_try = client.post(
+            "/api/auth/login",
+            json={"username": "wangwei", "password": "DomainPass123!", "auth_source": "ad"},
+        )
+        assert ad_console_try.status_code == 400
+        assert client.get("/api/auth/feishu/authorize-url").status_code == 404
 
-        # 2. Local user creation & Auditor RBAC enforcement
+        # Prevent locking out sole local admin
+        me = client.get("/api/auth/me", headers=admin_hdr).json()
+        assert client.put(f"/api/iam/users/{me['id']}", headers=admin_hdr, json={"enabled": False}).status_code == 400
+
+        # Local Auditor RBAC enforcement
         aud_create = client.post(
             "/api/iam/users",
             headers=admin_hdr,
@@ -259,24 +265,46 @@ def test_multi_source_iam_local_ad_feishu_and_rbac():
             },
         )
         assert aud_create.status_code == 201
-
-        aud_login = client.post(
-            "/api/auth/login",
-            json={"username": "sec_auditor", "password": "AuditorPass99!", "auth_source": "local"},
-        )
-        assert aud_login.status_code == 200
+        aud_login = client.post("/api/auth/login", json={"username": "sec_auditor", "password": "AuditorPass99!"})
         aud_hdr = {"Authorization": f"Bearer {aud_login.json()['access_token']}"}
-
-        # Auditor can read sessions & audits, but CANNOT create assets or manage IAM
-        assert client.get("/api/mcp-sessions", headers=aud_hdr).status_code == 200
-        assert client.get("/api/iam/users", headers=aud_hdr).status_code == 403
+        assert client.get("/api/directory/users", headers=aud_hdr).status_code == 200
         assert client.post(
-            "/api/assets",
+            "/api/directory/users",
             headers=aud_hdr,
-            json={"name": "unauth-asset", "protocol": "ssh", "host": "198.51.100.99", "port": 22},
+            json={"username": "unauth_person", "identity_source": "manual"},
         ).status_code == 403
 
-        # 3. Active Directory Search+Bind Login & Admin Group Promotion
+        # 2. Onboard two distinct infrastructure assets: Network SSH #A and PostgreSQL DB #B
+        net_asset_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "core-sw-ssh01",
+                "category": "network",
+                "protocol": "ssh",
+                "host": "198.51.100.11",
+                "port": 22,
+                "zone": "net-core",
+                "credentials": {"username": "netops", "password": "NetSecretPassword"},
+            },
+        ).json()["id"]
+
+        db_asset_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "erp-pg-db01",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.12",
+                "port": 5432,
+                "zone": "erp-db",
+                "credentials": {"username": "dba_ro", "password": "DbSecretPassword"},
+                "extra_config": {"db_engine": "postgresql", "database": "erpdb"},
+            },
+        ).json()["id"]
+
+        # 3. Sync Enterprise Personnel from AD (LDAP) & Feishu Contact Directory
         client.put(
             "/api/iam/providers/ad",
             headers=admin_hdr,
@@ -287,82 +315,281 @@ def test_multi_source_iam_local_ad_feishu_and_rbac():
                     "auth_mode": "search_bind",
                     "bind_dn": "CN=svc_ldap,CN=Users,DC=example,DC=com",
                     "base_dn": "DC=example,DC=com",
-                    "admin_group_dn": "CN=BastionAdmins,OU=Groups,DC=example,DC=com",
-                    "default_role": "operator",
+                    "default_max_risk_level": "L1",
                 },
                 "secrets": {"bind_password": "SvcBindSecretPassword"},
             },
         )
 
-        mock_entry = MagicMock()
-        mock_entry.entry_dn = "CN=Wang Wei,OU=IT,DC=example,DC=com"
-        mock_entry.displayName = "王伟 (AD域控)"
-        mock_entry.mail = "wangwei@example.com"
-        mock_entry.memberOf = ["CN=BastionAdmins,OU=Groups,DC=example,DC=com"]
+        mock_ad_entry = MagicMock()
+        mock_ad_entry.entry_dn = "CN=Wang Wei,OU=NetOps,DC=example,DC=com"
+        mock_ad_entry.sAMAccountName = "wangwei"
+        mock_ad_entry.userPrincipalName = "wangwei@example.com"
+        mock_ad_entry.displayName = "王伟 (网络组)"
+        mock_ad_entry.mail = "wangwei@example.com"
+        mock_ad_entry.department = "网络架构组"
 
-        mock_svc_conn = MagicMock()
-        mock_svc_conn.entries = [mock_entry]
-        mock_user_conn = MagicMock()
+        mock_ad_sync_conn = MagicMock()
+        mock_ad_sync_conn.entries = [mock_ad_entry]
 
         with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
-            "app.iam.Connection", side_effect=[mock_svc_conn, mock_user_conn]
+            "app.iam.Connection", return_value=mock_ad_sync_conn
         ):
-            ad_login = client.post(
-                "/api/auth/login",
-                json={"username": "CORP\\wangwei", "password": "DomainPass123!", "auth_source": "ad"},
-            )
-            assert ad_login.status_code == 200
-            ad_data = ad_login.json()
-            assert ad_data["auth_source"] == "ad"
-            assert ad_data["role"] == "admin"  # Promoted via AD admin_group_dn
+            sync_ad_res = client.post("/api/directory/sync/ad", headers=admin_hdr)
+            assert sync_ad_res.status_code == 200
+            assert sync_ad_res.json()["created"] == 1
 
-        # 4. Feishu OAuth2 SSO Flow + Tenant Whitelist Verification
         client.put(
             "/api/iam/providers/feishu",
             headers=admin_hdr,
             json={
                 "enabled": True,
-                "config": {
-                    "app_id": "cli_test_app_12345",
-                    "allowed_tenant_key": "tenant_corp_001",
-                    "default_role": "operator",
-                },
+                "config": {"app_id": "cli_test_app_12345", "department_id": "0", "default_max_risk_level": "L1"},
                 "secrets": {"app_secret": "feishu_secret_xyz"},
             },
         )
-
-        url_res = client.get("/api/auth/feishu/authorize-url")
-        assert url_res.status_code == 200
-        parsed_qs = parse_qs(urlparse(url_res.json()["authorize_url"]).query)
-        valid_state = parsed_qs["state"][0]
-
-        mock_http_client = MagicMock()
-        mock_http_client.__enter__.return_value = mock_http_client
-        mock_http_client.post.side_effect = [
-            MagicMock(json=lambda: {"code": 0, "app_access_token": "aat_mock_1"}),
-            MagicMock(json=lambda: {"code": 0, "data": {"access_token": "uat_mock_1"}}),
-        ]
-        mock_http_client.get.return_value = MagicMock(
+        mock_fs_http = MagicMock()
+        mock_fs_http.__enter__.return_value = mock_fs_http
+        mock_fs_http.post.return_value = MagicMock(json=lambda: {"code": 0, "tenant_access_token": "tat_mock_001"})
+        mock_fs_http.get.return_value = MagicMock(
             json=lambda: {
                 "code": 0,
                 "data": {
-                    "open_id": "ou_feishu_88889999",
-                    "name": "李明 (飞书)",
-                    "email": "liming@example.com",
-                    "tenant_key": "tenant_corp_001",
+                    "has_more": False,
+                    "items": [
+                        {
+                            "open_id": "ou_feishu_dba_001",
+                            "user_id": "liming",
+                            "name": "李明 (DBA组)",
+                            "email": "liming@example.com",
+                        }
+                    ],
                 },
             }
         )
+        with patch("app.iam.httpx.Client", return_value=mock_fs_http):
+            sync_fs_res = client.post("/api/directory/sync/feishu", headers=admin_hdr)
+            assert sync_fs_res.status_code == 200
+            assert sync_fs_res.json()["created"] == 1
 
-        with patch("app.iam.httpx.Client", return_value=mock_http_client):
-            cb_res = client.get(f"/api/auth/feishu/callback?code=mock_code_abc&state={valid_state}")
-            assert cb_res.status_code == 200
-            assert "localStorage.setItem" in cb_res.text
+        dir_users = client.get("/api/directory/users", headers=admin_hdr).json()
+        u_wang = next(u for u in dir_users if u["username"] == "wangwei" and u["identity_source"] == "ad")
+        u_li = next(u for u in dir_users if u["username"] == "liming" and u["identity_source"] == "feishu")
+        # Newly synced users have zero-trust asset grants by default
+        assert u_wang["allowed_asset_ids"] == []
+        assert u_li["allowed_asset_ids"] == []
 
-        # Verify all 4 users (admin, sec_auditor, wangwei[ad], liming[feishu]) are tracked in IAM
-        all_users = client.get("/api/iam/users", headers=admin_hdr).json()
-        sources = {u["auth_source"] for u in all_users}
-        assert sources == {"local", "ad", "feishu"}
+        # 4. Admin grants User-Specific MCP Tools & Matched Assets:
+        #    - wangwei (AD): ONLY SSH command tool + core-sw-ssh01, requires real-time AD password check
+        #    - liming (Feishu): ONLY SQL tool + erp-pg-db01
+        client.put(
+            f"/api/directory/users/{u_wang['id']}",
+            headers=admin_hdr,
+            json={
+                "verify_mode": "ad_password",
+                "max_risk_level": "L1",
+                "allowed_mcp_tools": ["bastion_list_assets", "bastion_exec_command"],
+                "allowed_asset_ids": [net_asset_id],
+            },
+        )
+        client.put(
+            f"/api/directory/users/{u_li['id']}",
+            headers=admin_hdr,
+            json={
+                "verify_mode": "none",
+                "max_risk_level": "L1",
+                "allowed_mcp_tools": ["bastion_list_assets", "bastion_exec_sql"],
+                "allowed_asset_ids": [db_asset_id],
+            },
+        )
+
+        # Verify re-syncing AD preserves admin's custom asset/MCP grants!
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", return_value=mock_ad_sync_conn
+        ):
+            resync = client.post("/api/directory/sync/ad", headers=admin_hdr).json()
+            assert resync["updated"] == 1
+        u_wang_after = next(
+            u for u in client.get("/api/directory/users", headers=admin_hdr).json() if u["id"] == u_wang["id"]
+        )
+        assert u_wang_after["allowed_asset_ids"] == [net_asset_id]
+
+        # 5. Create Shared Enterprise Agent with require_user_match=True
+        shared_ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={
+                "name": "corp-shared-mcp-gateway",
+                "max_risk_level": "L2",
+                "require_user_match": True,
+                "allowed_zones": ["*"],
+            },
+        ).json()
+        base_ag_hdr = {"Authorization": f"Bearer {shared_ag['plain_token']}"}
+
+        # 5a. Calling without user identity is rejected
+        anon_res = client.post(
+            "/mcp",
+            headers=base_ag_hdr,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert anon_res["isError"] is True
+        assert "需要人员身份匹配" in anon_res["content"][0]["text"]
+
+        # 5b. Calling with an unknown employee identity is rejected
+        unknown_res = client.post(
+            "/mcp",
+            headers={**base_ag_hdr, "X-Bastion-User": "ghost_employee"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert unknown_res["isError"] is True
+        assert "未找到已启用的员工" in unknown_res["content"][0]["text"]
+
+        # 5c. Feishu DBA liming calls via X-Feishu-Open-Id -> sees ONLY SQL tools and ONLY erp-pg-db01!
+        li_hdr = {**base_ag_hdr, "X-Feishu-Open-Id": "ou_feishu_dba_001"}
+        li_tools = [
+            t["name"]
+            for t in client.post("/mcp", headers=li_hdr, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).json()["result"]["tools"]
+        ]
+        assert "bastion_exec_sql" in li_tools
+        assert "bastion_exec_command" not in li_tools
+
+        li_assets_txt = client.post(
+            "/mcp",
+            headers=li_hdr,
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]["content"][0]["text"]
+        li_assets = json.loads(li_assets_txt)["authorized_assets"]
+        assert [a["asset_id"] for a in li_assets] == [db_asset_id]
+
+        # liming is BLOCKED from calling ungranted MCP tool bastion_exec_command
+        li_cmd_try = client.post(
+            "/mcp",
+            headers=li_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": net_asset_id, "command": "uptime"}},
+            },
+        ).json()["result"]
+        assert li_cmd_try["isError"] is True
+        assert "人员 MCP 工具越权拦截" in li_cmd_try["content"][0]["text"]
+
+        # liming CAN execute read-only SQL on matched erp-pg-db01
+        with patch("app.connectors.sql_conn.SQLConnector.execute") as mock_sql:
+            mock_sql.return_value = ExecutionResult(True, 0, '{"row_count":1,"rows":[{"ok":1}]}', "", 8)
+            li_sql_ok = client.post(
+                "/mcp",
+                headers=li_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "bastion_exec_sql", "arguments": {"asset_id": db_asset_id, "sql": "SELECT 1 AS ok"}},
+                },
+            ).json()["result"]
+            assert li_sql_ok["isError"] is False
+
+        # 5d. AD Network Engineer wangwei (verify_mode=ad_password) must verify AD credentials first
+        wang_init = client.post(
+            "/mcp",
+            headers={**base_ag_hdr, "X-Bastion-User": "wangwei"},
+            json={"jsonrpc": "2.0", "id": 7, "method": "initialize"},
+        )
+        wang_sid = wang_init.headers["Mcp-Session-Id"]
+        wang_sess_hdr = {**base_ag_hdr, "Mcp-Session-Id": wang_sid, "X-Bastion-User": "wangwei"}
+
+        pre_auth_try = client.post(
+            "/mcp",
+            headers=wang_sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": net_asset_id, "command": "uptime"}},
+            },
+        ).json()["result"]
+        assert pre_auth_try["isError"] is True
+        assert "USER_AUTH_REQUIRED" in pre_auth_try["content"][0]["text"]
+
+        mock_svc_search = MagicMock()
+        mock_svc_search.entries = [mock_ad_entry]
+        mock_user_bind = MagicMock()
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", side_effect=[mock_svc_search, mock_user_bind]
+        ):
+            auth_ok = client.post(
+                "/mcp",
+                headers=wang_sess_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bastion_authenticate_user",
+                        "arguments": {"username": "wangwei", "ad_password": "SecretDomainPassword!"},
+                    },
+                },
+            ).json()["result"]
+            assert auth_ok["isError"] is False
+            assert "USER_BOUND" in auth_ok["content"][0]["text"]
+
+        # Ensure AD password was redacted from session replay & audit logs
+        audits_str = json.dumps(client.get(f"/api/audit-logs?session_id={wang_sid}", headers=admin_hdr).json())
+        assert "SecretDomainPassword!" not in audits_str
+
+        # wangwei CAN now execute SSH command on matched core-sw-ssh01
+        with patch("app.connectors.ssh_conn.SSHConnector.execute") as mock_ssh:
+            mock_ssh.return_value = ExecutionResult(True, 0, "up 120 days", "", 15)
+            wang_ssh_ok = client.post(
+                "/mcp",
+                headers=wang_sess_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "bastion_exec_command", "arguments": {"asset_id": net_asset_id, "command": "uptime"}},
+                },
+            ).json()["result"]
+            assert wang_ssh_ok["isError"] is False
+            assert "up 120 days" in wang_ssh_ok["content"][0]["text"]
+
+        # wangwei is BLOCKED from accessing ungranted asset db_asset_id even via bastion_exec_command
+        wang_cross_asset = client.post(
+            "/mcp",
+            headers=wang_sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": db_asset_id, "command": "uptime"}},
+            },
+        ).json()["result"]
+        assert wang_cross_asset["isError"] is True
+        assert "人员资产匹配越权拦截" in wang_cross_asset["content"][0]["text"]
+
+        # 6. Dedicated Per-Employee Bound Agent Token (bound_user_id = liming)
+        bound_ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={
+                "name": "liming-personal-cursor-token",
+                "max_risk_level": "L2",
+                "bound_user_id": u_li["id"],
+            },
+        ).json()
+        assert bound_ag["bound_user_summary"]["username"] == "liming"
+        bound_hdr = {"Authorization": f"Bearer {bound_ag['plain_token']}"}
+        bound_list = json.loads(
+            client.post(
+                "/mcp",
+                headers=bound_hdr,
+                json={"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+            ).json()["result"]["content"][0]["text"]
+        )
+        assert bound_list["matched_user"]["username"] == "liming"
+        assert [a["asset_id"] for a in bound_list["authorized_assets"]] == [db_asset_id]
 
 
 def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
@@ -595,15 +822,20 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v0.7.0"
+        assert data["version"] == "v0.8.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
         assert "danger_guard_enabled" in data["posture"]
+        assert "ad_dir_enabled" in data["posture"]
+        assert "feishu_dir_enabled" in data["posture"]
+        assert "directory_users" in data["kpis"]
 
         html_page = client.get("/").text
         css_sheet = client.get("/static/styles.css").text
         assert 'id="tab-dashboard"' in html_page
+        assert 'id="tab-directory"' in html_page
+        assert "feishu-sso-btn" not in html_page
         for theme_id in ("tactical-dark", "enterprise-light", "aurora-glass", "cyber-matrix"):
             assert theme_id in html_page
             assert f'[data-theme="{theme_id}"]' in css_sheet

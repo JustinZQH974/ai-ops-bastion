@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.7.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.8.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -37,11 +37,12 @@
 - **全生命周期会话录制**：自动捕获智能体接入鉴权（含非法/吊销 Token 探测告警）、`initialize` 协议握手、工具发现、每次 `JSON-RPC` 双向报文、安全护栏风险裁决、底层设备/数据库执行耗时以及管理员带外人工审批事件。
 - **交互式过程回放播放器**：Web 管控台内置可视化时序回放器（支持 `1x` / `2x` / `4x` 倍速自动回放、单步调试、时间轴拖拽、双向报文检视与单会话 JSON 取证录像归档导出），并提供全链路审计日志 CSV 合规报表导出。
 
-### 6. 企业多源统一身份认证（自建用户 / Active Directory / 飞书 SSO）与 RBAC (`v0.4.0+`)
-- **自建本地账号 (`local`)**：采用 `PBKDF2-HMAC-SHA256`（200,000 次迭代加盐）强哈希存储，支持在线创建用户、角色赋权、密码重置与防锁定最后一个管理员保护。
-- **Active Directory / LDAP 域认证 (`ad`)**：支持标准企业 `Search + Bind`（含 LDAP 过滤器防注入转义与空密码防匿名绑定保护）、`UPN 直连` 与 `NTLM 域直连` 三种模式，支持按 AD 安全组 `memberOf` 自动映射 `admin` 角色及在线域控连通性测试。
-- **飞书单点登录 (`feishu` OAuth2 / OIDC)**：完整对接飞书自建应用网页授权码流程，支持 HMAC 防伪造 `state` 校验与企业 `Tenant Key` 组织白名单限制，首次扫码自动同步入库（JIT Provisioning）。
-- **三级控制台 RBAC 权限**：内置 `admin`（系统超管）、`operator`（运维与 L3 审批工程师）、`auditor`（只读合规审计员）三级权限隔离。
+### 6. 平台自建账号管控与 AD / 飞书「人员—资产—MCP」授权匹配 (`v0.8.0` 架构升级)
+- **严格的职责边界分离**：
+  - **Web 管控台登录 (`users` 表)**：**仅允许平台自建本地管理账号 (`local`)** 登录，采用 `PBKDF2-HMAC-SHA256`（200,000 次迭代加盐）强哈希存储，内置 `admin` / `operator` / `auditor` 三级控制台 RBAC 与防锁定保护。
+  - **AD 与飞书企业人员目录 (`directory_users` 表)**：对接 **Active Directory (LDAP)** 与 **飞书通讯录 (`contact/v3/users`)** 同步真实企业员工，**不用于登录平台，专用于人员与资产/MCP 授权匹配**。
+- **按人精细化授权（零信任默认）**：新同步员工默认零资产权限，管理员可在「人员与资产授权匹配」矩阵中按员工勾选允许调用的 **MCP 工具子集**、允许操作的 **具体设备/数据库 ID 或安全域**、员工最高风险等级（`L1`/`L2`/`L3`）以及运行时核验方式（免密透传信任 / 实时核验员工 AD 域口令 / 飞书机器人动态码二次确认）。
+- **多种人员身份绑定通道**：支持签发**一人一专属绑定 Token (`bound_user_id`)**，或开启共享智能体的 **强制按人员匹配 (`require_user_match`)**（支持请求头 `X-Bastion-User` / `X-Feishu-Open-Id`、SSE URL 参数 `?user=`、工具参数 `operator_user` 或调用 `bastion_authenticate_user` 动态核验）。
 
 ### 7. 智能体调用 MCP 飞书机器人动态验证码 MFA 二次认证 (`v0.5.0+`)
 - **默认关闭、管理员随时可开关**：管理员可在管控台「用户与认证中心」一键开启或关闭 MCP 动态 MFA 二次认证，也支持对单个智能体设置 `跟随全局 / 强制开启 / 豁免关闭`。
@@ -90,7 +91,8 @@ curl http://YOUR_SERVER_IP:8688/api/health
     "ai-ops-bastion": {
       "url": "http://YOUR_SERVER_IP:8688/mcp",
       "headers": {
-        "Authorization": "Bearer mcp_bst_your_generated_agent_token"
+        "Authorization": "Bearer mcp_bst_your_generated_agent_token",
+        "X-Bastion-User": "optional_ad_username_or_feishu_open_id"
       }
     }
   }
@@ -99,7 +101,7 @@ curl http://YOUR_SERVER_IP:8688/api/health
 
 ### 方式二：MCP HTTP + SSE（兼容 FastGPT 等单 URL 接入客户端）
 ```text
-http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token
+http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token&user=optional_ad_username_or_feishu_open_id
 ```
 
 ---
@@ -108,13 +110,14 @@ http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token
 
 | 工具名称 | 风险级别 | 功能说明 |
 | :--- | :--- | :--- |
-| `bastion_list_assets` | L1 | 查询当前智能体授权范围内的服务器、网络、安全与云平台资产列表 |
+| `bastion_list_assets` | L1 | 查询当前智能体与匹配员工被授权访问的服务器、网络、数据库、安全与云资产列表 |
 | `bastion_list_skills` | L1 | 查询平台集中管理的运维排障与变更规范 SOP 目录 |
 | `bastion_get_skill` | L1 | 按 `slug` 读取指定运维 Skill 的完整 Markdown 规范正文 |
-| `bastion_exec_command` | L1~L3 动态判定 | 在 SSH / WinRM / Telnet 资产上执行受控命令（自动分级、脱敏或转审批） |
-| `bastion_exec_sql` | L1~L3 动态判定 | 在 MySQL / PostgreSQL / SQL Server / Oracle 数据库上执行受控 SQL（强制只读事务、行数收敛与敏感列脱敏） |
-| `bastion_call_api` | L1~L3 动态判定 | 调用云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
+| `bastion_exec_command` | L1~L3 动态判定 | 在授权 SSH / WinRM / Telnet 资产上执行受控命令（自动分级、脱敏或转审批） |
+| `bastion_exec_sql` | L1~L3 动态判定 | 在授权 MySQL / PostgreSQL / SQL Server / Oracle 数据库上执行受控 SQL |
+| `bastion_call_api` | L1~L3 动态判定 | 调用已授权的云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
 | `bastion_get_approval` | L1 | 查询已挂起的 L3 人工审批工单进度与执行回显 |
+| `bastion_authenticate_user` | L1 (人员绑定) | 绑定并核验当前操作员工的 AD 域或飞书身份，按员工授权解锁对应的 MCP 与设备 |
 | `bastion_verify_mfa` | L1 (认证解锁) | 提交用户飞书机器人收到的 6 位动态验证码，解锁当前智能体 MCP 授权访问窗口 |
 
 ---

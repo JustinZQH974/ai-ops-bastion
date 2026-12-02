@@ -33,33 +33,26 @@
         </div>
         <div>
           <h2 style="font-size: 20px;">AI Ops Bastion</h2>
-          <p style="color: var(--text-muted); font-size: 12.5px;">AI 时代的运维堡垒机 · 统一身份认证与 MCP 管控台</p>
+          <p style="color: var(--text-muted); font-size: 12.5px;">AI 时代的运维堡垒机 · 平台本地管控台登录</p>
         </div>
-      </div>
-
-      <div class="auth-tabs">
-        <button type="button" id="tab-auth-local" class="auth-tab-btn active" onclick="switchAuthSource('local')">自建本地账号</button>
-        <button type="button" id="tab-auth-ad" class="auth-tab-btn" onclick="switchAuthSource('ad')">AD 域控账号</button>
       </div>
 
       <form id="login-form">
         <div class="form-group">
-          <label for="login-user" id="login-user-label">本地用户名</label>
+          <label for="login-user">平台管理员账号（自建本地账号）</label>
           <input type="text" id="login-user" value="admin" required autocomplete="username" />
         </div>
         <div class="form-group">
-          <label for="login-pass" id="login-pass-label">登录密码</label>
-          <input type="password" id="login-pass" placeholder="请输入登录密码" required autocomplete="current-password" />
+          <label for="login-pass">登录密码</label>
+          <input type="password" id="login-pass" placeholder="请输入平台管理密码" required autocomplete="current-password" />
         </div>
         <div id="login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
-        <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">使用本地账号登录</button>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">登录堡垒机管控台</button>
       </form>
 
-      <div class="sso-divider">或通过企业协作平台单点登录</div>
-      <button type="button" id="feishu-sso-btn" class="btn btn-feishu" onclick="loginWithFeishu()">
-        <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-        <span>飞书 (Feishu) 企业单点登录</span>
-      </button>
+      <div class="login-arch-note">
+        架构说明：Web 管控台仅限平台自建本地管理账号登录；企业 AD 域与飞书身份源专用于「人员与资产/MCP 授权匹配」。
+      </div>
     </div>
   </div>
 
@@ -73,7 +66,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v0.7.0</span>
+            <span id="sidebar-version" class="version-pill">v0.8.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -98,6 +91,14 @@
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
                 <span>多协议设备与数据库</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button class="nav-btn" data-tab="directory">
+              <span class="nav-btn-inner">
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><polyline points="17 11 19 13 23 9"/></svg>
+                <span>人员与资产授权匹配</span>
               </span>
             </button>
           </li>
@@ -153,8 +154,8 @@
           <li id="nav-iam-item">
             <button class="nav-btn" data-tab="iam">
               <span class="nav-btn-inner">
-                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-                <span>用户与认证中心</span>
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <span>平台账号与动态 MFA</span>
               </span>
             </button>
           </li>
@@ -450,12 +451,173 @@
           </div>
         </section>
 
+        <!-- Tab 2.5: Personnel-to-Asset & MCP Authorization Matching (AD / Feishu Directory) -->
+        <section id="tab-directory" class="tab-section hidden">
+          <div class="page-header">
+            <div>
+              <h2>企业人员与资产 / MCP 授权匹配中心</h2>
+              <p>对接 AD 域与飞书通讯录同步企业人员，按用户精细化授权其可调用的 MCP 工具、可访问的设备/数据库资产及身份核验策略</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <select id="dir-source-filter" onchange="loadDirectoryCenter()" style="width:150px;">
+                <option value="">全部人员来源</option>
+                <option value="ad">AD 域控人员</option>
+                <option value="feishu">飞书通讯录人员</option>
+                <option value="manual">手工预置人员</option>
+              </select>
+              <input type="text" id="dir-kw-filter" placeholder="搜索姓名 / 域账号 / 邮箱 / 部门..." style="width:210px;" />
+              <button class="btn btn-secondary" onclick="loadDirectoryCenter()">查询</button>
+              <button id="btn-add-dir-user" class="btn btn-primary" onclick="openDirectoryUserModal()">+ 新增人员授权</button>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>人员 — MCP 工具 — 设备资产授权匹配矩阵</span>
+              <span class="mono" style="font-size:12px;color:var(--text-muted);" id="dir-count-badge">共 0 名授权人员</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>员工姓名 / 账号标识</th>
+                    <th>身份来源</th>
+                    <th>部门 / 邮箱</th>
+                    <th>最高风险</th>
+                    <th>授权可用 MCP 工具</th>
+                    <th>匹配授权资产 / 安全域</th>
+                    <th>调用核验策略</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="dir-users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="dir-sync-panels" class="iam-providers-grid">
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>Active Directory (LDAP) 人员目录同步与域口令核验</span>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
+                  <input type="checkbox" id="ad-enabled" /> 启用 AD 人员目录
+                </label>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>域控服务器地址 (ldap:// 或 ldaps://)</label>
+                  <input type="text" id="ad-server" placeholder="ldap://ad.example.com:389" />
+                </div>
+                <div class="form-group">
+                  <label>员工身份核验绑定模式</label>
+                  <select id="ad-mode">
+                    <option value="search_bind">Search + Bind（服务账号检索绑定，推荐）</option>
+                    <option value="upn_direct">UPN 直连绑定（user@domain）</option>
+                    <option value="ntlm_direct">NTLM 域直连（DOMAIN\user）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>Base DN（企业组织架构基准目录）</label>
+                  <input type="text" id="ad-basedn" placeholder="DC=example,DC=com" />
+                </div>
+                <div class="form-group">
+                  <label>人员批量同步 LDAP 过滤器</label>
+                  <input type="text" id="ad-sync-filter" placeholder="(&(objectClass=person)(objectClass=user))" />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>只读检索服务账号 Bind DN</label>
+                  <input type="text" id="ad-binddn" placeholder="CN=svc_ldap,CN=Users,DC=example,DC=com" />
+                </div>
+                <div class="form-group">
+                  <label>Bind 服务密码 <span id="ad-secret-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="ad-bindpw" placeholder="留空则保持已加密密码不变" />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>单用户检索过滤器（用于实时域口令核验）</label>
+                  <input type="text" id="ad-filter" placeholder="(|(sAMAccountName={username})(userPrincipalName={username}))" />
+                </div>
+                <div class="form-group">
+                  <label>UPN 后缀 或 NTLM 域名（直连模式选填）</label>
+                  <input type="text" id="ad-domain-hint" placeholder="如 @example.com 或 CORP" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label>新同步员工默认最高风险等级（初始零信任：默认不挂载任何生产设备，需管理员勾选赋权）</label>
+                <select id="ad-default-risk">
+                  <option value="L1">L1 — 仅只读诊断</option>
+                  <option value="L2">L2 — 允许探测预检</option>
+                  <option value="L3">L3 — 允许提交变更</option>
+                </select>
+              </div>
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;">
+                <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn btn-secondary" onclick="saveAdSettings()">保存 AD 目录配置</button>
+                  <button class="btn btn-primary" onclick="syncAdDirectoryNow()">立即从 AD 同步人员</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>飞书企业通讯录 (Contact v3) 人员目录同步</span>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
+                  <input type="checkbox" id="fs-enabled" /> 启用飞书人员目录
+                </label>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>飞书企业自建应用 App ID</label>
+                  <input type="text" id="fs-appid" placeholder="cli_xxxxxxxxxxxx" />
+                </div>
+                <div class="form-group">
+                  <label>飞书 App Secret <span id="fs-secret-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="fs-secret" placeholder="留空则保持已加密密钥不变" />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>同步部门 ID（0 代表根部门全员通讯录）</label>
+                  <input type="text" id="fs-dept" value="0" placeholder="0" />
+                </div>
+                <div class="form-group">
+                  <label>飞书开放平台接口地址</label>
+                  <input type="text" id="fs-baseurl" value="https://open.feishu.cn" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label>新同步飞书成员默认最高风险等级（自动记录 open_id 用于人员匹配与动态码推送）</label>
+                <select id="fs-default-risk">
+                  <option value="L1">L1 — 仅只读诊断</option>
+                  <option value="L2">L2 — 允许探测预检</option>
+                  <option value="L3">L3 — 允许提交变更</option>
+                </select>
+              </div>
+              <div class="login-arch-note" style="margin-top:6px;">
+                提示：请在飞书开放平台为该自建应用开通「以应用身份读取通讯录 (`contact:user.base:readonly`)」权限。同步后即可为每位飞书员工勾选允许调用的 MCP 工具及关联设备。
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+                <button class="btn btn-secondary" onclick="saveFeishuSettings()">保存飞书目录配置</button>
+                <button class="btn btn-primary" onclick="syncFeishuDirectoryNow()">立即从飞书同步人员</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- Tab 3: Agents -->
         <section id="tab-agents" class="tab-section hidden">
           <div class="page-header">
             <div>
               <h2>对外智能体 MCP 授权中心</h2>
-              <p>无需信任外部智能体本身：通过签发独立 MCP Token 限定其允许访问的安全域、最高风险等级（L1/L2/L3）与每分钟速率上限</p>
+              <p>签发独立 MCP Token，支持绑定专属员工或开启「强制按 AD/飞书人员身份匹配授权」，实现智能体通道与人员权限双重收敛</p>
             </div>
             <button class="btn btn-primary" onclick="openAgentModal()">+ 签发智能体授权</button>
           </div>
@@ -467,12 +629,12 @@
                     <th>ID</th>
                     <th>智能体名称</th>
                     <th>Token 前缀</th>
+                    <th>人员身份匹配策略</th>
                     <th>最高权限</th>
                     <th>L3 人工审批</th>
                     <th>飞书 MFA 二次认证</th>
                     <th>授权安全域</th>
                     <th>限流/分</th>
-                    <th>最近活跃</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -705,14 +867,14 @@
           </div>
         </section>
 
-        <!-- Tab 8: IAM Users & AD / Feishu / MCP MFA -->
+        <!-- Tab 8: Platform Self-Built Console Accounts & MCP Dynamic MFA -->
         <section id="tab-iam" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>用户权限、企业认证源与 MCP 动态 MFA 管控中心</h2>
-              <p>支持自建用户、AD 域控、飞书单点登录，以及智能体调用 MCP 时的飞书机器人动态验证码（OTP）二次认证</p>
+              <h2>平台本地管理账号与 MCP 动态 MFA 管控中心</h2>
+              <p>管理堡垒机 Web 控制台自建本地管理员/审计员账号，以及智能体调用 MCP 时的飞书机器人动态验证码（OTP）二次认证全局开关</p>
             </div>
-            <button class="btn btn-primary" onclick="openCreateUserModal()">+ 新建自建用户</button>
+            <button class="btn btn-primary" onclick="openCreateUserModal()">+ 新建平台本地账号</button>
           </div>
 
           <div class="panel-box">
@@ -740,7 +902,7 @@
                 <label>飞书机器人验证码推送方式</label>
                 <select id="mfa-bot-mode" onchange="onMfaBotModeChange()">
                   <option value="webhook">飞书群自定义机器人 Webhook（推荐，开箱即用）</option>
-                  <option value="app_bot">飞书企业自建应用机器人私聊推送（按邮箱 / OpenID）</option>
+                  <option value="app_bot">飞书企业自建应用机器人私聊推送（自动按匹配人员的飞书 OpenID / 邮箱推送）</option>
                 </select>
               </div>
               <div class="form-group">
@@ -763,17 +925,17 @@
             <div id="mfa-appbot-fields" class="hidden">
               <div class="form-row">
                 <div class="form-group">
-                  <label>飞书应用机器人 App ID（留空可自动复用下方飞书 SSO 的 App ID）</label>
+                  <label>飞书应用机器人 App ID（留空可自动复用「人员与资产授权匹配」中飞书应用的 App ID）</label>
                   <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
                 </div>
                 <div class="form-group">
                   <label>飞书应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="mfa-appsecret" placeholder="留空保持不变或复用飞书 SSO 密钥" />
+                  <input type="password" id="mfa-appsecret" placeholder="留空保持不变或复用飞书通讯录应用密钥" />
                 </div>
               </div>
               <div class="form-row">
                 <div class="form-group">
-                  <label>接收人 ID 类型</label>
+                  <label>默认接收人 ID 类型</label>
                   <select id="mfa-rec-type">
                     <option value="email">email（企业邮箱）</option>
                     <option value="open_id">open_id</option>
@@ -782,7 +944,7 @@
                   </select>
                 </div>
                 <div class="form-group">
-                  <label>默认验证码接收人（邮箱或 ID，可在单个智能体上单独覆盖）</label>
+                  <label>兜底验证码接收人（当未匹配具体飞书员工时使用）</label>
                   <input type="text" id="mfa-default-rec" placeholder="如 ops_owner@example.com" />
                 </div>
               </div>
@@ -799,17 +961,17 @@
 
           <div class="panel-box">
             <div class="panel-title">
-              <span>平台用户列表（自建用户 + AD 域 / 飞书自动同步用户）</span>
+              <span>平台管控台本地账号列表（仅限自建账号登录 Web 控制台）</span>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>ID</th>
-                    <th>账号 (Username)</th>
+                    <th>本地账号 (Username)</th>
                     <th>显示姓名</th>
                     <th>邮箱</th>
-                    <th>认证来源</th>
+                    <th>账号类型</th>
                     <th>控制台角色</th>
                     <th>状态</th>
                     <th>最后登录 (UTC)</th>
@@ -818,117 +980,6 @@
                 </thead>
                 <tbody id="iam-users-tbody"></tbody>
               </table>
-            </div>
-          </div>
-
-          <div class="iam-providers-grid">
-            <div class="panel-box">
-              <div class="panel-title">
-                <span>Active Directory / LDAP 域认证配置</span>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
-                  <input type="checkbox" id="ad-enabled" /> 启用 AD 登录
-                </label>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>域控服务器地址 (ldap:// 或 ldaps://)</label>
-                  <input type="text" id="ad-server" placeholder="ldap://ad.example.com:389" />
-                </div>
-                <div class="form-group">
-                  <label>绑定认证模式</label>
-                  <select id="ad-mode">
-                    <option value="search_bind">Search + Bind（服务账号检索绑定，推荐）</option>
-                    <option value="upn_direct">UPN 直连绑定（user@domain）</option>
-                    <option value="ntlm_direct">NTLM 域直连（DOMAIN\user）</option>
-                  </select>
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>Base DN（用户搜索基准目录）</label>
-                  <input type="text" id="ad-basedn" placeholder="DC=example,DC=com" />
-                </div>
-                <div class="form-group">
-                  <label>UPN 后缀 或 NTLM 域名（直连模式选填）</label>
-                  <input type="text" id="ad-domain-hint" placeholder="如 @example.com 或 CORP" />
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>只读检索服务账号 Bind DN</label>
-                  <input type="text" id="ad-binddn" placeholder="CN=svc_ldap,CN=Users,DC=example,DC=com" />
-                </div>
-                <div class="form-group">
-                  <label>Bind 服务密码 <span id="ad-secret-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="ad-bindpw" placeholder="留空则保持原加密密码不变" />
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>LDAP 用户检索过滤器</label>
-                  <input type="text" id="ad-filter" placeholder="(|(sAMAccountName={username})(userPrincipalName={username}))" />
-                </div>
-                <div class="form-group">
-                  <label>AD 管理员安全组 DN（命中自动授 admin）</label>
-                  <input type="text" id="ad-admingroup" placeholder="可选，如 CN=IT-Admins,OU=Groups,DC=example,DC=com" />
-                </div>
-              </div>
-              <div class="form-group">
-                <label>普通域用户首次登录默认角色</label>
-                <select id="ad-default-role">
-                  <option value="operator">operator（运维与审批工程师）</option>
-                  <option value="auditor">auditor（只读安全审计员）</option>
-                  <option value="admin">admin（系统管理员）</option>
-                </select>
-              </div>
-              <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;">
-                <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
-                <button class="btn btn-primary" onclick="saveAdSettings()">保存 AD 配置</button>
-              </div>
-            </div>
-
-            <div class="panel-box">
-              <div class="panel-title">
-                <span>飞书开放平台 (Feishu) SSO 单点登录配置</span>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
-                  <input type="checkbox" id="fs-enabled" /> 启用飞书登录
-                </label>
-              </div>
-              <div class="form-group">
-                <label>飞书开放平台安全设置 -> 重定向 URL（复制填入飞书自建应用后台）</label>
-                <input type="text" id="fs-callback-preview" readonly onclick="this.select()" style="color:var(--primary);font-family:var(--font-mono);" />
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>飞书自建应用 App ID</label>
-                  <input type="text" id="fs-appid" placeholder="cli_xxxxxxxxxxxx" />
-                </div>
-                <div class="form-group">
-                  <label>飞书 App Secret <span id="fs-secret-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="fs-secret" placeholder="留空则保持原加密密钥不变" />
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>企业 Tenant Key 白名单（可选，限制仅本企业员工可登）</label>
-                  <input type="text" id="fs-tenant" placeholder="留空允许该自建应用可见范围内员工" />
-                </div>
-                <div class="form-group">
-                  <label>飞书开放平台接口域名</label>
-                  <input type="text" id="fs-baseurl" value="https://open.feishu.cn" />
-                </div>
-              </div>
-              <div class="form-group">
-                <label>飞书员工首次登录默认分配角色</label>
-                <select id="fs-default-role">
-                  <option value="operator">operator（运维与审批工程师）</option>
-                  <option value="auditor">auditor（只读安全审计员）</option>
-                  <option value="admin">admin（系统管理员）</option>
-                </select>
-              </div>
-              <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;">
-                <button class="btn btn-primary" onclick="saveFeishuSettings()">保存飞书 SSO 配置</button>
-              </div>
             </div>
           </div>
         </section>

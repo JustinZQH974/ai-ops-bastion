@@ -63,7 +63,7 @@ REDACTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
         "[REDACTED_PRIVATE_KEY]",
     ),
     (
-        re.compile(r"(?i)(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|otp[_-]?code)(\s*[:=]\s*)(['\"]?)([^\s'\",;}{]+)\3"),
+        re.compile(r"(?i)(password|passwd|pwd|ad[_-]?password|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|otp[_-]?code)(\s*[:=]\s*)(['\"]?)([^\s'\",;}{]+)\3"),
         r"\1\2\3******[REDACTED]******\3",
     ),
     (

@@ -1,8 +1,7 @@
-"""Main FastAPI application for AI Ops Bastion — Multi-Auth IAM + Control Plane + MCP Gateway."""
+"""Main FastAPI application for AI Ops Bastion — Local Console Auth + AD/Feishu User-Asset/MCP Matching + MCP Gateway."""
 
 import asyncio
 import csv
-import html
 import io
 import json
 import os
@@ -11,7 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -33,14 +32,14 @@ from app.database import (
 )
 from app.iam import (
     VALID_ROLES,
-    authenticate_ad_user,
-    authenticate_feishu_callback,
     authenticate_local_user,
-    build_feishu_authorize_url,
     ensure_default_admin_and_providers,
     get_provider_settings,
     hash_user_password,
+    serialize_directory_user,
     serialize_user,
+    sync_ad_directory_users,
+    sync_feishu_directory_users,
     test_ad_connection,
     update_provider_settings,
     verify_user_password,
@@ -87,7 +86,42 @@ app.include_router(mcp_router)
 class LoginRequest(BaseModel):
     username: str
     password: str
-    auth_source: str = Field(default="local", pattern="^(local|ad)$")
+    auth_source: Optional[str] = "local"
+
+
+class DirectoryUserCreateRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=80)
+    display_name: str = ""
+    email: str = ""
+    department: str = ""
+    identity_source: str = Field(default="ad", pattern="^(ad|feishu|manual)$")
+    external_id: str = ""
+    feishu_open_id: str = ""
+    verify_mode: str = Field(default="none", pattern="^(none|ad_password|feishu_otp)$")
+    max_risk_level: str = Field(default="L1", pattern="^(L1|L2|L3)$")
+    allowed_mcp_tools: List[str] = Field(
+        default_factory=lambda: ["bastion_list_assets", "bastion_list_skills", "bastion_get_skill"]
+    )
+    allowed_zones: List[str] = Field(default_factory=list)
+    allowed_asset_ids: List[Any] = Field(default_factory=list)
+    allowed_skill_categories: List[str] = Field(default_factory=lambda: ["*"])
+    enabled: bool = True
+
+
+class DirectoryUserUpdateRequest(BaseModel):
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+    department: Optional[str] = None
+    identity_source: Optional[str] = Field(default=None, pattern="^(ad|feishu|manual)$")
+    external_id: Optional[str] = None
+    feishu_open_id: Optional[str] = None
+    verify_mode: Optional[str] = Field(default=None, pattern="^(none|ad_password|feishu_otp)$")
+    max_risk_level: Optional[str] = Field(default=None, pattern="^(L1|L2|L3)$")
+    allowed_mcp_tools: Optional[List[str]] = None
+    allowed_zones: Optional[List[str]] = None
+    allowed_asset_ids: Optional[List[Any]] = None
+    allowed_skill_categories: Optional[List[str]] = None
+    enabled: Optional[bool] = None
 
 
 class PasswordChangeRequest(BaseModel):
@@ -163,6 +197,8 @@ class AgentCreateRequest(BaseModel):
     require_l3_approval: bool = True
     mfa_policy: str = Field(default="inherit", pattern="^(inherit|always|disabled)$")
     mfa_recipient: str = ""
+    bound_user_id: Optional[int] = None
+    require_user_match: bool = False
     allowed_zones: List[str] = Field(default_factory=lambda: ["*"])
     allowed_asset_ids: List[Any] = Field(default_factory=lambda: ["*"])
     allowed_skill_categories: List[str] = Field(default_factory=lambda: ["*"])
@@ -177,6 +213,8 @@ class AgentUpdateRequest(BaseModel):
     require_l3_approval: Optional[bool] = None
     mfa_policy: Optional[str] = Field(default=None, pattern="^(inherit|always|disabled)$")
     mfa_recipient: Optional[str] = None
+    bound_user_id: Optional[int] = None
+    require_user_match: Optional[bool] = None
     allowed_zones: Optional[List[str]] = None
     allowed_asset_ids: Optional[List[Any]] = None
     allowed_skill_categories: Optional[List[str]] = None
@@ -235,7 +273,17 @@ class DangerRuleUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
-# -------------------- Public Health & Multi-Provider Auth Endpoints --------------------
+# -------------------- Public Health & Console Local Auth Endpoints --------------------
+
+GRANTABLE_MCP_TOOLS = [
+    {"name": "bastion_list_assets", "label": "资产查询 (bastion_list_assets)", "desc": "查看该员工被授权的设备与数据库资产列表"},
+    {"name": "bastion_exec_command", "label": "远程命令执行 (bastion_exec_command)", "desc": "在授权 SSH / WinRM / Telnet 设备上执行命令"},
+    {"name": "bastion_exec_sql", "label": "数据库 SQL 执行 (bastion_exec_sql)", "desc": "在授权 MySQL / PG / SQL Server / Oracle 上执行 SQL"},
+    {"name": "bastion_call_api", "label": "云与安全 API 调用 (bastion_call_api)", "desc": "调用已授权的云平台、虚拟化或安全设备 REST API"},
+    {"name": "bastion_list_skills", "label": "运维 Skill 目录 (bastion_list_skills)", "desc": "查询企业内置与自定义排障 SOP 目录"},
+    {"name": "bastion_get_skill", "label": "读取 Skill 正文 (bastion_get_skill)", "desc": "获取指定运维 SOP 的详细指导手册"},
+]
+
 
 @app.get("/api/health")
 def health_check():
@@ -245,7 +293,8 @@ def health_check():
         "version": APP_VERSION,
         "tag": APP_TAG,
         "protocols": list(CONNECTORS.keys()),
-        "auth_providers": ["local", "ad", "feishu"],
+        "console_auth": "local_only",
+        "directory_sources": ["ad", "feishu", "manual"],
         "mcp_endpoints": {
             "streamable_http": "/mcp",
             "sse": "/mcp/sse",
@@ -253,34 +302,25 @@ def health_check():
     }
 
 
-@app.get("/api/auth/providers")
-def public_auth_providers():
-    ad_cfg = get_provider_settings("ad", decrypt_secret=False)
-    fs_cfg = get_provider_settings("feishu", decrypt_secret=False)
-    return {
-        "local": {"enabled": True, "label": "自建本地账号"},
-        "ad": {"enabled": ad_cfg["enabled"], "label": "AD 域账号 (LDAP)"},
-        "feishu": {"enabled": fs_cfg["enabled"], "label": "飞书企业单点登录"},
-    }
-
-
 @app.post("/api/auth/login")
 def console_login(req: LoginRequest, request: Request):
     client_ip = request.client.host if request.client else ""
     ua = request.headers.get("User-Agent", "")
-    source = (req.auth_source or "local").lower()
+    source = (req.auth_source or "local").strip().lower()
 
-    if source == "ad":
-        user, err = authenticate_ad_user(req.username, req.password)
-    else:
-        user, err = authenticate_local_user(req.username, req.password)
+    if source != "local":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="平台管控台仅支持自建本地账号登录；AD 与飞书仅用于人员与资产/MCP授权匹配",
+        )
 
+    user, err = authenticate_local_user(req.username, req.password)
     if not user:
         record_audit_log(
             agent_id=None,
-            agent_name=f"控制台登录失败 ({source}:{req.username[:32]})",
-            tool_name=f"console_login_{source}",
-            action_summary=f"前端用户认证失败 [{source.upper()}]: {err}",
+            agent_name=f"控制台登录失败 (local:{req.username[:32]})",
+            tool_name="console_login_local",
+            action_summary=f"平台自建账号认证失败: {err}",
             risk_level="BLOCKED",
             decision="unauthorized",
             status_code=401,
@@ -293,9 +333,9 @@ def console_login(req: LoginRequest, request: Request):
     token = create_user_jwt(user)
     record_audit_log(
         agent_id=None,
-        agent_name=f"用户:{user['username']} ({source.upper()})",
-        tool_name=f"console_login_{source}",
-        action_summary=f"控制台登录成功 (角色: {user['role']}, 来源: {source.upper()})",
+        agent_name=f"管理员:{user['username']} (LOCAL)",
+        tool_name="console_login_local",
+        action_summary=f"控制台登录成功 (角色: {user['role']}, 自建账号)",
         risk_level="L1",
         decision="allowed",
         status_code=200,
@@ -307,7 +347,7 @@ def console_login(req: LoginRequest, request: Request):
         "token_type": "bearer",
         "username": user["username"],
         "display_name": user["display_name"],
-        "auth_source": user["auth_source"],
+        "auth_source": "local",
         "role": user["role"],
         "version": APP_TAG,
     }
@@ -327,8 +367,6 @@ def get_current_user_profile(current_user: Dict[str, Any] = Depends(require_view
 
 @app.post("/api/auth/change-password")
 def change_own_password(req: PasswordChangeRequest, current_user: Dict[str, Any] = Depends(require_viewer)):
-    if current_user.get("auth_source") != "local":
-        raise HTTPException(status_code=400, detail="AD 域用户与飞书用户请在对应企业身份平台修改密码")
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
@@ -344,74 +382,194 @@ def change_own_password(req: PasswordChangeRequest, current_user: Dict[str, Any]
         conn.close()
 
 
-@app.get("/api/auth/feishu/authorize-url")
-def feishu_authorize_url(request: Request):
-    origin = f"{request.url.scheme}://{request.url.netloc}"
-    url, err = build_feishu_authorize_url(origin)
-    if not url:
-        raise HTTPException(status_code=400, detail=err)
-    return {"authorize_url": url}
+# -------------------- Enterprise Personnel Directory & User-Asset/MCP Matching --------------------
+
+@app.get("/api/directory/mcp-tools")
+def list_grantable_mcp_tools(_user: Dict[str, Any] = Depends(require_viewer)):
+    return GRANTABLE_MCP_TOOLS
 
 
-@app.get("/api/auth/feishu/callback")
-def feishu_oauth_callback(
-    request: Request,
-    code: str = Query(default=""),
-    state: str = Query(default=""),
+@app.get("/api/directory/users")
+def list_directory_users(
+    source: Optional[str] = Query(default=None),
+    keyword: Optional[str] = Query(default=None),
+    _user: Dict[str, Any] = Depends(require_viewer),
 ):
-    origin = f"{request.url.scheme}://{request.url.netloc}"
-    client_ip = request.client.host if request.client else ""
-    ua = request.headers.get("User-Agent", "")
+    clauses: List[str] = []
+    params: List[Any] = []
+    if source:
+        clauses.append("identity_source = ?")
+        params.append(source.strip().lower())
+    if keyword:
+        kw = f"%{keyword.strip()}%"
+        clauses.append("(username LIKE ? OR display_name LIKE ? OR email LIKE ? OR department LIKE ?)")
+        params.extend([kw, kw, kw, kw])
 
-    user, err = authenticate_feishu_callback(code=code, state=state, origin_base_url=origin)
-    if not user:
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM directory_users {where_sql} ORDER BY id DESC",
+            tuple(params),
+        ).fetchall()
+        return [serialize_directory_user(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/api/directory/users", status_code=201)
+def create_directory_user(req: DirectoryUserCreateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    now = utc_now_iso()
+    uname = req.username.strip()
+    src = req.identity_source.strip().lower()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO directory_users (
+                username, display_name, email, department, identity_source,
+                external_id, feishu_open_id, verify_mode, max_risk_level,
+                allowed_mcp_tools, allowed_zones, allowed_asset_ids, allowed_skill_categories,
+                enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uname,
+                req.display_name.strip() or uname,
+                req.email.strip(),
+                req.department.strip(),
+                src,
+                req.external_id.strip(),
+                req.feishu_open_id.strip(),
+                req.verify_mode,
+                req.max_risk_level,
+                json.dumps(req.allowed_mcp_tools or [], ensure_ascii=False),
+                json.dumps(req.allowed_zones or [], ensure_ascii=False),
+                json.dumps(req.allowed_asset_ids or [], ensure_ascii=False),
+                json.dumps(req.allowed_skill_categories or ["*"], ensure_ascii=False),
+                1 if req.enabled else 0,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        created = conn.execute("SELECT * FROM directory_users WHERE id = ?", (cur.lastrowid,)).fetchone()
         record_audit_log(
             agent_id=None,
-            agent_name="飞书SSO回调失败",
-            tool_name="console_login_feishu",
-            action_summary=f"飞书单点登录失败: {err}",
-            risk_level="BLOCKED",
-            decision="unauthorized",
-            status_code=401,
-            output_excerpt=err,
-            client_ip=client_ip,
-            user_agent=ua,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="directory_user_create",
+            action_summary=f"新增人员与资产/MCP授权档案 [{src.upper()}:{uname}]",
+            risk_level="L1",
+            decision="allowed",
+            status_code=201,
         )
-        safe_err = html.escape(err)
-        return HTMLResponse(
-            status_code=401,
-            content=f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>飞书登录失败</title></head>
-            <body style="background:#0b1120;color:#f1f5f9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-            <div style="background:#111827;border:1px solid #334155;padding:32px;border-radius:12px;max-width:440px;text-align:center;">
-              <h3 style="color:#f87171;margin-top:0;">飞书单点登录未通过</h3>
-              <p style="color:#94a3b8;font-size:14px;">{safe_err}</p>
-              <a href="/" style="display:inline-block;margin-top:16px;padding:9px 20px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:7px;">返回登录页</a>
-            </div></body></html>""",
-        )
+        return serialize_directory_user(created)
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"该身份源 ({src.upper()}) 下员工账号 [{uname}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
 
-    jwt_token = create_user_jwt(user)
-    record_audit_log(
-        agent_id=None,
-        agent_name=f"用户:{user['display_name']} (FEISHU)",
-        tool_name="console_login_feishu",
-        action_summary=f"飞书 SSO 登录成功 (账号: {user['username']}, 角色: {user['role']})",
-        risk_level="L1",
-        decision="allowed",
-        status_code=200,
-        client_ip=client_ip,
-        user_agent=ua,
-    )
-    token_js = json.dumps(jwt_token)
-    return HTMLResponse(
-        content=f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>正在进入管控台...</title></head>
-        <body style="background:#0b1120;color:#94a3b8;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">
-        <script>
-          localStorage.setItem("bastion_jwt", {token_js});
-          window.location.replace("/");
-        </script>
-        正在完成飞书身份同步，即将跳转至 AI Ops Bastion 管控台...
-        </body></html>"""
-    )
+
+@app.put("/api/directory/users/{person_id}")
+def update_directory_user(person_id: int, req: DirectoryUserUpdateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM directory_users WHERE id = ?", (person_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="授权人员记录不存在")
+        c = dict(row)
+        conn.execute(
+            """
+            UPDATE directory_users SET
+                display_name = ?, email = ?, department = ?, identity_source = ?,
+                external_id = ?, feishu_open_id = ?, verify_mode = ?, max_risk_level = ?,
+                allowed_mcp_tools = ?, allowed_zones = ?, allowed_asset_ids = ?,
+                allowed_skill_categories = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                req.display_name.strip() if req.display_name is not None else c["display_name"],
+                req.email.strip() if req.email is not None else c["email"],
+                req.department.strip() if req.department is not None else c["department"],
+                req.identity_source if req.identity_source is not None else c["identity_source"],
+                req.external_id.strip() if req.external_id is not None else c["external_id"],
+                req.feishu_open_id.strip() if req.feishu_open_id is not None else c["feishu_open_id"],
+                req.verify_mode if req.verify_mode is not None else c["verify_mode"],
+                req.max_risk_level if req.max_risk_level is not None else c["max_risk_level"],
+                json.dumps(req.allowed_mcp_tools, ensure_ascii=False) if req.allowed_mcp_tools is not None else c["allowed_mcp_tools"],
+                json.dumps(req.allowed_zones, ensure_ascii=False) if req.allowed_zones is not None else c["allowed_zones"],
+                json.dumps(req.allowed_asset_ids, ensure_ascii=False) if req.allowed_asset_ids is not None else c["allowed_asset_ids"],
+                json.dumps(req.allowed_skill_categories, ensure_ascii=False) if req.allowed_skill_categories is not None else c["allowed_skill_categories"],
+                (1 if req.enabled else 0) if req.enabled is not None else c["enabled"],
+                utc_now_iso(),
+                person_id,
+            ),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM directory_users WHERE id = ?", (person_id,)).fetchone()
+        record_audit_log(
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="directory_user_grant",
+            action_summary=f"更新员工 [{c['username']}] 的授权 MCP 工具与设备匹配范围",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return serialize_directory_user(updated)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/directory/users/{person_id}")
+def delete_directory_user(person_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM directory_users WHERE id = ?", (person_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="授权人员记录不存在")
+        return {"deleted": True, "id": person_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/directory/sync/ad")
+async def admin_sync_ad_directory(admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        res = await asyncio.to_thread(sync_ad_directory_users)
+        record_audit_log(
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="directory_sync_ad",
+            action_summary=f"从 AD 域同步企业人员目录完成：共同步 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/directory/sync/feishu")
+async def admin_sync_feishu_directory(admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        res = await asyncio.to_thread(sync_feishu_directory_users)
+        record_audit_log(
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="directory_sync_feishu",
+            action_summary=f"从飞书通讯录同步企业人员目录完成：共同步 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # -------------------- IAM Users & Auth Provider Management (Admin Only) --------------------
@@ -644,6 +802,7 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
         active_agents = conn.execute("SELECT COUNT(*) AS c FROM agents WHERE enabled = 1").fetchone()["c"]
         active_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
         total_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE enabled = 1").fetchone()["c"]
+        directory_users_total = conn.execute("SELECT COUNT(*) AS c FROM directory_users WHERE enabled = 1").fetchone()["c"]
         pending_approvals = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'").fetchone()["c"]
         total_sessions = conn.execute("SELECT COUNT(*) AS c FROM mcp_sessions").fetchone()["c"]
         total_calls = conn.execute("SELECT COUNT(*) AS c FROM audit_logs").fetchone()["c"]
@@ -739,6 +898,7 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "active_agents": active_agents,
                 "active_skills": active_skills,
                 "active_users": total_users,
+                "directory_users": directory_users_total,
                 "mcp_sessions": total_sessions,
                 "total_calls": total_calls,
                 "blocked_calls": blocked_calls,
@@ -750,8 +910,8 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "danger_guard_enabled": dg["enabled"],
                 "block_all_l3": bool(dg["config"].get("block_all_l3")),
                 "mcp_mfa_enabled": mfa["enabled"],
-                "ad_sso_enabled": ad["enabled"],
-                "feishu_sso_enabled": fs["enabled"],
+                "ad_dir_enabled": ad["enabled"],
+                "feishu_dir_enabled": fs["enabled"],
             },
             "hourly_trend": hourly_trend,
             "by_protocol": proto_map,
@@ -914,12 +1074,25 @@ async def test_asset_connectivity(asset_id: int, _op: Dict[str, Any] = Depends(r
 
 # -------------------- Agents (MCP Clients) Management --------------------
 
+def _enrich_agent_user_summary(conn: Any, agent_dict: Dict[str, Any]) -> Dict[str, Any]:
+    b_uid = agent_dict.get("bound_user_id")
+    if b_uid:
+        u_row = conn.execute(
+            "SELECT id, username, display_name, identity_source, enabled FROM directory_users WHERE id = ?",
+            (b_uid,),
+        ).fetchone()
+        agent_dict["bound_user_summary"] = dict(u_row) if u_row else None
+    else:
+        agent_dict["bound_user_summary"] = None
+    return agent_dict
+
+
 @app.get("/api/agents")
 def list_agents(_user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM agents ORDER BY id DESC").fetchall()
-        return [serialize_agent(r) for r in rows]
+        return [_enrich_agent_user_summary(conn, serialize_agent(r)) for r in rows]
     finally:
         conn.close()
 
@@ -930,15 +1103,21 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
     th = hash_agent_token(raw_token)
     prefix = raw_token[:14] + "..."
     now = utc_now_iso()
+    bound_uid = req.bound_user_id if req.bound_user_id and req.bound_user_id > 0 else None
     conn = get_conn()
     try:
+        if bound_uid:
+            u_exists = conn.execute("SELECT id FROM directory_users WHERE id = ?", (bound_uid,)).fetchone()
+            if not u_exists:
+                raise HTTPException(status_code=400, detail=f"绑定的企业授权人员 ID={bound_uid} 不存在")
         cur = conn.execute(
             """
             INSERT INTO agents (
                 name, token_hash, token_prefix, max_risk_level, require_l3_approval,
-                mfa_policy, mfa_recipient, allowed_zones, allowed_asset_ids,
-                allowed_skill_categories, rate_limit_per_min, enabled, description, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mfa_policy, mfa_recipient, bound_user_id, require_user_match,
+                allowed_zones, allowed_asset_ids, allowed_skill_categories,
+                rate_limit_per_min, enabled, description, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.name.strip(),
@@ -948,6 +1127,8 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
                 1 if req.require_l3_approval else 0,
                 req.mfa_policy,
                 req.mfa_recipient.strip(),
+                bound_uid,
+                1 if req.require_user_match else 0,
                 json.dumps(req.allowed_zones or ["*"], ensure_ascii=False),
                 json.dumps(req.allowed_asset_ids or ["*"], ensure_ascii=False),
                 json.dumps(req.allowed_skill_categories or ["*"], ensure_ascii=False),
@@ -959,9 +1140,11 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
         )
         conn.commit()
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (cur.lastrowid,)).fetchone()
-        data = serialize_agent(row)
+        data = _enrich_agent_user_summary(conn, serialize_agent(row))
         data["plain_token"] = raw_token
         return data
+    except HTTPException:
+        raise
     except Exception as exc:
         if "UNIQUE" in str(exc):
             raise HTTPException(status_code=409, detail=f"智能体名称 [{req.name}] 已存在")
@@ -978,11 +1161,27 @@ def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] 
         if not row:
             raise HTTPException(status_code=404, detail="智能体不存在")
         c = dict(row)
+
+        if "bound_user_id" in req.model_fields_set:
+            new_bound_uid = req.bound_user_id if req.bound_user_id and req.bound_user_id > 0 else None
+            if new_bound_uid:
+                u_exists = conn.execute("SELECT id FROM directory_users WHERE id = ?", (new_bound_uid,)).fetchone()
+                if not u_exists:
+                    raise HTTPException(status_code=400, detail=f"绑定的企业授权人员 ID={new_bound_uid} 不存在")
+        else:
+            new_bound_uid = c.get("bound_user_id")
+
+        new_req_match = (
+            (1 if req.require_user_match else 0)
+            if req.require_user_match is not None
+            else c.get("require_user_match", 0)
+        )
+
         conn.execute(
             """
             UPDATE agents SET
                 name = ?, max_risk_level = ?, require_l3_approval = ?,
-                mfa_policy = ?, mfa_recipient = ?,
+                mfa_policy = ?, mfa_recipient = ?, bound_user_id = ?, require_user_match = ?,
                 allowed_zones = ?, allowed_asset_ids = ?, allowed_skill_categories = ?,
                 rate_limit_per_min = ?, enabled = ?, description = ?
             WHERE id = ?
@@ -993,6 +1192,8 @@ def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] 
                 (1 if req.require_l3_approval else 0) if req.require_l3_approval is not None else c["require_l3_approval"],
                 req.mfa_policy if req.mfa_policy is not None else c.get("mfa_policy", "inherit"),
                 req.mfa_recipient.strip() if req.mfa_recipient is not None else c.get("mfa_recipient", ""),
+                new_bound_uid,
+                new_req_match,
                 json.dumps(req.allowed_zones, ensure_ascii=False) if req.allowed_zones is not None else c["allowed_zones"],
                 json.dumps(req.allowed_asset_ids, ensure_ascii=False) if req.allowed_asset_ids is not None else c["allowed_asset_ids"],
                 json.dumps(req.allowed_skill_categories, ensure_ascii=False) if req.allowed_skill_categories is not None else c["allowed_skill_categories"],
@@ -1004,7 +1205,7 @@ def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] 
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
-        return serialize_agent(updated)
+        return _enrich_agent_user_summary(conn, serialize_agent(updated))
     finally:
         conn.close()
 

@@ -1,12 +1,14 @@
-/* Frontend Control Plane, Multi-Theme UI Engine & Executive Dashboard for AI Ops Bastion v0.7.0 */
+/* Frontend Control Plane, Multi-Theme UI Engine & AD/Feishu User-Asset Matching for AI Ops Bastion v0.8.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
 let currentTheme = localStorage.getItem("bastion_ui_theme") || "tactical-dark";
-let currentAuthSource = "local";
 let currentUser = null;
 let cachedAssets = [];
 let cachedSkills = [];
 let cachedUsers = [];
+let cachedDirectoryUsers = [];
+let cachedAgents = [];
+let cachedGrantableTools = [];
 let cachedAnalytics = null;
 let dashboardTimer = null;
 
@@ -99,31 +101,6 @@ function logout() {
 
 document.getElementById("logout-btn").addEventListener("click", logout);
 
-window.switchAuthSource = function (source) {
-  currentAuthSource = source;
-  document.getElementById("tab-auth-local").classList.toggle("active", source === "local");
-  document.getElementById("tab-auth-ad").classList.toggle("active", source === "ad");
-  document.getElementById("login-user-label").textContent =
-    source === "ad" ? "AD 域账号 (sAMAccountName / UPN)" : "本地用户名";
-  document.getElementById("login-pass-label").textContent =
-    source === "ad" ? "AD 域控密码" : "登录密码";
-  document.getElementById("login-submit-btn").textContent =
-    source === "ad" ? "使用 AD 域账号登录" : "使用本地账号登录";
-  document.getElementById("login-error").classList.add("hidden");
-};
-
-window.loginWithFeishu = async function () {
-  const errEl = document.getElementById("login-error");
-  errEl.classList.add("hidden");
-  try {
-    const res = await apiFetch("/api/auth/feishu/authorize-url");
-    window.location.href = res.authorize_url;
-  } catch (err) {
-    errEl.textContent = err.message;
-    errEl.classList.remove("hidden");
-  }
-};
-
 document.getElementById("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = document.getElementById("login-error");
@@ -133,7 +110,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     const password = document.getElementById("login-pass").value;
     const res = await apiFetch("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ username, password, auth_source: currentAuthSource }),
+      body: JSON.stringify({ username, password, auth_source: "local" }),
     });
     authToken = res.access_token;
     localStorage.setItem("bastion_jwt", authToken);
@@ -154,6 +131,7 @@ window.switchTabProgrammatically = function (tab) {
   if (tab === "dashboard") loadDashboard();
   if (tab === "overview") loadOverview();
   if (tab === "assets") loadAssets();
+  if (tab === "directory") loadDirectoryCenter();
   if (tab === "agents") loadAgents();
   if (tab === "guardrails") loadDangerGuardrails();
   if (tab === "skills") loadSkills();
@@ -212,7 +190,7 @@ async function loadDashboard(silent = false) {
   try {
     const d = await apiFetch("/api/dashboard/analytics");
     cachedAnalytics = d;
-    document.getElementById("sidebar-version").textContent = d.version || "v0.7.0";
+    document.getElementById("sidebar-version").textContent = d.version || "v0.8.0";
     document.getElementById("topbar-updated-at").textContent = `更新于 ${d.generated_at}`;
 
     const k = d.kpis || {};
@@ -222,7 +200,7 @@ async function loadDashboard(silent = false) {
     document.getElementById("d-sub-skills").textContent = `关联生效 SOP Skill: ${k.active_skills ?? 0}`;
     document.getElementById("d-kpi-sessions").textContent = k.mcp_sessions ?? 0;
     document.getElementById("d-kpi-calls").textContent = k.total_calls ?? 0;
-    document.getElementById("d-sub-users").textContent = `启用控制台用户: ${k.active_users ?? 1}`;
+    document.getElementById("d-sub-users").textContent = `授权企业人员: ${k.directory_users ?? 0} · 本地管理员: ${k.active_users ?? 1}`;
     document.getElementById("d-kpi-blocked").textContent = k.blocked_calls ?? 0;
     document.getElementById("d-sub-blockrate").textContent = `异常阻断占比: ${k.block_rate_pct ?? 0}%`;
     document.getElementById("d-kpi-approvals").textContent = k.pending_approvals ?? 0;
@@ -419,16 +397,16 @@ function renderSecurityPosture(posture, kpis) {
       tab: "iam",
     },
     {
-      name: "Active Directory 域控认证",
-      sub: posture.ad_sso_enabled ? "LDAP 域账号同步已启用" : "仅使用自建或飞书登录",
-      on: !!posture.ad_sso_enabled,
-      tab: "iam",
+      name: "AD 域人员与资产匹配目录",
+      sub: posture.ad_dir_enabled ? "已对接 AD 同步员工与域口令核验" : "未开启 AD 人员目录同步",
+      on: !!posture.ad_dir_enabled,
+      tab: "directory",
     },
     {
-      name: "飞书开放平台单点登录",
-      sub: posture.feishu_sso_enabled ? "OAuth2 企业免登已启用" : "未开启飞书网页免登",
-      on: !!posture.feishu_sso_enabled,
-      tab: "iam",
+      name: "飞书通讯录人员与资产匹配",
+      sub: posture.feishu_dir_enabled ? "已对接飞书成员与设备授权匹配" : "未开启飞书人员目录同步",
+      on: !!posture.feishu_dir_enabled,
+      tab: "directory",
     },
   ];
 
@@ -900,7 +878,9 @@ window.removeAsset = async function (id) {
 /* -------------------- MCP Agents Authorization -------------------- */
 async function loadAgents() {
   try {
-    const list = await apiFetch("/api/agents");
+    const [list, dirUsers] = await Promise.all([apiFetch("/api/agents"), apiFetch("/api/directory/users")]);
+    cachedAgents = list;
+    cachedDirectoryUsers = dirUsers;
     const tbody = document.getElementById("agents-tbody");
     if (!list.length) {
       tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">尚未创建对外智能体授权，请点击右上角签发 MCP Token</td></tr>`;
@@ -912,49 +892,100 @@ async function loadAgents() {
       disabled: '<span class="pill pill-l2">豁免关闭</span>',
     };
     tbody.innerHTML = list
-      .map(
-        (ag) => `<tr>
+      .map((ag) => {
+        let userMatchBadge = '<span class="pill pill-l2">共享通道</span>';
+        if (ag.bound_user_summary) {
+          const bu = ag.bound_user_summary;
+          userMatchBadge = `<span class="pill pill-l1">专属绑定: ${escapeHtml(bu.display_name || bu.username)} (${escapeHtml(String(bu.identity_source).toUpperCase())})</span>`;
+        } else if (ag.require_user_match) {
+          userMatchBadge = '<span class="pill pill-l3">强制按人员匹配</span>';
+        }
+        return `<tr>
           <td class="mono">#${ag.id}</td>
-          <td><strong>${escapeHtml(ag.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ag.description)}</div></td>
+          <td><strong>${escapeHtml(ag.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ag.description || ag.last_used_at || "")}</div></td>
           <td><code>${escapeHtml(ag.token_prefix)}</code></td>
+          <td>${userMatchBadge}</td>
           <td>${riskPill(ag.max_risk_level)}</td>
           <td>${ag.require_l3_approval ? '<span class="pill pill-l1">强制审批</span>' : '<span class="pill pill-l2">自动放行</span>'}</td>
           <td>${mfaLabelMap[ag.mfa_policy || "inherit"] || mfaLabelMap.inherit}${ag.mfa_recipient ? `<div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(ag.mfa_recipient)}</div>` : ""}</td>
           <td><code>${escapeHtml((ag.allowed_zones || []).join(", "))}</code></td>
           <td class="mono">${ag.rate_limit_per_min}/min</td>
-          <td class="mono" style="font-size:12px;">${escapeHtml(ag.last_used_at || "从未调用")}</td>
           <td>
+            <button class="btn btn-secondary btn-sm" onclick="openAgentModal(${ag.id})">编辑策略</button>
             <button class="btn btn-secondary btn-sm" onclick="showMcpGuide('${escapeHtml(ag.name)}', '<YOUR_AGENT_TOKEN>')">接入配置</button>
-            <button class="btn btn-secondary btn-sm" onclick="rotateToken(${ag.id}, '${escapeHtml(ag.name)}')">轮换Token</button>
+            <button class="btn btn-secondary btn-sm" onclick="rotateToken(${ag.id}, '${escapeHtml(ag.name)}')">轮换</button>
             <button class="btn btn-danger btn-sm" onclick="removeAgent(${ag.id})">吊销</button>
           </td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join("");
   } catch (err) {
     showToast(err.message);
   }
 }
 
-function openAgentModal() {
+window.onAgentMatchModeChange = function () {
+  const m = document.getElementById("ag-match-mode")?.value || "require_match";
+  document.getElementById("ag-bound-user-wrap")?.classList.toggle("hidden", m !== "bound_user");
+};
+
+window.openAgentModal = async function (editId = null) {
+  if (!cachedDirectoryUsers.length) {
+    try {
+      cachedDirectoryUsers = await apiFetch("/api/directory/users");
+    } catch (_e) {}
+  }
+  const ag = editId ? cachedAgents.find((x) => x.id === editId) : null;
+  const isEdit = !!ag;
+  const initMode = ag
+    ? ag.bound_user_id
+      ? "bound_user"
+      : ag.require_user_match
+      ? "require_match"
+      : "agent_only"
+    : "require_match";
+
+  const userOptions = cachedDirectoryUsers.length
+    ? cachedDirectoryUsers
+        .map(
+          (u) =>
+            `<option value="${u.id}" ${ag?.bound_user_id === u.id ? "selected" : ""}>[${escapeHtml(u.identity_source.toUpperCase())}] ${escapeHtml(u.display_name)} (${escapeHtml(u.username)})</option>`
+        )
+        .join("")
+    : `<option value="">尚未同步或录入企业授权人员，请先前往「人员与资产授权匹配」添加</option>`;
+
   openModal(
-    "签发外部智能体 MCP 接入授权",
+    isEdit ? `编辑智能体授权策略: ${ag.name}` : "签发外部智能体 MCP 接入授权",
     `
-    <div class="form-group"><label>智能体标识名称</label><input type="text" id="ag-name" placeholder="如 noc-巡检智能体 / dba-诊断助手" /></div>
+    <div class="form-group"><label>智能体标识名称</label><input type="text" id="ag-name" value="${escapeHtml(ag?.name || "")}" placeholder="如 noc-巡检智能体 / 飞书运维助手" /></div>
     <div class="form-row">
       <div class="form-group">
-        <label>最高工具风险授权等级</label>
+        <label>人员与资产授权匹配策略（核心权限收敛）</label>
+        <select id="ag-match-mode" onchange="onAgentMatchModeChange()">
+          <option value="require_match" ${initMode === "require_match" ? "selected" : ""}>强制按人员匹配（凭 X-Bastion-User / 飞书 OpenID / 工具认证匹配员工权限）</option>
+          <option value="bound_user" ${initMode === "bound_user" ? "selected" : ""}>专属绑定指定员工（一人一 Token，严格锁定该 AD/飞书员工授权资产与 MCP）</option>
+          <option value="agent_only" ${initMode === "agent_only" ? "selected" : ""}>不区分人员（仅按智能体自身权限运行，适用于后台定时巡检）</option>
+        </select>
+      </div>
+      <div class="form-group ${initMode === "bound_user" ? "" : "hidden"}" id="ag-bound-user-wrap">
+        <label>选择绑定的企业人员（AD / 飞书目录）</label>
+        <select id="ag-bound-uid">${userOptions}</select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>智能体通道最高风险上限</label>
         <select id="ag-level">
-          <option value="L1">L1 — 仅允许只读巡检与日志排查（推荐默认）</option>
-          <option value="L2">L2 — 允许只读 + 网络探测 / EXPLAIN 预检</option>
-          <option value="L3">L3 — 允许发起生产变更请求</option>
+          <option value="L1" ${ag?.max_risk_level === "L1" ? "selected" : ""}>L1 — 仅允许只读巡检与日志排查（推荐默认）</option>
+          <option value="L2" ${ag?.max_risk_level === "L2" ? "selected" : ""}>L2 — 允许只读 + 网络探测 / EXPLAIN 预检</option>
+          <option value="L3" ${ag?.max_risk_level === "L3" ? "selected" : ""}>L3 — 允许发起生产变更请求</option>
         </select>
       </div>
       <div class="form-group">
         <label>L3 变更带外人工审批</label>
         <select id="ag-approval">
-          <option value="true">强制挂起并由人工审批（强烈推荐）</option>
-          <option value="false">允许直接执行（仅限受控自愈场景）</option>
+          <option value="true" ${ag?.require_l3_approval !== false ? "selected" : ""}>强制挂起并由人工审批（强烈推荐）</option>
+          <option value="false" ${ag?.require_l3_approval === false ? "selected" : ""}>允许直接执行（仅限受控自愈场景）</option>
         </select>
       </div>
     </div>
@@ -962,51 +993,74 @@ function openAgentModal() {
       <div class="form-group">
         <label>飞书动态 MFA 二次认证策略</label>
         <select id="ag-mfa-policy">
-          <option value="inherit">跟随全局管理员开关（推荐默认）</option>
-          <option value="always">该智能体始终强制要求飞书 MFA</option>
-          <option value="disabled">豁免 MFA（适用于无人值守定时巡检）</option>
+          <option value="inherit" ${(ag?.mfa_policy || "inherit") === "inherit" ? "selected" : ""}>跟随全局管理员开关（推荐默认）</option>
+          <option value="always" ${ag?.mfa_policy === "always" ? "selected" : ""}>该智能体始终强制要求飞书 MFA</option>
+          <option value="disabled" ${ag?.mfa_policy === "disabled" ? "selected" : ""}>豁免 MFA（适用于无人值守定时巡检）</option>
         </select>
       </div>
       <div class="form-group">
-        <label>专属飞书接收人（可选覆盖全局默认邮箱 / OpenID）</label>
-        <input type="text" id="ag-mfa-rec" placeholder="留空则使用全局默认接收人或群机器人" />
+        <label>专属飞书接收人（可选覆盖匹配员工邮箱 / OpenID）</label>
+        <input type="text" id="ag-mfa-rec" value="${escapeHtml(ag?.mfa_recipient || "")}" placeholder="留空则优先推送给当前匹配的飞书/AD员工" />
       </div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>允许访问的安全域（逗号分隔，* 代表全部）</label><input type="text" id="ag-zones" value="*" /></div>
-      <div class="form-group"><label>速率熔断阈值（每分钟最大调用次数）</label><input type="number" id="ag-rate" value="30" /></div>
+      <div class="form-group"><label>允许访问的安全域（逗号分隔，* 代表不限安全域，再与人员授权取交集）</label><input type="text" id="ag-zones" value="${escapeHtml((ag?.allowed_zones || ["*"]).join(", "))}" /></div>
+      <div class="form-group"><label>速率熔断阈值（每分钟最大调用次数）</label><input type="number" id="ag-rate" value="${ag?.rate_limit_per_min || 30}" /></div>
     </div>
-    <div class="form-group"><label>用途说明</label><input type="text" id="ag-desc" placeholder="对接外部平台说明" /></div>
+    <div class="form-group"><label>用途说明</label><input type="text" id="ag-desc" value="${escapeHtml(ag?.description || "")}" placeholder="对接外部智能体平台说明" /></div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-      <button class="btn btn-primary" onclick="submitAgent()">生成专属 MCP Token</button>
+      <button class="btn btn-primary" onclick="submitAgent(${isEdit ? ag.id : "null"})">${isEdit ? "保存授权策略" : "生成专属 MCP Token"}</button>
     </div>
     `
   );
-}
+};
 
-window.submitAgent = async function () {
+window.submitAgent = async function (editId = null) {
   const zones = document
     .getElementById("ag-zones")
     .value.split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  const matchMode = document.getElementById("ag-match-mode").value;
+  let bound_user_id = null;
+  let require_user_match = false;
+  if (matchMode === "bound_user") {
+    const rawUid = Number(document.getElementById("ag-bound-uid")?.value || 0);
+    if (!rawUid) {
+      showToast("请先选择要绑定的企业授权人员");
+      return;
+    }
+    bound_user_id = rawUid;
+    require_user_match = true;
+  } else if (matchMode === "require_match") {
+    require_user_match = true;
+  }
+
+  const payload = {
+    name: document.getElementById("ag-name").value.trim(),
+    max_risk_level: document.getElementById("ag-level").value,
+    require_l3_approval: document.getElementById("ag-approval").value === "true",
+    mfa_policy: document.getElementById("ag-mfa-policy").value,
+    mfa_recipient: document.getElementById("ag-mfa-rec").value.trim(),
+    bound_user_id,
+    require_user_match,
+    allowed_zones: zones.length ? zones : ["*"],
+    rate_limit_per_min: Number(document.getElementById("ag-rate").value) || 30,
+    description: document.getElementById("ag-desc").value.trim(),
+  };
+
   try {
-    const created = await apiFetch("/api/agents", {
-      method: "POST",
-      body: JSON.stringify({
-        name: document.getElementById("ag-name").value.trim(),
-        max_risk_level: document.getElementById("ag-level").value,
-        require_l3_approval: document.getElementById("ag-approval").value === "true",
-        mfa_policy: document.getElementById("ag-mfa-policy").value,
-        mfa_recipient: document.getElementById("ag-mfa-rec").value.trim(),
-        allowed_zones: zones.length ? zones : ["*"],
-        rate_limit_per_min: Number(document.getElementById("ag-rate").value) || 30,
-        description: document.getElementById("ag-desc").value.trim(),
-      }),
-    });
-    loadAgents();
-    showMcpGuide(created.name, created.plain_token);
+    if (editId) {
+      await apiFetch(`/api/agents/${editId}`, { method: "PUT", body: JSON.stringify(payload) });
+      closeModal();
+      showToast("智能体授权策略已更新");
+      loadAgents();
+    } else {
+      const created = await apiFetch("/api/agents", { method: "POST", body: JSON.stringify(payload) });
+      loadAgents();
+      showMcpGuide(created.name, created.plain_token);
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -1021,6 +1075,7 @@ window.showMcpGuide = function (agentName, token) {
           url: `${baseUrl}/mcp`,
           headers: {
             Authorization: `Bearer ${token}`,
+            "X-Bastion-User": "<可选: AD域账号 / 企业邮箱 / 飞书open_id>",
           },
         },
       },
@@ -1028,9 +1083,9 @@ window.showMcpGuide = function (agentName, token) {
     null,
     2
   );
-  const sseUrl = `${baseUrl}/mcp/sse?token=${token}`;
+  const sseUrl = `${baseUrl}/mcp/sse?token=${token}&user=<AD域账号或飞书open_id>`;
   openModal(
-    `智能体 [${agentName}] MCP 接入凭证`,
+    `智能体 [${agentName}] MCP 接入与人员身份传递指南`,
     `
     <p style="color:#fbbf24;font-size:13px;margin-bottom:12px;">请妥善复制保存下方专属 Token（平台数据库仅存储 SHA-256 哈希，关闭窗口后不再明文展示）：</p>
     <div class="form-group">
@@ -1038,11 +1093,11 @@ window.showMcpGuide = function (agentName, token) {
       <input type="text" readonly value="${escapeHtml(token)}" onclick="this.select()" style="font-family:var(--font-mono);color:#34d399;" />
     </div>
     <div class="form-group">
-      <label>方式一：Streamable HTTP 配置（适用于 Claude / Cursor / Antigravity / Dify 等）</label>
+      <label>方式一：Streamable HTTP 配置（支持通过 X-Bastion-User 传递当前操作员工身份）</label>
       <pre class="code-block">${escapeHtml(streamCfg)}</pre>
     </div>
     <div class="form-group">
-      <label>方式二：SSE 单 URL 直连（适用于 FastGPT 等仅填 URL 的智能体平台）</label>
+      <label>方式二：SSE 单 URL 直连（支持 URL 参数 user= 传递员工标识，或在对话中调用 bastion_authenticate_user）</label>
       <pre class="code-block">${escapeHtml(sseUrl)}</pre>
     </div>
     `
@@ -1250,7 +1305,7 @@ async function loadSessions() {
           s.approval_count > 0 ? `<span class="pill pill-l3">L3审批 ${s.approval_count}</span>` : "";
         return `<tr>
           <td><code>${escapeHtml(s.session_id)}</code></td>
-          <td><strong>${escapeHtml(s.agent_name)}</strong></td>
+          <td><strong>${escapeHtml(s.agent_name)}</strong>${s.matched_username ? `<div style="font-size:11.5px;color:var(--emerald);">匹配人员: ${escapeHtml(s.matched_username)}</div>` : ""}</td>
           <td style="font-size:12px;">${escapeHtml(s.client_name || "-")} ${s.protocol_version ? `<span class="mono">(${escapeHtml(s.protocol_version)})</span>` : ""}</td>
           <td><span class="pill pill-proto">${escapeHtml(s.transport)}</span></td>
           <td class="mono">${escapeHtml(s.client_ip || "-")}</td>
@@ -1554,7 +1609,420 @@ window.exportAuditsCsv = async function () {
   }
 };
 
-/* -------------------- IAM Users & AD / Feishu Auth Providers -------------------- */
+/* -------------------- Enterprise Personnel Directory (AD / Feishu) & Asset/MCP Matching -------------------- */
+async function loadDirectoryCenter() {
+  try {
+    const src = document.getElementById("dir-source-filter")?.value || "";
+    const kw = document.getElementById("dir-kw-filter")?.value.trim() || "";
+    const qs = new URLSearchParams();
+    if (src) qs.set("source", src);
+    if (kw) qs.set("keyword", kw);
+
+    const isAdmin = currentUser?.role === "admin";
+    document.getElementById("btn-add-dir-user")?.classList.toggle("hidden", !isAdmin);
+    document.getElementById("dir-sync-panels")?.classList.toggle("hidden", !isAdmin);
+
+    const promises = [
+      apiFetch(`/api/directory/users?${qs.toString()}`),
+      apiFetch("/api/assets"),
+      apiFetch("/api/directory/mcp-tools"),
+    ];
+    if (isAdmin) promises.push(apiFetch("/api/iam/providers"));
+
+    const [dirUsers, assets, tools, prov] = await Promise.all(promises);
+    cachedDirectoryUsers = dirUsers;
+    cachedAssets = assets;
+    cachedGrantableTools = tools;
+
+    document.getElementById("dir-count-badge").textContent = `共 ${dirUsers.length} 名授权人员`;
+
+    const assetNameMap = {};
+    assets.forEach((a) => {
+      assetNameMap[String(a.id)] = `#${a.id} ${a.name} (${a.protocol})`;
+    });
+
+    const verifyBadgeMap = {
+      none: '<span class="pill pill-proto">免密信任传入身份</span>',
+      ad_password: '<span class="pill pill-l2">实时核验 AD 口令</span>',
+      feishu_otp: '<span class="pill pill-l3">飞书动态码二次确认</span>',
+    };
+
+    const tbody = document.getElementById("dir-users-tbody");
+    if (!dirUsers.length) {
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">尚未同步或录入企业授权人员，可通过下方 AD / 飞书目录一键同步，或点击右上角手动新增人员授权</td></tr>`;
+    } else {
+      tbody.innerHTML = dirUsers
+        .map((u) => {
+          const toolsArr = u.allowed_mcp_tools || [];
+          const toolsSummary = toolsArr.includes("*")
+            ? '<span class="pill pill-l1">全部 MCP 工具 (*)</span>'
+            : toolsArr.length
+            ? toolsArr.map((t) => `<code style="margin-right:4px;">${escapeHtml(t.replace("bastion_", ""))}</code>`).join("")
+            : '<span class="pill pill-blocked">未分配工具</span>';
+
+          const aIds = (u.allowed_asset_ids || []).map(String);
+          const aZones = u.allowed_zones || [];
+          let assetSummaryParts = [];
+          if (aIds.includes("*") || aZones.includes("*")) {
+            assetSummaryParts.push('<span class="pill pill-l3">全部资产 (*)</span>');
+          } else {
+            if (aIds.length) {
+              assetSummaryParts.push(
+                aIds.map((id) => `<code>${escapeHtml(assetNameMap[id] || "#" + id)}</code>`).join(" ")
+              );
+            }
+            if (aZones.length) {
+              assetSummaryParts.push(`安全域: <code>${escapeHtml(aZones.join(","))}</code>`);
+            }
+          }
+          const assetSummary = assetSummaryParts.length
+            ? assetSummaryParts.join(" · ")
+            : '<span style="color:var(--text-muted);font-size:12px;">零信任待分配</span>';
+
+          return `<tr>
+            <td class="mono">#${u.id}</td>
+            <td>
+              <strong>${escapeHtml(u.display_name || u.username)}</strong>
+              <div class="mono" style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(u.username)}${u.feishu_open_id ? ` · ${escapeHtml(u.feishu_open_id.slice(0, 12))}...` : ""}</div>
+            </td>
+            <td><span class="pill pill-proto">${escapeHtml(String(u.identity_source).toUpperCase())}</span></td>
+            <td style="font-size:12px;">${escapeHtml(u.department || "-")} <div style="color:var(--text-muted);">${escapeHtml(u.email || "")}</div></td>
+            <td>${riskPill(u.max_risk_level)}</td>
+            <td style="max-width:240px;">${toolsSummary}</td>
+            <td style="max-width:260px;">${assetSummary}</td>
+            <td>${verifyBadgeMap[u.verify_mode] || verifyBadgeMap.none}</td>
+            <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
+            <td>
+              ${
+                isAdmin
+                  ? `<button class="btn btn-primary btn-sm" onclick="openDirectoryUserModal(${u.id})">授权配置</button>
+                     <button class="btn btn-danger btn-sm" onclick="removeDirectoryUser(${u.id})">移除</button>`
+                  : "-"
+              }
+            </td>
+          </tr>`;
+        })
+        .join("");
+    }
+
+    if (isAdmin && prov) {
+      const ad = prov.ad || {};
+      const adCfg = ad.config || {};
+      document.getElementById("ad-enabled").checked = !!ad.enabled;
+      document.getElementById("ad-server").value = adCfg.server_url || "";
+      document.getElementById("ad-mode").value = adCfg.auth_mode || "search_bind";
+      document.getElementById("ad-basedn").value = adCfg.base_dn || "";
+      document.getElementById("ad-sync-filter").value =
+        adCfg.sync_filter || "(&(objectClass=person)(objectClass=user))";
+      document.getElementById("ad-domain-hint").value =
+        adCfg.auth_mode === "ntlm_direct" ? adCfg.ntlm_domain || "" : adCfg.upn_suffix || "";
+      document.getElementById("ad-binddn").value = adCfg.bind_dn || "";
+      document.getElementById("ad-bindpw").value = "";
+      document.getElementById("ad-secret-hint").textContent = ad.secret_summary?.has_bind_password ? "(已加密配置)" : "";
+      document.getElementById("ad-filter").value =
+        adCfg.user_filter || "(|(sAMAccountName={username})(userPrincipalName={username}))";
+      document.getElementById("ad-default-risk").value = adCfg.default_max_risk_level || "L1";
+
+      const fs = prov.feishu || {};
+      const fsCfg = fs.config || {};
+      document.getElementById("fs-enabled").checked = !!fs.enabled;
+      document.getElementById("fs-appid").value = fsCfg.app_id || "";
+      document.getElementById("fs-secret").value = "";
+      document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
+      document.getElementById("fs-dept").value = fsCfg.department_id || "0";
+      document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
+      document.getElementById("fs-default-risk").value = fsCfg.default_max_risk_level || "L1";
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+window.openDirectoryUserModal = async function (personId = null) {
+  if (!cachedAssets.length || !cachedGrantableTools.length) {
+    const [assets, tools] = await Promise.all([apiFetch("/api/assets"), apiFetch("/api/directory/mcp-tools")]);
+    cachedAssets = assets;
+    cachedGrantableTools = tools;
+  }
+  const p = personId ? cachedDirectoryUsers.find((x) => x.id === personId) : null;
+  const isEdit = !!p;
+  const selectedTools = new Set(p ? p.allowed_mcp_tools || [] : ["bastion_list_assets", "bastion_list_skills", "bastion_get_skill"]);
+  const selectedAssets = new Set((p ? p.allowed_asset_ids || [] : []).map(String));
+  const zonesStr = (p ? p.allowed_zones || [] : []).join(", ");
+
+  const toolChecksHtml = [
+    `<label class="check-card">
+      <input type="checkbox" class="du-tool-chk" value="*" ${selectedTools.has("*") ? "checked" : ""} />
+      <div><strong>* 全部 MCP 工具</strong><div style="color:var(--text-muted);">允许调用平台所有工具</div></div>
+    </label>`,
+    ...cachedGrantableTools.map(
+      (t) => `<label class="check-card">
+        <input type="checkbox" class="du-tool-chk" value="${escapeHtml(t.name)}" ${selectedTools.has(t.name) ? "checked" : ""} />
+        <div><strong>${escapeHtml(t.label)}</strong><div style="color:var(--text-muted);">${escapeHtml(t.desc)}</div></div>
+      </label>`
+    ),
+  ].join("");
+
+  const assetChecksHtml = cachedAssets.length
+    ? [
+        `<label class="check-card">
+          <input type="checkbox" class="du-asset-chk" value="*" ${selectedAssets.has("*") ? "checked" : ""} />
+          <div><strong>* 全部已纳管资产</strong><div style="color:var(--text-muted);">不限制单台设备 ID</div></div>
+        </label>`,
+        ...cachedAssets.map(
+          (a) => `<label class="check-card">
+            <input type="checkbox" class="du-asset-chk" value="${a.id}" ${selectedAssets.has(String(a.id)) ? "checked" : ""} />
+            <div><strong>#${a.id} ${escapeHtml(a.name)}</strong><div style="color:var(--text-muted);" class="mono">${escapeHtml(a.protocol)} · ${escapeHtml(a.host)} (${escapeHtml(a.zone)})</div></div>
+          </label>`
+        ),
+      ].join("")
+    : `<div style="color:var(--text-muted);font-size:12px;">当前尚未纳管设备资产，您仍可先按下方「安全域 Zone」进行预授权。</div>`;
+
+  openModal(
+    isEdit ? `配置人员 MCP 与设备资产授权: ${p.display_name} (${p.username})` : "新增企业人员与资产 / MCP 授权匹配",
+    `
+    <div class="form-row">
+      <div class="form-group">
+        <label>员工账号标识（AD sAMAccountName / 飞书前缀）</label>
+        <input type="text" id="du-username" value="${escapeHtml(p?.username || "")}" ${isEdit ? "readonly" : ""} placeholder="如 wangwei / liming" />
+      </div>
+      <div class="form-group">
+        <label>员工姓名</label>
+        <input type="text" id="du-disp" value="${escapeHtml(p?.display_name || "")}" placeholder="如 王伟 (核心网络组)" />
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>企业身份来源</label>
+        <select id="du-source">
+          <option value="ad" ${p?.identity_source === "ad" ? "selected" : ""}>Active Directory 域控员工</option>
+          <option value="feishu" ${p?.identity_source === "feishu" ? "selected" : ""}>飞书通讯录员工</option>
+          <option value="manual" ${p?.identity_source === "manual" ? "selected" : ""}>手工录入预置人员</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>所属部门</label>
+        <input type="text" id="du-dept" value="${escapeHtml(p?.department || "")}" placeholder="如 基础架构部 / DBA组" />
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>企业邮箱（支持用于人员自动匹配及飞书通知）</label>
+        <input type="text" id="du-email" value="${escapeHtml(p?.email || "")}" placeholder="如 wangwei@example.com" />
+      </div>
+      <div class="form-group">
+        <label>飞书 OpenID（可选，用于飞书智能体透传匹配与私聊推送 OTP）</label>
+        <input type="text" id="du-open-id" value="${escapeHtml(p?.feishu_open_id || "")}" placeholder="如 ou_xxxxxxxxxxxxxxxx" class="mono" />
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>该员工最高允许风险等级</label>
+        <select id="du-risk">
+          <option value="L1" ${(p?.max_risk_level || "L1") === "L1" ? "selected" : ""}>L1 — 仅限只读查询与状态巡检</option>
+          <option value="L2" ${p?.max_risk_level === "L2" ? "selected" : ""}>L2 — 允许网络探测与 SQL EXPLAIN</option>
+          <option value="L3" ${p?.max_risk_level === "L3" ? "selected" : ""}>L3 — 允许提交生产变更（受审批策略约束）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>智能体代表该员工调用时的身份核验方式</label>
+        <select id="du-verify">
+          <option value="none" ${(p?.verify_mode || "none") === "none" ? "selected" : ""}>免密信任（由上层智能体平台/网关透传员工身份）</option>
+          <option value="ad_password" ${p?.verify_mode === "ad_password" ? "selected" : ""}>实时核验员工 AD 域口令（需调用 bastion_authenticate_user）</option>
+          <option value="feishu_otp" ${p?.verify_mode === "feishu_otp" ? "selected" : ""}>强制飞书机器人推送 6 位动态码本人确认</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>授权该员工可使用的 MCP 工具列表（未勾选工具将在 tools/list 隐藏并硬拦截）</label>
+      <div class="check-grid">${toolChecksHtml}</div>
+    </div>
+
+    <div class="form-group">
+      <label>匹配授权该员工可访问的设备与数据库资产（勾选具体设备）</label>
+      <div class="check-grid">${assetChecksHtml}</div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
+        <label>或按安全域批量匹配授权（逗号分隔，如 prod-db, net-core；留空则仅按上方勾选设备）</label>
+        <input type="text" id="du-zones" value="${escapeHtml(zonesStr)}" placeholder="可选安全域列表" />
+      </div>
+      <div class="form-group">
+        <label>人员授权状态</label>
+        <select id="du-enabled">
+          <option value="true" ${p?.enabled !== false ? "selected" : ""}>启用授权</option>
+          <option value="false" ${p?.enabled === false ? "selected" : ""}>禁用（立即冻结该员工所有 MCP 访问）</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitDirectoryUser(${isEdit ? p.id : "null"})">保存人员与资产授权匹配</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitDirectoryUser = async function (personId = null) {
+  const checkedTools = Array.from(document.querySelectorAll(".du-tool-chk:checked")).map((el) => el.value);
+  const checkedAssets = Array.from(document.querySelectorAll(".du-asset-chk:checked")).map((el) =>
+    el.value === "*" ? "*" : Number(el.value)
+  );
+  const zones = document
+    .getElementById("du-zones")
+    .value.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const payload = {
+    username: document.getElementById("du-username").value.trim(),
+    display_name: document.getElementById("du-disp").value.trim(),
+    identity_source: document.getElementById("du-source").value,
+    department: document.getElementById("du-dept").value.trim(),
+    email: document.getElementById("du-email").value.trim(),
+    feishu_open_id: document.getElementById("du-open-id").value.trim(),
+    max_risk_level: document.getElementById("du-risk").value,
+    verify_mode: document.getElementById("du-verify").value,
+    allowed_mcp_tools: checkedTools,
+    allowed_asset_ids: checkedAssets,
+    allowed_zones: zones,
+    enabled: document.getElementById("du-enabled").value === "true",
+  };
+
+  try {
+    if (personId) {
+      await apiFetch(`/api/directory/users/${personId}`, { method: "PUT", body: JSON.stringify(payload) });
+      showToast("员工 MCP 与设备授权范围已更新");
+    } else {
+      await apiFetch("/api/directory/users", { method: "POST", body: JSON.stringify(payload) });
+      showToast("企业授权人员档案已创建");
+    }
+    closeModal();
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeDirectoryUser = async function (id) {
+  if (!confirm(`确定移除授权人员记录 #${id} 吗？`)) return;
+  try {
+    await apiFetch(`/api/directory/users/${id}`, { method: "DELETE" });
+    showToast("授权人员记录已移除");
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function collectAdForm() {
+  const mode = document.getElementById("ad-mode").value;
+  const hint = document.getElementById("ad-domain-hint").value.trim();
+  const serverUrl = document.getElementById("ad-server").value.trim();
+  return {
+    enabled: document.getElementById("ad-enabled").checked,
+    config: {
+      server_url: serverUrl,
+      use_ssl: serverUrl.toLowerCase().startsWith("ldaps://"),
+      auth_mode: mode,
+      base_dn: document.getElementById("ad-basedn").value.trim(),
+      sync_filter: document.getElementById("ad-sync-filter").value.trim() || "(&(objectClass=person)(objectClass=user))",
+      upn_suffix: mode === "upn_direct" ? hint : "@example.com",
+      ntlm_domain: mode === "ntlm_direct" ? hint : "",
+      bind_dn: document.getElementById("ad-binddn").value.trim(),
+      user_filter: document.getElementById("ad-filter").value.trim(),
+      default_max_risk_level: document.getElementById("ad-default-risk").value,
+    },
+    bindPassword: document.getElementById("ad-bindpw").value,
+  };
+}
+
+window.testAdSettings = async function () {
+  const f = collectAdForm();
+  showToast("正在连接 AD 人员目录服务器...");
+  try {
+    const res = await apiFetch("/api/iam/providers/ad/test", {
+      method: "POST",
+      body: JSON.stringify({ config: f.config, bind_password: f.bindPassword || null }),
+    });
+    openModal(
+      "Active Directory 人员目录连通性测试结果",
+      `<p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">连接成功</span>' : '<span class="pill pill-blocked">连接失败</span>'} &nbsp; 耗时：<code>${res.duration_ms}ms</code></p>
+       <pre class="code-block">${escapeHtml(res.message)}</pre>`
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveAdSettings = async function () {
+  const f = collectAdForm();
+  try {
+    await apiFetch("/api/iam/providers/ad", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: f.enabled,
+        config: f.config,
+        secrets: f.bindPassword ? { bind_password: f.bindPassword } : {},
+      }),
+    });
+    showToast("Active Directory 人员目录配置已保存");
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.syncAdDirectoryNow = async function () {
+  showToast("正在从 AD 域同步企业人员目录...");
+  try {
+    const res = await apiFetch("/api/directory/sync/ad", { method: "POST" });
+    showToast(`AD 同步成功：共处理 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`);
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveFeishuSettings = async function () {
+  const secretVal = document.getElementById("fs-secret").value;
+  try {
+    await apiFetch("/api/iam/providers/feishu", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: document.getElementById("fs-enabled").checked,
+        config: {
+          app_id: document.getElementById("fs-appid").value.trim(),
+          department_id: document.getElementById("fs-dept").value.trim() || "0",
+          feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
+          default_max_risk_level: document.getElementById("fs-default-risk").value,
+        },
+        secrets: secretVal ? { app_secret: secretVal } : {},
+      }),
+    });
+    showToast("飞书通讯录人员目录配置已保存");
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.syncFeishuDirectoryNow = async function () {
+  showToast("正在从飞书企业通讯录同步成员...");
+  try {
+    const res = await apiFetch("/api/directory/sync/feishu", { method: "POST" });
+    showToast(`飞书同步成功：共处理 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`);
+    loadDirectoryCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- Platform Self-Built Local Console Users & MCP Dynamic MFA -------------------- */
 window.openChangePasswordModal = function () {
   openModal(
     "修改当前本地账号密码",
@@ -1598,7 +2066,7 @@ async function loadIamCenter() {
           <td><code>${escapeHtml(u.username)}</code></td>
           <td><strong>${escapeHtml(u.display_name || "-")}</strong></td>
           <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(u.email || "-")}</td>
-          <td><span class="pill pill-proto">${escapeHtml(u.auth_source)}</span></td>
+          <td><span class="pill pill-proto">本地管理账号</span></td>
           <td>${riskPill(u.role === "admin" ? "L3" : u.role === "operator" ? "L1" : "L2")} <code>${escapeHtml(u.role)}</code></td>
           <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(u.last_login_at || "从未登录")}</td>
@@ -1609,23 +2077,6 @@ async function loadIamCenter() {
         </tr>`
       )
       .join("");
-
-    // Populate AD form
-    const ad = prov.ad || {};
-    const adCfg = ad.config || {};
-    document.getElementById("ad-enabled").checked = !!ad.enabled;
-    document.getElementById("ad-server").value = adCfg.server_url || "";
-    document.getElementById("ad-mode").value = adCfg.auth_mode || "search_bind";
-    document.getElementById("ad-basedn").value = adCfg.base_dn || "";
-    document.getElementById("ad-domain-hint").value =
-      adCfg.auth_mode === "ntlm_direct" ? adCfg.ntlm_domain || "" : adCfg.upn_suffix || "";
-    document.getElementById("ad-binddn").value = adCfg.bind_dn || "";
-    document.getElementById("ad-bindpw").value = "";
-    document.getElementById("ad-secret-hint").textContent = ad.secret_summary?.has_bind_password ? "(已加密配置)" : "";
-    document.getElementById("ad-filter").value =
-      adCfg.user_filter || "(|(sAMAccountName={username})(userPrincipalName={username}))";
-    document.getElementById("ad-admingroup").value = adCfg.admin_group_dn || "";
-    document.getElementById("ad-default-role").value = adCfg.default_role || "operator";
 
     // Populate MCP Dynamic MFA (Feishu Bot) form
     const mfa = prov.mcp_mfa || {};
@@ -1645,81 +2096,10 @@ async function loadIamCenter() {
     document.getElementById("mfa-rec-type").value = mfaCfg.receive_id_type || "email";
     document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
     onMfaBotModeChange();
-
-    // Populate Feishu form
-    const fs = prov.feishu || {};
-    const fsCfg = fs.config || {};
-    document.getElementById("fs-enabled").checked = !!fs.enabled;
-    document.getElementById("fs-callback-preview").value =
-      fsCfg.redirect_uri || `${window.location.origin}/api/auth/feishu/callback`;
-    document.getElementById("fs-appid").value = fsCfg.app_id || "";
-    document.getElementById("fs-secret").value = "";
-    document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
-    document.getElementById("fs-tenant").value = fsCfg.allowed_tenant_key || "";
-    document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
-    document.getElementById("fs-default-role").value = fsCfg.default_role || "operator";
   } catch (err) {
     showToast(err.message);
   }
 }
-
-function collectAdForm() {
-  const mode = document.getElementById("ad-mode").value;
-  const hint = document.getElementById("ad-domain-hint").value.trim();
-  const serverUrl = document.getElementById("ad-server").value.trim();
-  return {
-    enabled: document.getElementById("ad-enabled").checked,
-    config: {
-      server_url: serverUrl,
-      use_ssl: serverUrl.toLowerCase().startsWith("ldaps://"),
-      auth_mode: mode,
-      base_dn: document.getElementById("ad-basedn").value.trim(),
-      upn_suffix: mode === "upn_direct" ? hint : "@example.com",
-      ntlm_domain: mode === "ntlm_direct" ? hint : "",
-      bind_dn: document.getElementById("ad-binddn").value.trim(),
-      user_filter: document.getElementById("ad-filter").value.trim(),
-      admin_group_dn: document.getElementById("ad-admingroup").value.trim(),
-      default_role: document.getElementById("ad-default-role").value,
-    },
-    bindPassword: document.getElementById("ad-bindpw").value,
-  };
-}
-
-window.testAdSettings = async function () {
-  const f = collectAdForm();
-  showToast("正在连接 AD 域控服务器...");
-  try {
-    const res = await apiFetch("/api/iam/providers/ad/test", {
-      method: "POST",
-      body: JSON.stringify({ config: f.config, bind_password: f.bindPassword || null }),
-    });
-    openModal(
-      "Active Directory 域控连通性测试结果",
-      `<p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">连接成功</span>' : '<span class="pill pill-blocked">连接失败</span>'} &nbsp; 耗时：<code>${res.duration_ms}ms</code></p>
-       <pre class="code-block">${escapeHtml(res.message)}</pre>`
-    );
-  } catch (err) {
-    showToast(err.message);
-  }
-};
-
-window.saveAdSettings = async function () {
-  const f = collectAdForm();
-  try {
-    await apiFetch("/api/iam/providers/ad", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: f.enabled,
-        config: f.config,
-        secrets: f.bindPassword ? { bind_password: f.bindPassword } : {},
-      }),
-    });
-    showToast("Active Directory 认证配置已加密保存");
-    loadIamCenter();
-  } catch (err) {
-    showToast(err.message);
-  }
-};
 
 window.onMfaBotModeChange = function () {
   const mode = document.getElementById("mfa-bot-mode")?.value || "webhook";
@@ -1792,29 +2172,6 @@ window.revokeAllMfaSessions = async function () {
   try {
     const res = await apiFetch("/api/iam/providers/mcp_mfa/revoke-sessions", { method: "POST" });
     showToast(`已清空 ${res.revoked_count} 个有效 MFA 会话`);
-  } catch (err) {
-    showToast(err.message);
-  }
-};
-
-window.saveFeishuSettings = async function () {
-  const secretVal = document.getElementById("fs-secret").value;
-  try {
-    await apiFetch("/api/iam/providers/feishu", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: document.getElementById("fs-enabled").checked,
-        config: {
-          app_id: document.getElementById("fs-appid").value.trim(),
-          allowed_tenant_key: document.getElementById("fs-tenant").value.trim(),
-          feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
-          default_role: document.getElementById("fs-default-role").value,
-        },
-        secrets: secretVal ? { app_secret: secretVal } : {},
-      }),
-    });
-    showToast("飞书 SSO 配置已加密保存");
-    loadIamCenter();
   } catch (err) {
     showToast(err.message);
   }

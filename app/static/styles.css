@@ -1034,3 +1034,49 @@ pre.code-block {
   z-index: 200;
   font-size: 13.5px;
 }
+
+/* Personnel-to-MCP & Asset Authorization Matrix Checkboxes */
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.check-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: border-color 0.15s;
+}
+
+.check-card:hover {
+  border-color: var(--primary);
+}
+
+.check-card input[type="checkbox"] {
+  width: auto;
+  margin-top: 2px;
+}
+
+.login-arch-note {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}

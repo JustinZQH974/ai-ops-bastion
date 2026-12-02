@@ -1,10 +1,10 @@
-"""Standard MCP Gateway with full bidirectional protocol recording & session replay support."""
+"""Standard MCP Gateway with AD/Feishu User-to-Asset/MCP Matching, Dynamic MFA & Session Replay."""
 
 import asyncio
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -26,8 +26,16 @@ from app.database import (
     utc_now_iso,
 )
 from app.guardrail import send_feishu_danger_alert
+from app.iam import (
+    get_directory_user_by_id,
+    resolve_directory_user,
+    user_can_access_asset,
+    user_can_use_mcp_tool,
+    verify_ad_employee_credentials,
+)
 from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
+    RISK_LEVEL_ORDER,
     classify_api_call,
     classify_command,
     classify_sql_query,
@@ -44,7 +52,7 @@ SSE_SESSIONS: Dict[str, Dict[str, Any]] = {}
 MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bastion_list_assets",
-        "description": "查询当前智能体被授权访问的服务器、网络设备、安全设备、数据库、虚拟化及云平台资产清单（不含底层登录凭据）。在执行命令、SQL 或调用 API 前请先调用此工具确认目标 asset_id 与协议类型。",
+        "description": "查询当前智能体与关联操作人员（AD/飞书用户）被授权访问的服务器、网络设备、安全设备、数据库、虚拟化及云平台资产清单。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -54,33 +62,41 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "zone": {
                     "type": "string",
-                    "description": "可选按安全域过滤（如 prod-core, dmz, office, cloud）",
+                    "description": "可选按安全域过滤",
+                },
+                "operator_user": {
+                    "type": "string",
+                    "description": "可选：当前发起请求的员工标识（AD域账号、企业邮箱或飞书 open_id），用于按人员匹配授权资产",
                 },
             },
         },
     },
     {
         "name": "bastion_exec_command",
-        "description": "通过运维堡垒机在授权的 SSH（Linux/交换机/防火墙）、WinRM（Windows Server）或 Telnet 设备上执行受控命令。平台自动执行 L1/L2/L3 风险分级审查、高危拦截、L3 带外人工审批及输出敏感凭据脱敏。",
+        "description": "通过运维堡垒机在授权的 SSH（Linux/交换机/防火墙）、WinRM（Windows Server）或 Telnet 设备上执行受控命令。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "asset_id": {
                     "type": "integer",
-                    "description": "目标设备资产 ID（由 bastion_list_assets 获取）",
+                    "description": "目标设备资产 ID",
                 },
                 "command": {
                     "type": "string",
-                    "description": "待执行的单条诊断或运维命令（优先遵循对应运维 Skill SOP 使用只读命令）",
+                    "description": "待执行的单条诊断或运维命令",
                 },
                 "shell": {
                     "type": "string",
                     "description": "仅对 WinRM 生效：powershell（默认）或 cmd",
                     "enum": ["powershell", "cmd"],
                 },
+                "operator_user": {
+                    "type": "string",
+                    "description": "可选：当前操作员工标识（AD账号/邮箱/飞书open_id）",
+                },
                 "reason": {
                     "type": "string",
-                    "description": "执行该命令的排障或变更原因说明（将记录至审计日志与 L3 审批单）",
+                    "description": "执行原因说明",
                 },
             },
             "required": ["asset_id", "command"],
@@ -88,7 +104,7 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "bastion_call_api",
-        "description": "通过运维堡垒机调用已纳管的云平台、虚拟化平台或安全设备（防火墙/WAF/态势感知）REST API。底层 Token/AKSK 由堡垒机网关自动注入，智能体零密钥接触。",
+        "description": "通过运维堡垒机调用已纳管的云平台、虚拟化平台或安全设备 REST API（底层凭据由网关代填）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -99,113 +115,96 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "method": {
                     "type": "string",
                     "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
-                    "description": "HTTP 请求方法（GET 自动归为 L1 只读，写方法默认归为 L3 需审批）",
                 },
                 "endpoint_path": {
                     "type": "string",
-                    "description": "以 / 开头的 API 相对路径，如 /api/v1/system/status",
+                    "description": "以 / 开头的 API 相对路径",
                 },
-                "query_params": {
-                    "type": "object",
-                    "description": "可选 URL 查询参数字典",
-                },
-                "json_body": {
-                    "type": "object",
-                    "description": "可选 JSON 请求体（用于 POST/PUT/PATCH）",
-                },
-                "reason": {
+                "query_params": {"type": "object"},
+                "json_body": {"type": "object"},
+                "operator_user": {
                     "type": "string",
-                    "description": "调用原因说明（用于审计和审批核验）",
+                    "description": "可选：当前操作员工标识（AD账号/邮箱/飞书open_id）",
                 },
+                "reason": {"type": "string"},
             },
             "required": ["asset_id", "method", "endpoint_path"],
         },
     },
     {
         "name": "bastion_exec_sql",
-        "description": "通过运维堡垒机在已纳管的数据库资产（支持 MySQL、PostgreSQL、SQL Server、Oracle）上执行受控 SQL 语句。L1 只读查询强制启用只读事务保护、结果集行数上限与敏感列名自动掩码；DML/DDL 变更默认进入 L3 人工审批。",
+        "description": "通过运维堡垒机在已授权的数据库资产（MySQL、PostgreSQL、SQL Server、Oracle）上执行受控 SQL 语句。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "asset_id": {
-                    "type": "integer",
-                    "description": "目标数据库资产 ID（protocol 必须为 sql）",
-                },
-                "sql": {
-                    "type": "string",
-                    "description": "待执行的单条 SQL 语句（请根据目标资产 db_engine 方言编写，禁止分号堆叠多语句）",
-                },
-                "database": {
-                    "type": "string",
-                    "description": "可选覆盖默认连接的数据库名称 / Schema",
-                },
-                "max_rows": {
-                    "type": "integer",
-                    "description": "查询最大返回行数（默认 100，最大 500）",
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "执行该 SQL 的排障或业务变更原因说明",
-                },
+                "asset_id": {"type": "integer", "description": "目标数据库资产 ID"},
+                "sql": {"type": "string", "description": "单条 SQL 语句"},
+                "database": {"type": "string", "description": "可选切换数据库名"},
+                "max_rows": {"type": "integer", "description": "最大返回行数（默认 100，上限 500）"},
+                "operator_user": {"type": "string", "description": "可选：当前操作员工标识"},
+                "reason": {"type": "string"},
             },
             "required": ["asset_id", "sql"],
         },
     },
     {
         "name": "bastion_list_skills",
-        "description": "获取集中管控平台内置及企业自定义的运维排障与安全变更 Skill（标准作业程序 SOP）目录。",
+        "description": "获取集中管控平台内置及企业自定义的运维排障与安全变更 Skill（SOP）目录。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "category": {
-                    "type": "string",
-                    "description": "可选分类过滤：linux, windows, database, network, security, cloud, general",
-                }
+                "category": {"type": "string"},
+                "operator_user": {"type": "string"},
             },
         },
     },
     {
         "name": "bastion_get_skill",
-        "description": "根据 Skill 标识（slug）读取完整的运维排障 SOP 与安全红线规范正文。",
+        "description": "根据 Skill 标识（slug）读取完整的运维排障 SOP 正文。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "slug": {
-                    "type": "string",
-                    "description": "Skill 唯一标识，例如 linux-sys-diag、database-sql-diag",
-                }
+                "slug": {"type": "string"},
+                "operator_user": {"type": "string"},
             },
             "required": ["slug"],
         },
     },
     {
         "name": "bastion_get_approval",
-        "description": "查询已挂起的 L3 级变更审批单状态；若运维管理员已在堡垒机控制台批准并执行，将返回脱敏后的执行结果。",
+        "description": "查询已挂起的 L3 级变更审批单状态与执行结果。",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "approval_id": {
-                    "type": "integer",
-                    "description": "审批单 ID",
-                }
-            },
+            "properties": {"approval_id": {"type": "integer"}},
             "required": ["approval_id"],
         },
     },
     {
-        "name": "bastion_verify_mfa",
-        "description": "完成飞书机器人动态验证码（MFA）二次认证。当调用其他 MCP 工具收到 MFA_REQUIRED 提示时，请向对话用户询问其飞书机器人收到的 6 位数字动态验证码，并调用本工具完成授权验证。",
+        "name": "bastion_authenticate_user",
+        "description": "绑定并核验当前对话操作人员的 AD 域或飞书企业身份，以便按该员工的授权档案解锁对应的 MCP 工具与设备访问权限。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "otp_code": {
+                "username": {
                     "type": "string",
-                    "description": "用户从飞书机器人收到的 6 位动态验证码",
+                    "description": "员工 AD 域账号、企业邮箱或飞书 open_id",
                 },
-                "challenge_id": {
+                "ad_password": {
                     "type": "string",
-                    "description": "可选：MFA 挑战单号（如 mfa_xxx，不填自动匹配最新待验证挑战单）",
+                    "description": "可选：当该员工策略要求 AD 域口令实时核验时传入其域密码",
                 },
+            },
+            "required": ["username"],
+        },
+    },
+    {
+        "name": "bastion_verify_mfa",
+        "description": "完成飞书机器人动态验证码（MFA）二次认证。提交用户飞书收到的 6 位数字验证码以解锁当前会话。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "otp_code": {"type": "string", "description": "6 位数字动态验证码"},
+                "challenge_id": {"type": "string", "description": "可选：MFA 挑战单号"},
             },
             "required": ["otp_code"],
         },
@@ -214,14 +213,10 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
 
 
 def _mcp_text_result(text: str, is_error: bool = False) -> Dict[str, Any]:
-    return {
-        "content": [{"type": "text", "text": text}],
-        "isError": is_error,
-    }
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
 def _sanitize_json_obj(obj: Any) -> Any:
-    """Redact any accidental sensitive literals inside recorded JSON-RPC request/response frames."""
     try:
         s = json.dumps(obj, ensure_ascii=False)
         return json.loads(redact_sensitive_output(s))
@@ -229,8 +224,128 @@ def _sanitize_json_obj(obj: Any) -> Any:
         return redact_sensitive_output(str(obj))
 
 
-def _agent_allowed_skills(agent: Dict[str, Any], category_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+def _extract_user_hint_from_request(request: Request) -> str:
+    return (
+        request.headers.get("X-Bastion-User", "").strip()
+        or request.headers.get("X-Feishu-Open-Id", "").strip()
+        or request.query_params.get("user", "").strip()
+    )
+
+
+def _bind_session_user(session_id: str, dir_user: Dict[str, Any], verified: bool = False) -> None:
+    if not session_id:
+        return
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE mcp_sessions
+            SET matched_user_id = ?, matched_username = ?, user_verified = CASE WHEN ? THEN 1 ELSE user_verified END
+            WHERE session_id = ?
+            """,
+            (
+                dir_user["id"],
+                f"{dir_user['display_name']} ({dir_user['username']}/{dir_user['identity_source']})",
+                1 if verified else 0,
+                session_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _resolve_active_person(
+    agent: Dict[str, Any],
+    session_id: str,
+    user_hint: str = "",
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """
+    Resolve the enterprise directory user (AD / Feishu / Manual) associated with this MCP call.
+    Returns (dir_user_or_None, is_session_verified).
+    """
+    # 1. Fixed per-person agent token binding takes top priority
+    if agent.get("bound_user_id"):
+        u = get_directory_user_by_id(int(agent["bound_user_id"]))
+        if u and session_id:
+            _bind_session_user(session_id, u, verified=False)
+        sess_verified = False
+        if session_id:
+            conn = get_conn()
+            try:
+                r = conn.execute("SELECT user_verified FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
+                sess_verified = bool(r and r["user_verified"])
+            finally:
+                conn.close()
+        return u, sess_verified
+
+    # 2. Explicit user_hint from header / query / tool argument
+    sess_uid = None
+    sess_verified = False
+    if session_id:
+        conn = get_conn()
+        try:
+            r = conn.execute(
+                "SELECT matched_user_id, user_verified FROM mcp_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if r:
+                sess_uid = r["matched_user_id"]
+                sess_verified = bool(r["user_verified"])
+        finally:
+            conn.close()
+
+    if user_hint:
+        u = resolve_directory_user(user_hint)
+        if u:
+            if sess_uid != u["id"]:
+                sess_verified = False
+                if session_id:
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            "UPDATE mcp_sessions SET matched_user_id = ?, matched_username = ?, user_verified = 0 WHERE session_id = ?",
+                            (u["id"], f"{u['display_name']} ({u['username']}/{u['identity_source']})", session_id),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+            return u, sess_verified
+        return None, False
+
+    # 3. Previously bound user in current MCP session
+    if sess_uid:
+        u = get_directory_user_by_id(int(sess_uid))
+        return u, sess_verified
+
+    return None, False
+
+
+def _effective_max_risk(agent_level: str, user_level: Optional[str]) -> str:
+    if not user_level:
+        return agent_level
+    a_ord = RISK_LEVEL_ORDER.get(agent_level.upper(), 1)
+    u_ord = RISK_LEVEL_ORDER.get(user_level.upper(), 1)
+    min_ord = min(a_ord, u_ord)
+    for k, v in RISK_LEVEL_ORDER.items():
+        if v == min_ord:
+            return k
+    return "L1"
+
+
+def _actor_audit_label(agent: Dict[str, Any], dir_user: Optional[Dict[str, Any]]) -> str:
+    if dir_user:
+        return f"{agent['name']} [用户:{dir_user['username']}]"
+    return agent["name"]
+
+
+def _agent_allowed_skills(
+    agent: Dict[str, Any],
+    dir_user: Optional[Dict[str, Any]] = None,
+    category_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     allowed_cats = agent.get("allowed_skill_categories") or ["*"]
+    user_cats = (dir_user.get("allowed_skill_categories") or ["*"]) if dir_user else ["*"]
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM skills WHERE enabled = 1 ORDER BY id ASC").fetchall()
@@ -238,6 +353,8 @@ def _agent_allowed_skills(agent: Dict[str, Any], category_filter: Optional[str] 
         for r in rows:
             d = dict(r)
             if "*" not in allowed_cats and d["category"] not in allowed_cats:
+                continue
+            if "*" not in user_cats and d["category"] not in user_cats:
                 continue
             if category_filter and d["category"].lower() != category_filter.lower():
                 continue
@@ -250,6 +367,7 @@ def _agent_allowed_skills(agent: Dict[str, Any], category_filter: Optional[str] 
 def _create_approval_ticket(
     *,
     session_id: str,
+    agent_label: str,
     agent: Dict[str, Any],
     asset: Dict[str, Any],
     action_type: str,
@@ -269,7 +387,7 @@ def _create_approval_ticket(
             (
                 session_id or "",
                 agent["id"],
-                agent["name"],
+                agent_label,
                 asset["id"],
                 asset["name"],
                 asset["protocol"],
@@ -293,15 +411,18 @@ async def execute_mcp_tool(
     session_id: str = "",
     client_ip: str = "",
     user_agent: str = "",
+    header_user_hint: str = "",
 ) -> Dict[str, Any]:
-    """Core dispatcher for MCP tools with rate limiting, RBAC, 3-tier policy, session replay events, and audit logging."""
+    """Core dispatcher enforcing Agent + Enterprise User (AD/Feishu) asset & MCP tool authorization."""
     req_json_str = redact_sensitive_output(json.dumps(arguments or {}, ensure_ascii=False))
+    arg_user_hint = (arguments.get("operator_user") or "").strip()
+    effective_hint = arg_user_hint or header_user_hint
 
     ok_rate, current_count = rate_limiter.check_and_record(
         agent["id"], int(agent.get("rate_limit_per_min") or 30)
     )
     if not ok_rate:
-        msg = f"触发速率熔断保护：智能体 [{agent['name']}] 每分钟调用上限为 {agent['rate_limit_per_min']} 次（当前窗口已达 {current_count} 次）"
+        msg = f"触发速率熔断保护：智能体 [{agent['name']}] 每分钟调用上限为 {agent['rate_limit_per_min']} 次（当前已达 {current_count} 次）"
         append_session_event(
             session_id=session_id,
             direction="bastion_guardrail",
@@ -309,7 +430,7 @@ async def execute_mcp_tool(
             method_or_tool=tool_name,
             risk_level="BLOCKED",
             summary=msg,
-            payload_obj={"decision": "rate_limited", "limit_per_min": agent["rate_limit_per_min"]},
+            payload_obj={"decision": "rate_limited"},
             is_blocked=True,
         )
         record_audit_log(
@@ -328,7 +449,114 @@ async def execute_mcp_tool(
         )
         return _mcp_text_result(msg, is_error=True)
 
-    # 0. MFA Verification Tool (exempt from MFA challenge interception itself)
+    # 0A. Explicit User Identity Binding & AD Credential Verification Tool
+    if tool_name == "bastion_authenticate_user":
+        uname = (arguments.get("username") or "").strip()
+        ad_pw = arguments.get("ad_password") or ""
+
+        target_person = resolve_directory_user(uname)
+        if not target_person:
+            msg = f"人员匹配失败：在堡垒机企业授权目录（AD/飞书）中未找到已启用的员工 [{uname}]"
+            record_audit_log(
+                session_id=session_id,
+                agent_id=agent["id"],
+                agent_name=agent["name"],
+                tool_name=tool_name,
+                action_summary=f"人员身份匹配失败: {uname}",
+                request_payload=json.dumps({"username": uname}),
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=403,
+                output_excerpt=msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(msg, is_error=True)
+
+        if target_person["verify_mode"] == "ad_password":
+            if not ad_pw:
+                return _mcp_text_result(
+                    json.dumps(
+                        {
+                            "status": "AD_PASSWORD_REQUIRED",
+                            "username": target_person["username"],
+                            "message": f"员工 [{target_person['display_name']}] 策略要求核验 AD 域口令，请向用户获取域密码后调用 bastion_authenticate_user(username, ad_password)。",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    is_error=True,
+                )
+            verified_u, err_msg = await asyncio.to_thread(verify_ad_employee_credentials, target_person["username"], ad_pw)
+            if not verified_u:
+                record_audit_log(
+                    session_id=session_id,
+                    agent_id=agent["id"],
+                    agent_name=f"{agent['name']} [用户:{target_person['username']}]",
+                    tool_name=tool_name,
+                    action_summary="AD 员工口令核验未通过",
+                    request_payload='{"username":"' + target_person["username"] + '","ad_password":"******"}',
+                    risk_level="BLOCKED",
+                    decision="unauthorized",
+                    status_code=401,
+                    output_excerpt=err_msg,
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+                return _mcp_text_result(err_msg, is_error=True)
+            _bind_session_user(session_id, verified_u, verified=True)
+        else:
+            _bind_session_user(session_id, target_person, verified=(target_person["verify_mode"] == "none"))
+
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="user_match",
+            method_or_tool=tool_name,
+            risk_level="L1",
+            summary=f"已绑定授权人员: {target_person['display_name']} ({target_person['username']} / 来源:{target_person['identity_source'].upper()})",
+            payload_obj={
+                "username": target_person["username"],
+                "display_name": target_person["display_name"],
+                "source": target_person["identity_source"],
+                "allowed_mcp_tools": target_person["allowed_mcp_tools"],
+                "max_risk_level": target_person["max_risk_level"],
+            },
+        )
+        record_audit_log(
+            session_id=session_id,
+            agent_id=agent["id"],
+            agent_name=_actor_audit_label(agent, target_person),
+            tool_name=tool_name,
+            action_summary=f"人员身份绑定成功 ({target_person['identity_source'].upper()}:{target_person['username']})",
+            request_payload=json.dumps({"username": uname}),
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(
+            json.dumps(
+                {
+                    "status": "USER_BOUND",
+                    "username": target_person["username"],
+                    "display_name": target_person["display_name"],
+                    "identity_source": target_person["identity_source"],
+                    "max_risk_level": target_person["max_risk_level"],
+                    "allowed_mcp_tools": target_person["allowed_mcp_tools"],
+                    "message": f"已匹配并绑定授权人员 [{target_person['display_name']}]，后续调用将严格按该员工授权的 MCP 工具与资产范围放行。",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+
+    # Resolve matched AD / Feishu employee for this invocation
+    dir_user, is_user_verified = _resolve_active_person(agent, session_id, effective_hint)
+    actor_label = _actor_audit_label(agent, dir_user)
+
+    # 0B. MFA Verification Tool (exempt from MFA interception itself)
     if tool_name == "bastion_verify_mfa":
         otp_code = (arguments.get("otp_code") or "").strip()
         challenge_id = (arguments.get("challenge_id") or "").strip()
@@ -340,6 +568,9 @@ async def execute_mcp_tool(
             otp_code=otp_code,
             challenge_id=challenge_id,
         )
+        if verified_ok and dir_user and session_id:
+            _bind_session_user(session_id, dir_user, verified=True)
+
         append_session_event(
             session_id=session_id,
             direction="bastion_guardrail",
@@ -353,7 +584,7 @@ async def execute_mcp_tool(
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             tool_name="bastion_verify_mfa",
             action_summary=f"提交飞书动态验证码二次认证 (单号: {verify_info.get('challenge_id', challenge_id or '-')})",
             request_payload='{"otp_code":"******"}',
@@ -366,7 +597,94 @@ async def execute_mcp_tool(
         )
         return _mcp_text_result(json.dumps(verify_info, ensure_ascii=False, indent=2), is_error=not verified_ok)
 
-    # Estimate call risk level & summary ahead of MFA check (hard-blocked destructive actions fail fast without spamming OTP)
+    # 0C. Enforce Mandatory Personnel Matching if Agent requires user match, has broken bound_user_id, or caller explicitly passed an unknown user hint
+    if agent.get("bound_user_id") and not dir_user:
+        return _mcp_text_result("拒绝访问：该智能体绑定的企业人员账号已被禁用或移除", is_error=True)
+
+    if (agent.get("require_user_match") or effective_hint) and not dir_user:
+        deny_msg = (
+            (
+                f"人员匹配失败：在企业授权目录（AD/飞书）中未找到已启用的员工 [{effective_hint}]，拒绝访问任何 MCP 工具与资产。"
+                if effective_hint
+                else f"需要人员身份匹配：智能体 [{agent['name']}] 已开启【按人员授权匹配（AD/飞书）】策略，当前请求未携带操作人员身份。"
+            )
+            + " 请确认员工已在堡垒机完成资产/MCP授权绑定，并通过 X-Bastion-User 请求头、operator_user 参数或 bastion_authenticate_user 传入。"
+        )
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="policy_decision",
+            method_or_tool=tool_name,
+            risk_level="BLOCKED",
+            summary=deny_msg,
+            payload_obj={"user_hint": effective_hint, "require_user_match": True},
+            is_blocked=True,
+        )
+        record_audit_log(
+            session_id=session_id,
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            tool_name=tool_name,
+            action_summary=f"拒绝未匹配授权员工的 MCP 调用 ({effective_hint or '匿名'})",
+            request_payload=req_json_str,
+            risk_level="BLOCKED",
+            decision="unauthorized",
+            status_code=403,
+            output_excerpt=deny_msg,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(deny_msg, is_error=True)
+
+    # 0D. Enforce Per-User Allowed MCP Tool Scope & Identity Verification Mode
+    if dir_user:
+        if not user_can_use_mcp_tool(dir_user, tool_name):
+            msg = (
+                f"人员 MCP 工具越权拦截：员工 [{dir_user['display_name']} ({dir_user['username']})]"
+                f" 未被授权使用工具 [{tool_name}]（其可用工具范围: {', '.join(dir_user['allowed_mcp_tools'])}）"
+            )
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="policy_decision",
+                method_or_tool=tool_name,
+                risk_level="BLOCKED",
+                summary=msg,
+                payload_obj={"user": dir_user["username"], "allowed_mcp_tools": dir_user["allowed_mcp_tools"]},
+                is_blocked=True,
+            )
+            record_audit_log(
+                session_id=session_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                tool_name=tool_name,
+                action_summary=f"拦截人员未授权 MCP 工具调用: {tool_name}",
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=403,
+                output_excerpt=msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(msg, is_error=True)
+
+        if dir_user.get("verify_mode") == "ad_password" and not is_user_verified:
+            return _mcp_text_result(
+                json.dumps(
+                    {
+                        "status": "USER_AUTH_REQUIRED",
+                        "username": dir_user["username"],
+                        "verify_mode": "ad_password",
+                        "message": f"员工 [{dir_user['display_name']}] 需先完成 AD 域口令身份核验，请向用户询问域密码并调用 bastion_authenticate_user(username='{dir_user['username']}', ad_password=...) 解锁会话。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                is_error=True,
+            )
+
+    # Estimate risk level before MFA so hard-blocked commands fail immediately
     est_level = "L1"
     call_summary = tool_name
     if tool_name == "bastion_exec_command":
@@ -386,11 +704,19 @@ async def execute_mcp_tool(
         call_summary = f"API: {m_pre} {p_pre[:120]}"
         est_level, _ = classify_api_call(m_pre, p_pre)
 
-    # Enforce Dynamic Feishu Bot MFA Challenge if enabled and not hard-blocked
+    # Build effective agent context for MFA (if matched user requires feishu_otp, route OTP to that user's Feishu open_id / email!)
+    mfa_agent_ctx = dict(agent)
+    if dir_user:
+        user_feishu_target = dir_user.get("feishu_open_id") or dir_user.get("email") or ""
+        if user_feishu_target and not mfa_agent_ctx.get("mfa_recipient"):
+            mfa_agent_ctx["mfa_recipient"] = user_feishu_target
+        if dir_user.get("verify_mode") == "feishu_otp":
+            mfa_agent_ctx["mfa_policy"] = "always"
+
     if est_level != "BLOCKED":
         mfa_ok, mfa_challenge = await asyncio.to_thread(
             check_or_issue_mfa_challenge,
-            agent=agent,
+            agent=mfa_agent_ctx,
             session_id=session_id,
             client_ip=client_ip,
             tool_name=tool_name,
@@ -410,7 +736,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 tool_name=tool_name,
                 action_summary=f"[待MFA验证] {call_summary}",
                 request_payload=req_json_str,
@@ -426,7 +752,11 @@ async def execute_mcp_tool(
                 is_error=(mfa_challenge.get("status") == "MFA_DELIVERY_FAILED"),
             )
 
-    # 1. List authorized assets
+    effective_max_risk = _effective_max_risk(
+        agent["max_risk_level"], dir_user["max_risk_level"] if dir_user else None
+    )
+
+    # 1. List authorized assets (filtered by BOTH agent scope AND matched user's granted assets!)
     if tool_name == "bastion_list_assets":
         cat_filter = (arguments.get("category") or "").strip().lower()
         zone_filter = (arguments.get("zone") or "").strip().lower()
@@ -437,6 +767,8 @@ async def execute_mcp_tool(
             for r in rows:
                 a = serialize_asset(r, include_cred_meta=False)
                 if not agent_can_access_asset(agent, a):
+                    continue
+                if dir_user and not user_can_access_asset(dir_user, a):
                     continue
                 if cat_filter and a["category"].lower() != cat_filter:
                     continue
@@ -462,13 +794,21 @@ async def execute_mcp_tool(
         finally:
             conn.close()
 
-        out_str = json.dumps({"authorized_assets": visible}, ensure_ascii=False, indent=2)
+        resp_payload: Dict[str, Any] = {"authorized_assets": visible}
+        if dir_user:
+            resp_payload["matched_user"] = {
+                "username": dir_user["username"],
+                "display_name": dir_user["display_name"],
+                "source": dir_user["identity_source"],
+                "effective_max_risk_level": effective_max_risk,
+            }
+        out_str = json.dumps(resp_payload, ensure_ascii=False, indent=2)
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             tool_name=tool_name,
-            action_summary=f"查询授权资产列表 (返回 {len(visible)} 台)",
+            action_summary=f"查询授权匹配资产列表 (返回 {len(visible)} 台)",
             request_payload=req_json_str,
             risk_level="L1",
             decision="allowed",
@@ -481,21 +821,16 @@ async def execute_mcp_tool(
 
     # 2. List Skills
     if tool_name == "bastion_list_skills":
-        skills = _agent_allowed_skills(agent, arguments.get("category"))
+        skills = _agent_allowed_skills(agent, dir_user=dir_user, category_filter=arguments.get("category"))
         summary = [
-            {
-                "slug": s["slug"],
-                "title": s["title"],
-                "category": s["category"],
-                "description": s["description"],
-            }
+            {"slug": s["slug"], "title": s["title"], "category": s["category"], "description": s["description"]}
             for s in skills
         ]
         out_str = json.dumps({"skills": summary}, ensure_ascii=False, indent=2)
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             tool_name=tool_name,
             action_summary=f"查询运维 Skill 列表 (返回 {len(summary)} 项)",
             request_payload=req_json_str,
@@ -511,14 +846,14 @@ async def execute_mcp_tool(
     # 3. Get Skill SOP content
     if tool_name == "bastion_get_skill":
         slug = (arguments.get("slug") or "").strip()
-        skills = _agent_allowed_skills(agent)
+        skills = _agent_allowed_skills(agent, dir_user=dir_user)
         matched = next((s for s in skills if s["slug"] == slug), None)
         if not matched:
             return _mcp_text_result(f"未找到或无权访问该运维 Skill: {slug}", is_error=True)
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             tool_name=tool_name,
             action_summary=f"读取运维 Skill: {slug}",
             request_payload=req_json_str,
@@ -557,7 +892,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=row["asset_id"],
                 asset_name=row["asset_name"],
                 protocol=row["protocol"],
@@ -575,6 +910,17 @@ async def execute_mcp_tool(
         finally:
             conn.close()
 
+    # Helper to verify both agent AND matched person asset access
+    def _verify_asset_permission(target_asset: Dict[str, Any], action_text: str) -> Optional[str]:
+        if not agent_can_access_asset(agent, target_asset):
+            return f"拒绝访问：智能体 [{agent['name']}] 无权操作资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
+        if dir_user and not user_can_access_asset(dir_user, target_asset):
+            return (
+                f"人员资产匹配越权拦截：员工 [{dir_user['display_name']} ({dir_user['username']})]"
+                f" 未被授权访问资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
+            )
+        return None
+
     # 5. Execute CLI Command (SSH / WinRM / Telnet)
     if tool_name == "bastion_exec_command":
         asset_id = int(arguments.get("asset_id") or 0)
@@ -587,22 +933,22 @@ async def execute_mcp_tool(
             return _mcp_text_result(f"目标资产 ID={asset_id} 不存在", is_error=True)
         asset, creds = fetched
 
-        if not agent_can_access_asset(agent, asset):
-            msg = f"拒绝访问：智能体无权操作资产 [{asset['name']}]（安全域: {asset['zone']}）"
+        perm_err = _verify_asset_permission(asset, command)
+        if perm_err:
             append_session_event(
                 session_id=session_id,
                 direction="bastion_guardrail",
                 event_type="policy_decision",
                 method_or_tool=tool_name,
                 risk_level="BLOCKED",
-                summary=msg,
-                payload_obj={"asset": asset["name"], "zone": asset["zone"], "command": command},
+                summary=perm_err,
+                payload_obj={"asset": asset["name"], "user": dir_user["username"] if dir_user else None, "command": command},
                 is_blocked=True,
             )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol=asset["protocol"],
@@ -612,11 +958,11 @@ async def execute_mcp_tool(
                 risk_level="BLOCKED",
                 decision="unauthorized",
                 status_code=403,
-                output_excerpt=msg,
+                output_excerpt=perm_err,
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
-            return _mcp_text_result(msg, is_error=True)
+            return _mcp_text_result(perm_err, is_error=True)
 
         if asset["protocol"] not in ("ssh", "winrm", "telnet"):
             return _mcp_text_result(
@@ -626,7 +972,7 @@ async def execute_mcp_tool(
 
         classified_lvl, cls_reason = classify_command(asset["protocol"], command, record_hit=True)
         decision = evaluate_policy(
-            agent_max_level=agent["max_risk_level"],
+            agent_max_level=effective_max_risk,
             require_l3_approval=agent["require_l3_approval"],
             classified_level=classified_lvl,
             reason=cls_reason,
@@ -641,11 +987,10 @@ async def execute_mcp_tool(
             summary=f"[{asset['name']}] 策略判定: {decision.risk_level} — {decision.reason}",
             payload_obj={
                 "asset": asset["name"],
-                "protocol": asset["protocol"],
+                "matched_user": dir_user["username"] if dir_user else None,
                 "command": command,
                 "risk_level": decision.risk_level,
                 "allowed": decision.allowed,
-                "requires_approval": decision.requires_approval,
                 "reason": decision.reason,
             },
             is_blocked=(not decision.allowed),
@@ -656,7 +1001,7 @@ async def execute_mcp_tool(
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
-                    agent_name=agent["name"],
+                    agent_name=actor_label,
                     asset_name=asset["name"],
                     protocol=asset["protocol"],
                     action_text=command,
@@ -665,7 +1010,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol=asset["protocol"],
@@ -686,6 +1031,7 @@ async def execute_mcp_tool(
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
             ticket_id = _create_approval_ticket(
                 session_id=session_id,
+                agent_label=actor_label,
                 agent=agent,
                 asset=asset,
                 action_type="command",
@@ -696,7 +1042,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol=asset["protocol"],
@@ -716,7 +1062,7 @@ async def execute_mcp_tool(
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
                         "risk_level": decision.risk_level,
-                        "message": f"该操作属于 L3 生产变更级指令，已被运维堡垒机挂起并生成人工审批单 #{ticket_id}。请通知运维管理员在堡垒机控制台确认放行后，使用 bastion_get_approval 查询结果。",
+                        "message": f"该操作属于 L3 生产变更级指令，已生成人工审批单 #{ticket_id}。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -739,11 +1085,10 @@ async def execute_mcp_tool(
             payload_obj={"asset": asset["name"], "command": command, "exit_code": res.exit_code, "output": combined[:8000]},
             duration_ms=res.duration_ms,
         )
-
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             asset_id=asset["id"],
             asset_name=asset["name"],
             protocol=asset["protocol"],
@@ -778,22 +1123,22 @@ async def execute_mcp_tool(
         asset, creds = fetched
 
         action_desc = f"{method} {endpoint_path}"
-        if not agent_can_access_asset(agent, asset):
-            msg = f"拒绝访问：智能体无权调用资产 [{asset['name']}]"
+        perm_err = _verify_asset_permission(asset, action_desc)
+        if perm_err:
             append_session_event(
                 session_id=session_id,
                 direction="bastion_guardrail",
                 event_type="policy_decision",
                 method_or_tool=tool_name,
                 risk_level="BLOCKED",
-                summary=msg,
+                summary=perm_err,
                 payload_obj={"asset": asset["name"], "api": action_desc},
                 is_blocked=True,
             )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol=asset["protocol"],
@@ -803,11 +1148,11 @@ async def execute_mcp_tool(
                 risk_level="BLOCKED",
                 decision="unauthorized",
                 status_code=403,
-                output_excerpt=msg,
+                output_excerpt=perm_err,
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
-            return _mcp_text_result(msg, is_error=True)
+            return _mcp_text_result(perm_err, is_error=True)
 
         if asset["protocol"] != "api":
             return _mcp_text_result(
@@ -817,7 +1162,7 @@ async def execute_mcp_tool(
 
         classified_lvl, cls_reason = classify_api_call(method, endpoint_path, record_hit=True)
         decision = evaluate_policy(
-            agent_max_level=agent["max_risk_level"],
+            agent_max_level=effective_max_risk,
             require_l3_approval=agent["require_l3_approval"],
             classified_level=classified_lvl,
             reason=cls_reason,
@@ -839,7 +1184,7 @@ async def execute_mcp_tool(
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
-                    agent_name=agent["name"],
+                    agent_name=actor_label,
                     asset_name=asset["name"],
                     protocol="api",
                     action_text=action_desc,
@@ -848,7 +1193,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol="api",
@@ -874,6 +1219,7 @@ async def execute_mcp_tool(
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
             ticket_id = _create_approval_ticket(
                 session_id=session_id,
+                agent_label=actor_label,
                 agent=agent,
                 asset=asset,
                 action_type="api",
@@ -884,7 +1230,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol="api",
@@ -904,7 +1250,7 @@ async def execute_mcp_tool(
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
                         "risk_level": decision.risk_level,
-                        "message": f"该写操作 API 请求已转入运维堡垒机人工审批队列（审批单 #{ticket_id}），待管理员批准执行后可通过 bastion_get_approval 查询结果。",
+                        "message": f"该写操作 API 请求已转入运维堡垒机人工审批队列（审批单 #{ticket_id}）。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -927,11 +1273,10 @@ async def execute_mcp_tool(
             payload_obj={"asset": asset["name"], "api": action_desc, "status_code": res.exit_code, "output": combined[:8000]},
             duration_ms=res.duration_ms,
         )
-
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             asset_id=asset["id"],
             asset_name=asset["name"],
             protocol="api",
@@ -964,22 +1309,22 @@ async def execute_mcp_tool(
             return _mcp_text_result(f"目标资产 ID={asset_id} 不存在", is_error=True)
         asset, creds = fetched
 
-        if not agent_can_access_asset(agent, asset):
-            msg = f"拒绝访问：智能体无权操作数据库资产 [{asset['name']}]"
+        perm_err = _verify_asset_permission(asset, sql)
+        if perm_err:
             append_session_event(
                 session_id=session_id,
                 direction="bastion_guardrail",
                 event_type="policy_decision",
                 method_or_tool=tool_name,
                 risk_level="BLOCKED",
-                summary=msg,
+                summary=perm_err,
                 payload_obj={"asset": asset["name"], "sql": sql[:500]},
                 is_blocked=True,
             )
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol=asset["protocol"],
@@ -989,11 +1334,11 @@ async def execute_mcp_tool(
                 risk_level="BLOCKED",
                 decision="unauthorized",
                 status_code=403,
-                output_excerpt=msg,
+                output_excerpt=perm_err,
                 client_ip=client_ip,
                 user_agent=user_agent,
             )
-            return _mcp_text_result(msg, is_error=True)
+            return _mcp_text_result(perm_err, is_error=True)
 
         if asset["protocol"] != "sql":
             return _mcp_text_result(
@@ -1003,7 +1348,7 @@ async def execute_mcp_tool(
 
         classified_lvl, cls_reason = classify_sql_query(sql, record_hit=True)
         decision = evaluate_policy(
-            agent_max_level=agent["max_risk_level"],
+            agent_max_level=effective_max_risk,
             require_l3_approval=agent["require_l3_approval"],
             classified_level=classified_lvl,
             reason=cls_reason,
@@ -1026,7 +1371,7 @@ async def execute_mcp_tool(
             if decision.risk_level == "BLOCKED":
                 await asyncio.to_thread(
                     send_feishu_danger_alert,
-                    agent_name=agent["name"],
+                    agent_name=actor_label,
                     asset_name=asset["name"],
                     protocol="sql",
                     action_text=sql,
@@ -1035,7 +1380,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol="sql",
@@ -1063,6 +1408,7 @@ async def execute_mcp_tool(
             combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
             ticket_id = _create_approval_ticket(
                 session_id=session_id,
+                agent_label=actor_label,
                 agent=agent,
                 asset=asset,
                 action_type="sql",
@@ -1073,7 +1419,7 @@ async def execute_mcp_tool(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 asset_id=asset["id"],
                 asset_name=asset["name"],
                 protocol="sql",
@@ -1093,7 +1439,7 @@ async def execute_mcp_tool(
                         "status": "PENDING_APPROVAL",
                         "approval_id": ticket_id,
                         "risk_level": decision.risk_level,
-                        "message": f"该数据库写操作已转入运维堡垒机人工审批队列（审批单 #{ticket_id}），待 DBA / 管理员核验放行后可通过 bastion_get_approval 获取执行结果。",
+                        "message": f"该数据库写操作已转入运维堡垒机人工审批队列（审批单 #{ticket_id}）。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1116,11 +1462,10 @@ async def execute_mcp_tool(
             payload_obj={"asset": asset["name"], "engine": engine_label, "sql": sql, "output": combined[:8000]},
             duration_ms=res.duration_ms,
         )
-
         record_audit_log(
             session_id=session_id,
             agent_id=agent["id"],
-            agent_name=agent["name"],
+            agent_name=actor_label,
             asset_id=asset["id"],
             asset_name=asset["name"],
             protocol="sql",
@@ -1149,8 +1494,9 @@ async def handle_jsonrpc_message(
     session_id: str = "",
     client_ip: str = "",
     user_agent: str = "",
+    header_user_hint: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Process a single MCP JSON-RPC 2.0 request/notification with full bidirectional frame recording."""
+    """Process a single MCP JSON-RPC 2.0 request/notification with user-scoped tool filtering & recording."""
     t0 = time.perf_counter()
     req_id = msg.get("id")
     method = msg.get("method", "")
@@ -1159,7 +1505,6 @@ async def handle_jsonrpc_message(
     is_tool_call = method == "tools/call"
     tool_label = f"tools/call ({params.get('name', '')})" if is_tool_call else method
 
-    # Record inbound Agent -> Bastion JSON-RPC frame (including notifications)
     append_session_event(
         session_id=session_id,
         direction="agent_to_bastion",
@@ -1171,9 +1516,11 @@ async def handle_jsonrpc_message(
         is_tool_call=is_tool_call,
     )
 
-    # JSON-RPC Notifications have no id and expect no response object
     if req_id is None:
         return None
+
+    dir_user, _ = _resolve_active_person(agent, session_id, header_user_hint)
+    actor_label = _actor_audit_label(agent, dir_user)
 
     resp_obj: Dict[str, Any]
     try:
@@ -1188,7 +1535,7 @@ async def handle_jsonrpc_message(
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
-                agent_name=agent["name"],
+                agent_name=actor_label,
                 tool_name="mcp_initialize",
                 action_summary=f"MCP 协议握手成功 (客户端: {c_name or 'MCP-Client'}, 协议: {negotiated})",
                 request_payload=json.dumps(_sanitize_json_obj(params), ensure_ascii=False),
@@ -1213,9 +1560,7 @@ async def handle_jsonrpc_message(
                     "version": APP_VERSION,
                 },
                 "instructions": (
-                    "您已接入 AI 运维堡垒机（AI Ops Bastion）。请先使用 bastion_list_assets 查看授权资产，"
-                    "并参考 bastion_list_skills / bastion_get_skill 中的标准运维 SOP 执行只读诊断；"
-                    "所有交互报文均已纳入堡垒机实时审计与会话回放。"
+                    "您已接入 AI 运维堡垒机（AI Ops Bastion）。平台支持基于 AD / 飞书企业人员身份匹配授权访问的 MCP 工具与设备资产。"
                 ),
             }
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -1224,7 +1569,14 @@ async def handle_jsonrpc_message(
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         elif method == "tools/list":
-            resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}
+            # Dynamically filter tools according to the matched user's allowed_mcp_tools!
+            if dir_user:
+                filtered_tools = [t for t in MCP_TOOLS_SCHEMA if user_can_use_mcp_tool(dir_user, t["name"])]
+            elif agent.get("require_user_match") or header_user_hint:
+                filtered_tools = [t for t in MCP_TOOLS_SCHEMA if t["name"] in ("bastion_authenticate_user", "bastion_verify_mfa")]
+            else:
+                filtered_tools = MCP_TOOLS_SCHEMA
+            resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": filtered_tools}}
 
         elif method == "tools/call":
             t_name = params.get("name", "")
@@ -1236,53 +1588,42 @@ async def handle_jsonrpc_message(
                 session_id=session_id,
                 client_ip=client_ip,
                 user_agent=user_agent,
+                header_user_hint=header_user_hint,
             )
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
 
         elif method == "prompts/list":
-            skills = _agent_allowed_skills(agent)
+            skills = _agent_allowed_skills(agent, dir_user=dir_user)
             prompts = [
-                {
-                    "name": s["slug"],
-                    "description": f"[{s['category'].upper()}] {s['title']} — {s['description']}",
-                }
+                {"name": s["slug"], "description": f"[{s['category'].upper()}] {s['title']} — {s['description']}"}
                 for s in skills
             ]
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": prompts}}
 
         elif method == "prompts/get":
             p_name = params.get("name", "")
-            skills = _agent_allowed_skills(agent)
+            skills = _agent_allowed_skills(agent, dir_user=dir_user)
             matched = next((s for s in skills if s["slug"] == p_name), None)
             if not matched:
-                resp_obj = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": f"未找到运维 Skill Prompt: {p_name}"},
-                }
+                resp_obj = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"未找到运维 Skill Prompt: {p_name}"}}
             else:
                 resp_obj = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "description": matched["title"],
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": {"type": "text", "text": matched["content"]},
-                            }
-                        ],
+                        "messages": [{"role": "user", "content": {"type": "text", "text": matched["content"]}}],
                     },
                 }
 
         elif method == "resources/list":
-            skills = _agent_allowed_skills(agent)
+            skills = _agent_allowed_skills(agent, dir_user=dir_user)
             resources = [
                 {
                     "uri": "bastion://assets/authorized",
                     "name": "授权设备与数据库资产清单",
                     "mimeType": "application/json",
-                    "description": "当前智能体可操作的受控设备、数据库与云平台列表",
+                    "description": "当前人员与智能体匹配授权可操作的设备与数据库列表",
                 }
             ]
             for s in skills:
@@ -1306,6 +1647,7 @@ async def handle_jsonrpc_message(
                     session_id=session_id,
                     client_ip=client_ip,
                     user_agent=user_agent,
+                    header_user_hint=header_user_hint,
                 )
                 text_val = res["content"][0]["text"]
                 resp_obj = {
@@ -1315,7 +1657,7 @@ async def handle_jsonrpc_message(
                 }
             elif uri.startswith("bastion://skills/"):
                 slug = uri.replace("bastion://skills/", "", 1)
-                skills = _agent_allowed_skills(agent)
+                skills = _agent_allowed_skills(agent, dir_user=dir_user)
                 matched = next((s for s in skills if s["slug"] == slug), None)
                 if matched:
                     resp_obj = {
@@ -1324,29 +1666,13 @@ async def handle_jsonrpc_message(
                         "result": {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": matched["content"]}]},
                     }
                 else:
-                    resp_obj = {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32602, "message": f"未知的 Skill URI: {uri}"},
-                    }
+                    resp_obj = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"未知的 Skill URI: {uri}"}}
             else:
-                resp_obj = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": f"未知的 Resource URI: {uri}"},
-                }
+                resp_obj = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"未知的 Resource URI: {uri}"}}
         else:
-            resp_obj = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"不支持的 MCP 方法: {method}"},
-            }
+            resp_obj = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"不支持的 MCP 方法: {method}"}}
     except Exception as exc:
-        resp_obj = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32603, "message": f"堡垒机内部处理异常: {exc}"},
-        }
+        resp_obj = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"堡垒机内部处理异常: {exc}"}}
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     is_err = "error" in resp_obj or bool((resp_obj.get("result") or {}).get("isError"))
@@ -1365,10 +1691,11 @@ async def handle_jsonrpc_message(
 
 @mcp_router.post("/mcp")
 async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(extract_agent_from_request)):
-    """MCP Streamable HTTP JSON-RPC 2.0 endpoint with Mcp-Session-Id tracking."""
+    """MCP Streamable HTTP JSON-RPC 2.0 endpoint with Mcp-Session-Id & X-Bastion-User tracking."""
     client_ip = request.client.host if request.client else ""
     user_agent = request.headers.get("User-Agent", "")
     header_sid = request.headers.get("Mcp-Session-Id", "").strip()
+    user_hint = _extract_user_hint_from_request(request)
 
     try:
         body = await request.json()
@@ -1402,8 +1729,7 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
             summary=f"智能体 [{agent['name']}] 建立 Streamable HTTP MCP 会话",
             payload_obj={
                 "agent": agent["name"],
-                "max_risk_level": agent["max_risk_level"],
-                "allowed_zones": agent["allowed_zones"],
+                "user_hint": user_hint or None,
                 "client_ip": client_ip,
                 "user_agent": user_agent,
             },
@@ -1416,7 +1742,7 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
         for item in body:
             if isinstance(item, dict):
                 r = await handle_jsonrpc_message(
-                    item, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent
+                    item, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
                 )
                 if r is not None:
                     responses.append(r)
@@ -1426,7 +1752,7 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
 
     if isinstance(body, dict):
         resp = await handle_jsonrpc_message(
-            body, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent
+            body, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
         )
         if resp is None:
             return Response(status_code=202, headers=resp_headers)
@@ -1440,11 +1766,12 @@ async def mcp_streamable_http(request: Request, agent: Dict[str, Any] = Depends(
 
 @mcp_router.get("/mcp/sse")
 async def mcp_sse_connect(request: Request, agent: Dict[str, Any] = Depends(extract_agent_from_request)):
-    """MCP HTTP+SSE transport stream endpoint with full lifecycle recording."""
+    """MCP HTTP+SSE transport stream endpoint."""
     session_id = f"sse_{uuid.uuid4().hex[:18]}"
     queue: asyncio.Queue = asyncio.Queue()
     client_ip = request.client.host if request.client else ""
     user_agent = request.headers.get("User-Agent", "")
+    user_hint = _extract_user_hint_from_request(request)
 
     ensure_mcp_session(
         session_id=session_id,
@@ -1455,6 +1782,9 @@ async def mcp_sse_connect(request: Request, agent: Dict[str, Any] = Depends(extr
         user_agent=user_agent,
         force_new=True,
     )
+    if user_hint:
+        _resolve_active_person(agent, session_id, user_hint)
+
     append_session_event(
         session_id=session_id,
         direction="agent_to_bastion",
@@ -1462,13 +1792,7 @@ async def mcp_sse_connect(request: Request, agent: Dict[str, Any] = Depends(extr
         method_or_tool="GET /mcp/sse",
         risk_level="INFO",
         summary=f"智能体 [{agent['name']}] 建立 SSE 实时长连接通道",
-        payload_obj={
-            "agent": agent["name"],
-            "max_risk_level": agent["max_risk_level"],
-            "allowed_zones": agent["allowed_zones"],
-            "client_ip": client_ip,
-            "user_agent": user_agent,
-        },
+        payload_obj={"agent": agent["name"], "user_hint": user_hint or None, "client_ip": client_ip},
     )
     record_audit_log(
         session_id=session_id,
@@ -1485,11 +1809,13 @@ async def mcp_sse_connect(request: Request, agent: Dict[str, Any] = Depends(extr
     )
 
     q_token = request.query_params.get("token", "").strip()
-    SSE_SESSIONS[session_id] = {"queue": queue, "agent": agent, "token": q_token}
+    SSE_SESSIONS[session_id] = {"queue": queue, "agent": agent, "token": q_token, "user_hint": user_hint}
 
     endpoint_url = f"/mcp/messages?session_id={session_id}"
     if q_token:
         endpoint_url += f"&token={q_token}"
+    if user_hint:
+        endpoint_url += f"&user={user_hint}"
 
     async def event_generator():
         try:
@@ -1545,10 +1871,11 @@ async def mcp_sse_messages(request: Request):
 
     client_ip = request.client.host if request.client else ""
     user_agent = request.headers.get("User-Agent", "")
+    user_hint = _extract_user_hint_from_request(request) or session.get("user_hint", "")
     body = await request.json()
     if isinstance(body, dict):
         resp = await handle_jsonrpc_message(
-            body, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent
+            body, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
         )
         if resp is not None:
             await session["queue"].put(resp)
@@ -1556,7 +1883,7 @@ async def mcp_sse_messages(request: Request):
         for item in body:
             if isinstance(item, dict):
                 resp = await handle_jsonrpc_message(
-                    item, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent
+                    item, agent, session_id=session_id, client_ip=client_ip, user_agent=user_agent, header_user_hint=user_hint
                 )
                 if resp is not None:
                     await session["queue"].put(resp)

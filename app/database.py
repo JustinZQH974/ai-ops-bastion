@@ -344,6 +344,28 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS directory_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                department TEXT NOT NULL DEFAULT '',
+                identity_source TEXT NOT NULL DEFAULT 'ad',
+                external_id TEXT NOT NULL DEFAULT '',
+                feishu_open_id TEXT NOT NULL DEFAULT '',
+                verify_mode TEXT NOT NULL DEFAULT 'none',
+                max_risk_level TEXT NOT NULL DEFAULT 'L1',
+                allowed_mcp_tools TEXT NOT NULL DEFAULT '["*"]',
+                allowed_zones TEXT NOT NULL DEFAULT '[]',
+                allowed_asset_ids TEXT NOT NULL DEFAULT '[]',
+                allowed_skill_categories TEXT NOT NULL DEFAULT '["*"]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_active_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(username, identity_source)
+            );
             """
         )
 
@@ -352,9 +374,20 @@ def init_db() -> None:
         for col_name, col_def in [
             ("mfa_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
             ("mfa_recipient", "TEXT NOT NULL DEFAULT ''"),
+            ("bound_user_id", "INTEGER DEFAULT NULL"),
+            ("require_user_match", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col_name not in agent_cols:
                 conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_def}")
+
+        sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mcp_sessions)").fetchall()}
+        for col_name, col_def in [
+            ("matched_user_id", "INTEGER DEFAULT NULL"),
+            ("matched_username", "TEXT NOT NULL DEFAULT ''"),
+            ("user_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ]:
+            if col_name not in sess_cols:
+                conn.execute(f"ALTER TABLE mcp_sessions ADD COLUMN {col_name} {col_def}")
 
         # Idempotent schema migrations for existing v0.1.0 / v0.2.0 SQLite DBs BEFORE creating index on new columns
         audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
@@ -424,6 +457,7 @@ def serialize_agent(row: sqlite3.Row) -> Dict[str, Any]:
             d[json_field] = ["*"]
     d["enabled"] = bool(d.get("enabled"))
     d["require_l3_approval"] = bool(d.get("require_l3_approval"))
+    d["require_user_match"] = bool(d.get("require_user_match"))
     return d
 
 
