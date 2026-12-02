@@ -87,7 +87,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.3.0"
+        assert h.json()["version"] == "0.4.0"
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -223,3 +223,134 @@ def test_mcp_session_recording_replay_and_audit_export():
         assert csv_resp.status_code == 200
         assert "SessionID" in csv_resp.text
         assert mcp_sid in csv_resp.text
+
+
+def test_multi_source_iam_local_ad_feishu_and_rbac():
+    from urllib.parse import parse_qs, urlparse
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        assert admin_login.status_code == 200
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Prevent locking out sole admin
+        me = client.get("/api/auth/me", headers=admin_hdr).json()
+        lockout_try = client.put(f"/api/iam/users/{me['id']}", headers=admin_hdr, json={"enabled": False})
+        assert lockout_try.status_code == 400
+
+        # 2. Local user creation & Auditor RBAC enforcement
+        aud_create = client.post(
+            "/api/iam/users",
+            headers=admin_hdr,
+            json={
+                "username": "sec_auditor",
+                "display_name": "安全审计员",
+                "password": "AuditorPass99!",
+                "role": "auditor",
+            },
+        )
+        assert aud_create.status_code == 201
+
+        aud_login = client.post(
+            "/api/auth/login",
+            json={"username": "sec_auditor", "password": "AuditorPass99!", "auth_source": "local"},
+        )
+        assert aud_login.status_code == 200
+        aud_hdr = {"Authorization": f"Bearer {aud_login.json()['access_token']}"}
+
+        # Auditor can read sessions & audits, but CANNOT create assets or manage IAM
+        assert client.get("/api/mcp-sessions", headers=aud_hdr).status_code == 200
+        assert client.get("/api/iam/users", headers=aud_hdr).status_code == 403
+        assert client.post(
+            "/api/assets",
+            headers=aud_hdr,
+            json={"name": "unauth-asset", "protocol": "ssh", "host": "198.51.100.99", "port": 22},
+        ).status_code == 403
+
+        # 3. Active Directory Search+Bind Login & Admin Group Promotion
+        client.put(
+            "/api/iam/providers/ad",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "server_url": "ldap://ad.example.com:389",
+                    "auth_mode": "search_bind",
+                    "bind_dn": "CN=svc_ldap,CN=Users,DC=example,DC=com",
+                    "base_dn": "DC=example,DC=com",
+                    "admin_group_dn": "CN=BastionAdmins,OU=Groups,DC=example,DC=com",
+                    "default_role": "operator",
+                },
+                "secrets": {"bind_password": "SvcBindSecretPassword"},
+            },
+        )
+
+        mock_entry = MagicMock()
+        mock_entry.entry_dn = "CN=Wang Wei,OU=IT,DC=example,DC=com"
+        mock_entry.displayName = "王伟 (AD域控)"
+        mock_entry.mail = "wangwei@example.com"
+        mock_entry.memberOf = ["CN=BastionAdmins,OU=Groups,DC=example,DC=com"]
+
+        mock_svc_conn = MagicMock()
+        mock_svc_conn.entries = [mock_entry]
+        mock_user_conn = MagicMock()
+
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", side_effect=[mock_svc_conn, mock_user_conn]
+        ):
+            ad_login = client.post(
+                "/api/auth/login",
+                json={"username": "CORP\\wangwei", "password": "DomainPass123!", "auth_source": "ad"},
+            )
+            assert ad_login.status_code == 200
+            ad_data = ad_login.json()
+            assert ad_data["auth_source"] == "ad"
+            assert ad_data["role"] == "admin"  # Promoted via AD admin_group_dn
+
+        # 4. Feishu OAuth2 SSO Flow + Tenant Whitelist Verification
+        client.put(
+            "/api/iam/providers/feishu",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "app_id": "cli_test_app_12345",
+                    "allowed_tenant_key": "tenant_corp_001",
+                    "default_role": "operator",
+                },
+                "secrets": {"app_secret": "feishu_secret_xyz"},
+            },
+        )
+
+        url_res = client.get("/api/auth/feishu/authorize-url")
+        assert url_res.status_code == 200
+        parsed_qs = parse_qs(urlparse(url_res.json()["authorize_url"]).query)
+        valid_state = parsed_qs["state"][0]
+
+        mock_http_client = MagicMock()
+        mock_http_client.__enter__.return_value = mock_http_client
+        mock_http_client.post.side_effect = [
+            MagicMock(json=lambda: {"code": 0, "app_access_token": "aat_mock_1"}),
+            MagicMock(json=lambda: {"code": 0, "data": {"access_token": "uat_mock_1"}}),
+        ]
+        mock_http_client.get.return_value = MagicMock(
+            json=lambda: {
+                "code": 0,
+                "data": {
+                    "open_id": "ou_feishu_88889999",
+                    "name": "李明 (飞书)",
+                    "email": "liming@example.com",
+                    "tenant_key": "tenant_corp_001",
+                },
+            }
+        )
+
+        with patch("app.iam.httpx.Client", return_value=mock_http_client):
+            cb_res = client.get(f"/api/auth/feishu/callback?code=mock_code_abc&state={valid_state}")
+            assert cb_res.status_code == 200
+            assert "localStorage.setItem" in cb_res.text
+
+        # Verify all 4 users (admin, sec_auditor, wangwei[ad], liming[feishu]) are tracked in IAM
+        all_users = client.get("/api/iam/users", headers=admin_hdr).json()
+        sources = {u["auth_source"] for u in all_users}
+        assert sources == {"local", "ad", "feishu"}

@@ -1,50 +1,79 @@
-"""Admin JWT authentication and MCP Agent Token extraction with unauthorized attempt auditing."""
+"""Console RBAC JWT authentication (Local / AD / Feishu) and MCP Agent Token extraction."""
 
-import hmac
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 import jwt
 from fastapi import HTTPException, Request, status
-from app.config import ADMIN_PASSWORD, ADMIN_USERNAME, JWT_EXPIRE_HOURS, get_jwt_secret
+from app.config import JWT_EXPIRE_HOURS, get_jwt_secret
 from app.database import (
     append_session_event,
     authenticate_agent_token,
     ensure_mcp_session,
+    get_conn,
     record_audit_log,
 )
 
 
-def verify_admin_credentials(username: str, password: str) -> bool:
-    user_ok = hmac.compare_digest(username.encode("utf-8"), ADMIN_USERNAME.encode("utf-8"))
-    pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
-    return user_ok and pass_ok
-
-
-def create_admin_jwt(username: str) -> str:
+def create_user_jwt(user: Dict[str, Any]) -> str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": username,
-        "role": "admin",
+        "uid": user["id"],
+        "sub": user["username"],
+        "name": user.get("display_name") or user["username"],
+        "auth_source": user.get("auth_source") or "local",
+        "role": user.get("role") or "operator",
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=JWT_EXPIRE_HOURS)).timestamp()),
     }
     return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
 
 
-def require_admin(request: Request) -> Dict[str, Any]:
+def _decode_and_check_active_user(request: Request) -> Dict[str, Any]:
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或缺少管理员认证令牌")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或缺少控制台认证令牌")
     token = auth_header[7:].strip()
     try:
         decoded = jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
-        if decoded.get("role") != "admin":
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无管理员权限")
-        return decoded
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录会话已过期，请重新登录")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的认证令牌")
+
+    uid = decoded.get("uid")
+    if uid is not None:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT id, username, display_name, email, auth_source, role, enabled FROM users WHERE id = ?", (uid,)).fetchone()
+            if not row or not row["enabled"]:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="当前用户账号已被禁用或移除")
+            decoded["role"] = row["role"]
+            decoded["name"] = row["display_name"] or row["username"]
+            decoded["auth_source"] = row["auth_source"]
+        finally:
+            conn.close()
+    return decoded
+
+
+def require_viewer(request: Request) -> Dict[str, Any]:
+    """Allow any authenticated active user (admin, operator, auditor)."""
+    return _decode_and_check_active_user(request)
+
+
+def require_operator(request: Request) -> Dict[str, Any]:
+    """Allow admin and operator roles (reject read-only auditor)."""
+    user = _decode_and_check_active_user(request)
+    if user.get("role") not in ("admin", "operator"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="权限不足：当前审计员角色仅具备只读查看权限")
+    return user
+
+
+def require_admin(request: Request) -> Dict[str, Any]:
+    """Allow only admin role."""
+    user = _decode_and_check_active_user(request)
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="权限不足：该操作需要系统管理员 (admin) 权限")
+    return user
 
 
 def extract_agent_from_request(request: Request) -> Dict[str, Any]:

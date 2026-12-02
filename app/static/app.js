@@ -1,8 +1,11 @@
-/* Frontend Control Plane & Interactive MCP Session Replay Player for AI Ops Bastion v0.3.0 */
+/* Frontend Control Plane, Multi-Source IAM & MCP Session Replay Player for AI Ops Bastion v0.4.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
+let currentAuthSource = "local";
+let currentUser = null;
 let cachedAssets = [];
 let cachedSkills = [];
+let cachedUsers = [];
 
 // Replay Player State
 let replayState = {
@@ -71,6 +74,31 @@ function logout() {
 
 document.getElementById("logout-btn").addEventListener("click", logout);
 
+window.switchAuthSource = function (source) {
+  currentAuthSource = source;
+  document.getElementById("tab-auth-local").classList.toggle("active", source === "local");
+  document.getElementById("tab-auth-ad").classList.toggle("active", source === "ad");
+  document.getElementById("login-user-label").textContent =
+    source === "ad" ? "AD 域账号 (sAMAccountName / UPN)" : "本地用户名";
+  document.getElementById("login-pass-label").textContent =
+    source === "ad" ? "AD 域控密码" : "登录密码";
+  document.getElementById("login-submit-btn").textContent =
+    source === "ad" ? "使用 AD 域账号登录" : "使用本地账号登录";
+  document.getElementById("login-error").classList.add("hidden");
+};
+
+window.loginWithFeishu = async function () {
+  const errEl = document.getElementById("login-error");
+  errEl.classList.add("hidden");
+  try {
+    const res = await apiFetch("/api/auth/feishu/authorize-url");
+    window.location.href = res.authorize_url;
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+};
+
 document.getElementById("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = document.getElementById("login-error");
@@ -80,7 +108,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     const password = document.getElementById("login-pass").value;
     const res = await apiFetch("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, auth_source: currentAuthSource }),
     });
     authToken = res.access_token;
     localStorage.setItem("bastion_jwt", authToken);
@@ -106,6 +134,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     if (tab === "approvals") loadApprovals();
     if (tab === "replays") loadSessions();
     if (tab === "audits") loadAudits();
+    if (tab === "iam") loadIamCenter();
   });
 });
 
@@ -115,8 +144,20 @@ function riskPill(level) {
 }
 
 async function enterApp() {
+  try {
+    currentUser = await apiFetch("/api/auth/me");
+  } catch (_e) {
+    return;
+  }
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("app-view").classList.remove("hidden");
+
+  document.getElementById("cu-name").textContent = currentUser.display_name || currentUser.username;
+  document.getElementById("cu-role").textContent = currentUser.role;
+  document.getElementById("cu-source").textContent = String(currentUser.auth_source || "local").toUpperCase();
+  document.getElementById("cu-pwd-link").classList.toggle("hidden", currentUser.auth_source !== "local");
+  document.getElementById("nav-iam-item").classList.toggle("hidden", currentUser.role !== "admin");
+
   await loadOverview();
 }
 
@@ -1151,6 +1192,298 @@ window.exportAuditsCsv = async function () {
     a.download = `bastion_mcp_audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- IAM Users & AD / Feishu Auth Providers -------------------- */
+window.openChangePasswordModal = function () {
+  openModal(
+    "修改当前本地账号密码",
+    `
+    <div class="form-group"><label>当前原密码</label><input type="password" id="cp-old" /></div>
+    <div class="form-group"><label>新密码（不少于 6 位）</label><input type="password" id="cp-new" /></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitChangePassword()">确认修改</button>
+    </div>
+    `
+  );
+};
+
+window.submitChangePassword = async function () {
+  try {
+    await apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({
+        old_password: document.getElementById("cp-old").value,
+        new_password: document.getElementById("cp-new").value,
+      }),
+    });
+    closeModal();
+    showToast("密码已修改成功");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+async function loadIamCenter() {
+  try {
+    const [users, prov] = await Promise.all([apiFetch("/api/iam/users"), apiFetch("/api/iam/providers")]);
+    cachedUsers = users;
+
+    const tbody = document.getElementById("iam-users-tbody");
+    tbody.innerHTML = users
+      .map(
+        (u) => `<tr>
+          <td class="mono">#${u.id}</td>
+          <td><code>${escapeHtml(u.username)}</code></td>
+          <td><strong>${escapeHtml(u.display_name || "-")}</strong></td>
+          <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(u.email || "-")}</td>
+          <td><span class="pill pill-proto">${escapeHtml(u.auth_source)}</span></td>
+          <td>${riskPill(u.role === "admin" ? "L3" : u.role === "operator" ? "L1" : "L2")} <code>${escapeHtml(u.role)}</code></td>
+          <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
+          <td class="mono" style="font-size:12px;">${escapeHtml(u.last_login_at || "从未登录")}</td>
+          <td>
+            <button class="btn btn-secondary btn-sm" onclick="openEditUserModal(${u.id})">编辑/赋权</button>
+            <button class="btn btn-danger btn-sm" onclick="removeIamUser(${u.id})">删除</button>
+          </td>
+        </tr>`
+      )
+      .join("");
+
+    // Populate AD form
+    const ad = prov.ad || {};
+    const adCfg = ad.config || {};
+    document.getElementById("ad-enabled").checked = !!ad.enabled;
+    document.getElementById("ad-server").value = adCfg.server_url || "";
+    document.getElementById("ad-mode").value = adCfg.auth_mode || "search_bind";
+    document.getElementById("ad-basedn").value = adCfg.base_dn || "";
+    document.getElementById("ad-domain-hint").value =
+      adCfg.auth_mode === "ntlm_direct" ? adCfg.ntlm_domain || "" : adCfg.upn_suffix || "";
+    document.getElementById("ad-binddn").value = adCfg.bind_dn || "";
+    document.getElementById("ad-bindpw").value = "";
+    document.getElementById("ad-secret-hint").textContent = ad.secret_summary?.has_bind_password ? "(已加密配置)" : "";
+    document.getElementById("ad-filter").value =
+      adCfg.user_filter || "(|(sAMAccountName={username})(userPrincipalName={username}))";
+    document.getElementById("ad-admingroup").value = adCfg.admin_group_dn || "";
+    document.getElementById("ad-default-role").value = adCfg.default_role || "operator";
+
+    // Populate Feishu form
+    const fs = prov.feishu || {};
+    const fsCfg = fs.config || {};
+    document.getElementById("fs-enabled").checked = !!fs.enabled;
+    document.getElementById("fs-callback-preview").value =
+      fsCfg.redirect_uri || `${window.location.origin}/api/auth/feishu/callback`;
+    document.getElementById("fs-appid").value = fsCfg.app_id || "";
+    document.getElementById("fs-secret").value = "";
+    document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
+    document.getElementById("fs-tenant").value = fsCfg.allowed_tenant_key || "";
+    document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
+    document.getElementById("fs-default-role").value = fsCfg.default_role || "operator";
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function collectAdForm() {
+  const mode = document.getElementById("ad-mode").value;
+  const hint = document.getElementById("ad-domain-hint").value.trim();
+  const serverUrl = document.getElementById("ad-server").value.trim();
+  return {
+    enabled: document.getElementById("ad-enabled").checked,
+    config: {
+      server_url: serverUrl,
+      use_ssl: serverUrl.toLowerCase().startsWith("ldaps://"),
+      auth_mode: mode,
+      base_dn: document.getElementById("ad-basedn").value.trim(),
+      upn_suffix: mode === "upn_direct" ? hint : "@example.com",
+      ntlm_domain: mode === "ntlm_direct" ? hint : "",
+      bind_dn: document.getElementById("ad-binddn").value.trim(),
+      user_filter: document.getElementById("ad-filter").value.trim(),
+      admin_group_dn: document.getElementById("ad-admingroup").value.trim(),
+      default_role: document.getElementById("ad-default-role").value,
+    },
+    bindPassword: document.getElementById("ad-bindpw").value,
+  };
+}
+
+window.testAdSettings = async function () {
+  const f = collectAdForm();
+  showToast("正在连接 AD 域控服务器...");
+  try {
+    const res = await apiFetch("/api/iam/providers/ad/test", {
+      method: "POST",
+      body: JSON.stringify({ config: f.config, bind_password: f.bindPassword || null }),
+    });
+    openModal(
+      "Active Directory 域控连通性测试结果",
+      `<p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">连接成功</span>' : '<span class="pill pill-blocked">连接失败</span>'} &nbsp; 耗时：<code>${res.duration_ms}ms</code></p>
+       <pre class="code-block">${escapeHtml(res.message)}</pre>`
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveAdSettings = async function () {
+  const f = collectAdForm();
+  try {
+    await apiFetch("/api/iam/providers/ad", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: f.enabled,
+        config: f.config,
+        secrets: f.bindPassword ? { bind_password: f.bindPassword } : {},
+      }),
+    });
+    showToast("Active Directory 认证配置已加密保存");
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveFeishuSettings = async function () {
+  const secretVal = document.getElementById("fs-secret").value;
+  try {
+    await apiFetch("/api/iam/providers/feishu", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: document.getElementById("fs-enabled").checked,
+        config: {
+          app_id: document.getElementById("fs-appid").value.trim(),
+          allowed_tenant_key: document.getElementById("fs-tenant").value.trim(),
+          feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
+          default_role: document.getElementById("fs-default-role").value,
+        },
+        secrets: secretVal ? { app_secret: secretVal } : {},
+      }),
+    });
+    showToast("飞书 SSO 配置已加密保存");
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openCreateUserModal = function () {
+  openModal(
+    "新建自建本地用户",
+    `
+    <div class="form-row">
+      <div class="form-group"><label>登录用户名</label><input type="text" id="u-name" placeholder="如 ops_wang" /></div>
+      <div class="form-group"><label>显示姓名</label><input type="text" id="u-disp" placeholder="如 王工 (网络运维)" /></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>邮箱（可选）</label><input type="text" id="u-mail" /></div>
+      <div class="form-group">
+        <label>控制台权限角色</label>
+        <select id="u-role">
+          <option value="operator">operator — 运维与L3审批工程师</option>
+          <option value="auditor">auditor — 只读安全审计员</option>
+          <option value="admin">admin — 系统超级管理员</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>初始登录密码（不少于 6 位）</label><input type="password" id="u-pass" /></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitCreateUser()">创建用户</button>
+    </div>
+    `
+  );
+};
+
+window.submitCreateUser = async function () {
+  try {
+    await apiFetch("/api/iam/users", {
+      method: "POST",
+      body: JSON.stringify({
+        username: document.getElementById("u-name").value.trim(),
+        display_name: document.getElementById("u-disp").value.trim(),
+        email: document.getElementById("u-mail").value.trim(),
+        role: document.getElementById("u-role").value,
+        password: document.getElementById("u-pass").value,
+        enabled: true,
+      }),
+    });
+    closeModal();
+    showToast("自建本地用户已创建");
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openEditUserModal = function (id) {
+  const u = cachedUsers.find((x) => x.id === id);
+  if (!u) return;
+  openModal(
+    `编辑用户权限: ${u.username} (${u.auth_source.toUpperCase()})`,
+    `
+    <div class="form-row">
+      <div class="form-group"><label>显示姓名</label><input type="text" id="eu-disp" value="${escapeHtml(u.display_name)}" /></div>
+      <div class="form-group"><label>邮箱</label><input type="text" id="eu-mail" value="${escapeHtml(u.email)}" /></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>控制台角色</label>
+        <select id="eu-role">
+          <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin — 系统超级管理员</option>
+          <option value="operator" ${u.role === "operator" ? "selected" : ""}>operator — 运维与L3审批工程师</option>
+          <option value="auditor" ${u.role === "auditor" ? "selected" : ""}>auditor — 只读安全审计员</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>账号状态</label>
+        <select id="eu-enabled">
+          <option value="true" ${u.enabled ? "selected" : ""}>启用 (允许登录)</option>
+          <option value="false" ${!u.enabled ? "selected" : ""}>禁用 (立即吊销会话)</option>
+        </select>
+      </div>
+    </div>
+    ${
+      u.auth_source === "local"
+        ? `<div class="form-group"><label>重置本地密码（留空则不修改密码）</label><input type="password" id="eu-pass" placeholder="留空保持不变" /></div>`
+        : ""
+    }
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitEditUser(${u.id}, '${escapeHtml(u.auth_source)}')">保存变更</button>
+    </div>
+    `
+  );
+};
+
+window.submitEditUser = async function (id, source) {
+  const body = {
+    display_name: document.getElementById("eu-disp").value.trim(),
+    email: document.getElementById("eu-mail").value.trim(),
+    role: document.getElementById("eu-role").value,
+    enabled: document.getElementById("eu-enabled").value === "true",
+  };
+  if (source === "local") {
+    const pw = document.getElementById("eu-pass").value;
+    if (pw) body.password = pw;
+  }
+  try {
+    await apiFetch(`/api/iam/users/${id}`, { method: "PUT", body: JSON.stringify(body) });
+    closeModal();
+    showToast("用户设置已更新");
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.removeIamUser = async function (id) {
+  if (!confirm(`确定删除用户 #${id} 吗？`)) return;
+  try {
+    await apiFetch(`/api/iam/users/${id}`, { method: "DELETE" });
+    showToast("用户已删除");
+    loadIamCenter();
   } catch (err) {
     showToast(err.message);
   }

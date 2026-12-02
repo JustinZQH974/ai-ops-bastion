@@ -1,19 +1,20 @@
-"""Main FastAPI application for AI Ops Bastion — Admin Control Plane + MCP Gateway."""
+"""Main FastAPI application for AI Ops Bastion — Multi-Auth IAM + Control Plane + MCP Gateway."""
 
 import asyncio
 import csv
+import html
 import io
 import json
 import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.auth import create_admin_jwt, require_admin, verify_admin_credentials
+from app.auth import create_user_jwt, require_admin, require_operator, require_viewer
 from app.config import APP_DESCRIPTION, APP_NAME, APP_TAG, APP_VERSION
 from app.connectors import CONNECTORS, get_connector
 from app.crypto import decrypt_credentials, encrypt_credentials
@@ -29,6 +30,20 @@ from app.database import (
     serialize_asset,
     utc_now_iso,
 )
+from app.iam import (
+    VALID_ROLES,
+    authenticate_ad_user,
+    authenticate_feishu_callback,
+    authenticate_local_user,
+    build_feishu_authorize_url,
+    ensure_default_admin_and_providers,
+    get_provider_settings,
+    hash_user_password,
+    serialize_user,
+    test_ad_connection,
+    update_provider_settings,
+    verify_user_password,
+)
 from app.mcp_gateway import mcp_router
 from app.policy import classify_api_call, classify_command, redact_sensitive_output
 
@@ -36,6 +51,7 @@ from app.policy import classify_api_call, classify_command, redact_sensitive_out
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    ensure_default_admin_and_providers()
     yield
 
 
@@ -54,12 +70,46 @@ app.include_router(mcp_router)
 class LoginRequest(BaseModel):
     username: str
     password: str
+    auth_source: str = Field(default="local", pattern="^(local|ad)$")
+
+
+class PasswordChangeRequest(BaseModel):
+    old_password: str
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class LocalUserCreateRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    display_name: str = ""
+    email: str = ""
+    password: str = Field(..., min_length=6, max_length=128)
+    role: str = Field(default="operator", pattern="^(admin|operator|auditor)$")
+    enabled: bool = True
+
+
+class UserUpdateRequest(BaseModel):
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+    password: Optional[str] = None
+    role: Optional[str] = Field(default=None, pattern="^(admin|operator|auditor)$")
+    enabled: Optional[bool] = None
+
+
+class ProviderUpdateRequest(BaseModel):
+    enabled: bool = False
+    config: Dict[str, Any] = Field(default_factory=dict)
+    secrets: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AdTestRequest(BaseModel):
+    config: Dict[str, Any] = Field(default_factory=dict)
+    bind_password: Optional[str] = None
 
 
 class AssetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    category: str = Field(default="linux", description="linux | windows | network | security | cloud | virtualization")
-    protocol: str = Field(..., description="ssh | winrm | telnet | api")
+    category: str = Field(default="linux")
+    protocol: str = Field(...)
     host: str = Field(..., min_length=1)
     port: int = Field(default=22, ge=1, le=65535)
     zone: str = Field(default="default")
@@ -124,13 +174,13 @@ class ApprovalReviewRequest(BaseModel):
 
 class PolicySimulateRequest(BaseModel):
     protocol: str = "ssh"
-    action_type: str = "command"  # command | api
+    action_type: str = "command"
     command: str = ""
     method: str = "GET"
     endpoint_path: str = "/"
 
 
-# -------------------- Public & Auth Endpoints --------------------
+# -------------------- Public Health & Multi-Provider Auth Endpoints --------------------
 
 @app.get("/api/health")
 def health_check():
@@ -140,6 +190,7 @@ def health_check():
         "version": APP_VERSION,
         "tag": APP_TAG,
         "protocols": list(CONNECTORS.keys()),
+        "auth_providers": ["local", "ad", "feishu"],
         "mcp_endpoints": {
             "streamable_http": "/mcp",
             "sse": "/mcp/sse",
@@ -147,23 +198,314 @@ def health_check():
     }
 
 
+@app.get("/api/auth/providers")
+def public_auth_providers():
+    ad_cfg = get_provider_settings("ad", decrypt_secret=False)
+    fs_cfg = get_provider_settings("feishu", decrypt_secret=False)
+    return {
+        "local": {"enabled": True, "label": "自建本地账号"},
+        "ad": {"enabled": ad_cfg["enabled"], "label": "AD 域账号 (LDAP)"},
+        "feishu": {"enabled": fs_cfg["enabled"], "label": "飞书企业单点登录"},
+    }
+
+
 @app.post("/api/auth/login")
-def admin_login(req: LoginRequest):
-    if not verify_admin_credentials(req.username, req.password):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="管理员用户名或密码错误")
-    token = create_admin_jwt(req.username)
+def console_login(req: LoginRequest, request: Request):
+    client_ip = request.client.host if request.client else ""
+    ua = request.headers.get("User-Agent", "")
+    source = (req.auth_source or "local").lower()
+
+    if source == "ad":
+        user, err = authenticate_ad_user(req.username, req.password)
+    else:
+        user, err = authenticate_local_user(req.username, req.password)
+
+    if not user:
+        record_audit_log(
+            agent_id=None,
+            agent_name=f"控制台登录失败 ({source}:{req.username[:32]})",
+            tool_name=f"console_login_{source}",
+            action_summary=f"前端用户认证失败 [{source.upper()}]: {err}",
+            risk_level="BLOCKED",
+            decision="unauthorized",
+            status_code=401,
+            output_excerpt=err,
+            client_ip=client_ip,
+            user_agent=ua,
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=err)
+
+    token = create_user_jwt(user)
+    record_audit_log(
+        agent_id=None,
+        agent_name=f"用户:{user['username']} ({source.upper()})",
+        tool_name=f"console_login_{source}",
+        action_summary=f"控制台登录成功 (角色: {user['role']}, 来源: {source.upper()})",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=client_ip,
+        user_agent=ua,
+    )
     return {
         "access_token": token,
         "token_type": "bearer",
-        "username": req.username,
+        "username": user["username"],
+        "display_name": user["display_name"],
+        "auth_source": user["auth_source"],
+        "role": user["role"],
         "version": APP_TAG,
     }
+
+
+@app.get("/api/auth/me")
+def get_current_user_profile(current_user: Dict[str, Any] = Depends(require_viewer)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        return serialize_user(row)
+    finally:
+        conn.close()
+
+
+@app.post("/api/auth/change-password")
+def change_own_password(req: PasswordChangeRequest, current_user: Dict[str, Any] = Depends(require_viewer)):
+    if current_user.get("auth_source") != "local":
+        raise HTTPException(status_code=400, detail="AD 域用户与飞书用户请在对应企业身份平台修改密码")
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
+        if not row or not verify_user_password(req.old_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="原密码验证不正确")
+        conn.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (hash_user_password(req.new_password), utc_now_iso(), current_user["uid"]),
+        )
+        conn.commit()
+        return {"updated": True}
+    finally:
+        conn.close()
+
+
+@app.get("/api/auth/feishu/authorize-url")
+def feishu_authorize_url(request: Request):
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    url, err = build_feishu_authorize_url(origin)
+    if not url:
+        raise HTTPException(status_code=400, detail=err)
+    return {"authorize_url": url}
+
+
+@app.get("/api/auth/feishu/callback")
+def feishu_oauth_callback(
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+):
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    client_ip = request.client.host if request.client else ""
+    ua = request.headers.get("User-Agent", "")
+
+    user, err = authenticate_feishu_callback(code=code, state=state, origin_base_url=origin)
+    if not user:
+        record_audit_log(
+            agent_id=None,
+            agent_name="飞书SSO回调失败",
+            tool_name="console_login_feishu",
+            action_summary=f"飞书单点登录失败: {err}",
+            risk_level="BLOCKED",
+            decision="unauthorized",
+            status_code=401,
+            output_excerpt=err,
+            client_ip=client_ip,
+            user_agent=ua,
+        )
+        safe_err = html.escape(err)
+        return HTMLResponse(
+            status_code=401,
+            content=f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>飞书登录失败</title></head>
+            <body style="background:#0b1120;color:#f1f5f9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+            <div style="background:#111827;border:1px solid #334155;padding:32px;border-radius:12px;max-width:440px;text-align:center;">
+              <h3 style="color:#f87171;margin-top:0;">飞书单点登录未通过</h3>
+              <p style="color:#94a3b8;font-size:14px;">{safe_err}</p>
+              <a href="/" style="display:inline-block;margin-top:16px;padding:9px 20px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:7px;">返回登录页</a>
+            </div></body></html>""",
+        )
+
+    jwt_token = create_user_jwt(user)
+    record_audit_log(
+        agent_id=None,
+        agent_name=f"用户:{user['display_name']} (FEISHU)",
+        tool_name="console_login_feishu",
+        action_summary=f"飞书 SSO 登录成功 (账号: {user['username']}, 角色: {user['role']})",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=client_ip,
+        user_agent=ua,
+    )
+    token_js = json.dumps(jwt_token)
+    return HTMLResponse(
+        content=f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>正在进入管控台...</title></head>
+        <body style="background:#0b1120;color:#94a3b8;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">
+        <script>
+          localStorage.setItem("bastion_jwt", {token_js});
+          window.location.replace("/");
+        </script>
+        正在完成飞书身份同步，即将跳转至 AI Ops Bastion 管控台...
+        </body></html>"""
+    )
+
+
+# -------------------- IAM Users & Auth Provider Management (Admin Only) --------------------
+
+@app.get("/api/iam/providers")
+def admin_get_auth_providers(_admin: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "ad": get_provider_settings("ad", decrypt_secret=False),
+        "feishu": get_provider_settings("feishu", decrypt_secret=False),
+    }
+
+
+@app.put("/api/iam/providers/{provider}")
+def admin_update_auth_provider(
+    provider: str,
+    req: ProviderUpdateRequest,
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    p = provider.lower().strip()
+    if p not in ("ad", "feishu"):
+        raise HTTPException(status_code=400, detail="不支持的认证提供方类型")
+    return update_provider_settings(p, req.enabled, req.config, req.secrets)
+
+
+@app.post("/api/iam/providers/ad/test")
+async def admin_test_ad_provider(req: AdTestRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    return await asyncio.to_thread(test_ad_connection, req.config, req.bind_password)
+
+
+@app.get("/api/iam/users")
+def admin_list_users(_admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+        return [serialize_user(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/api/iam/users", status_code=201)
+def admin_create_local_user(req: LocalUserCreateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+    now = utc_now_iso()
+    uname = req.username.strip()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO users (
+                username, display_name, email, auth_source, external_id,
+                password_hash, role, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, 'local', '', ?, ?, ?, ?, ?)
+            """,
+            (
+                uname,
+                req.display_name.strip() or uname,
+                req.email.strip(),
+                hash_user_password(req.password),
+                req.role,
+                1 if req.enabled else 0,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        created = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return serialize_user(created)
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"本地用户名 [{uname}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.put("/api/iam/users/{user_id}")
+def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        target = dict(row)
+
+        new_role = req.role if req.role is not None else target["role"]
+        new_enabled = (1 if req.enabled else 0) if req.enabled is not None else target["enabled"]
+
+        # Prevent locking out the last active admin account
+        if target["role"] == "admin" and (new_role != "admin" or new_enabled == 0):
+            active_admins = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?",
+                (user_id,),
+            ).fetchone()["c"]
+            if active_admins == 0:
+                raise HTTPException(status_code=400, detail="禁止降级或禁用系统唯一的启用状态管理员账号")
+
+        pw_hash = target["password_hash"]
+        if req.password and target["auth_source"] == "local":
+            pw_hash = hash_user_password(req.password)
+
+        conn.execute(
+            """
+            UPDATE users SET
+                display_name = ?, email = ?, password_hash = ?, role = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                req.display_name.strip() if req.display_name is not None else target["display_name"],
+                req.email.strip() if req.email is not None else target["email"],
+                pw_hash,
+                new_role,
+                new_enabled,
+                utc_now_iso(),
+                user_id,
+            ),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return serialize_user(updated)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/iam/users/{user_id}")
+def admin_delete_user(user_id: int, admin: Dict[str, Any] = Depends(require_admin)):
+    if admin.get("uid") == user_id:
+        raise HTTPException(status_code=400, detail="不能删除当前正在登录的管理员自身账号")
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT role, enabled FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        if row["role"] == "admin" and row["enabled"]:
+            other_admins = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?",
+                (user_id,),
+            ).fetchone()["c"]
+            if other_admins == 0:
+                raise HTTPException(status_code=400, detail="禁止删除系统最后一个启用管理员")
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()
+        return {"deleted": True, "id": user_id}
+    finally:
+        conn.close()
 
 
 # -------------------- Dashboard & Policy Simulator --------------------
 
 @app.get("/api/dashboard/stats")
-def dashboard_stats(_admin: Dict[str, Any] = Depends(require_admin)):
+def dashboard_stats(_user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         total_assets = conn.execute("SELECT COUNT(*) AS c FROM assets").fetchone()["c"]
@@ -199,7 +541,7 @@ def dashboard_stats(_admin: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.post("/api/policy/simulate")
-def simulate_policy(req: PolicySimulateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def simulate_policy(req: PolicySimulateRequest, _user: Dict[str, Any] = Depends(require_viewer)):
     if req.action_type == "api" or req.protocol.lower() == "api":
         lvl, reason = classify_api_call(req.method, req.endpoint_path)
     else:
@@ -210,7 +552,7 @@ def simulate_policy(req: PolicySimulateRequest, _admin: Dict[str, Any] = Depends
 # -------------------- Assets Management --------------------
 
 @app.get("/api/assets")
-def list_assets(_admin: Dict[str, Any] = Depends(require_admin)):
+def list_assets(_user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM assets ORDER BY id DESC").fetchall()
@@ -328,7 +670,7 @@ def delete_asset(asset_id: int, _admin: Dict[str, Any] = Depends(require_admin))
 
 
 @app.post("/api/assets/{asset_id}/test")
-async def test_asset_connectivity(asset_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+async def test_asset_connectivity(asset_id: int, _op: Dict[str, Any] = Depends(require_operator)):
     fetched = get_asset_with_decrypted_creds(asset_id)
     if not fetched:
         raise HTTPException(status_code=404, detail="资产不存在")
@@ -347,7 +689,7 @@ async def test_asset_connectivity(asset_id: int, _admin: Dict[str, Any] = Depend
 # -------------------- Agents (MCP Clients) Management --------------------
 
 @app.get("/api/agents")
-def list_agents(_admin: Dict[str, Any] = Depends(require_admin)):
+def list_agents(_user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM agents ORDER BY id DESC").fetchall()
@@ -390,7 +732,7 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
         conn.commit()
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (cur.lastrowid,)).fetchone()
         data = serialize_agent(row)
-        data["plain_token"] = raw_token  # Shown once upon creation
+        data["plain_token"] = raw_token
         return data
     except Exception as exc:
         if "UNIQUE" in str(exc):
@@ -471,7 +813,7 @@ def delete_agent(agent_id: int, _admin: Dict[str, Any] = Depends(require_admin))
 # -------------------- Skills Management --------------------
 
 @app.get("/api/skills")
-def list_skills(_admin: Dict[str, Any] = Depends(require_admin)):
+def list_skills(_user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM skills ORDER BY id ASC").fetchall()
@@ -486,7 +828,7 @@ def list_skills(_admin: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.post("/api/skills", status_code=201)
-def create_skill(req: SkillUpsertRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def create_skill(req: SkillUpsertRequest, _op: Dict[str, Any] = Depends(require_operator)):
     now = utc_now_iso()
     conn = get_conn()
     try:
@@ -520,7 +862,7 @@ def create_skill(req: SkillUpsertRequest, _admin: Dict[str, Any] = Depends(requi
 
 
 @app.put("/api/skills/{skill_id}")
-def update_skill(skill_id: int, req: SkillUpsertRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def update_skill(skill_id: int, req: SkillUpsertRequest, _op: Dict[str, Any] = Depends(require_operator)):
     conn = get_conn()
     try:
         cur = conn.execute(
@@ -568,7 +910,7 @@ def delete_skill(skill_id: int, _admin: Dict[str, Any] = Depends(require_admin))
 @app.get("/api/approvals")
 def list_approvals(
     status_filter: Optional[str] = Query(default=None, alias="status"),
-    _admin: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_viewer),
 ):
     conn = get_conn()
     try:
@@ -596,7 +938,7 @@ def list_approvals(
 async def review_approval(
     approval_id: int,
     req: ApprovalReviewRequest,
-    admin: Dict[str, Any] = Depends(require_admin),
+    operator: Dict[str, Any] = Depends(require_operator),
 ):
     conn = get_conn()
     try:
@@ -609,7 +951,7 @@ async def review_approval(
     finally:
         conn.close()
 
-    reviewer = admin.get("sub", "admin")
+    reviewer = f"{operator.get('sub', 'admin')} ({operator.get('auth_source', 'local')})"
     now = utc_now_iso()
     sess_id = ticket.get("session_id") or ""
 
@@ -621,7 +963,7 @@ async def review_approval(
                 UPDATE approvals SET status = 'rejected', reviewer = ?, review_note = ?, reviewed_at = ?
                 WHERE id = ?
                 """,
-                (reviewer, req.review_note or "管理员驳回变更请求", now, approval_id),
+                (reviewer, req.review_note or "审批人驳回变更请求", now, approval_id),
             )
             conn.commit()
         finally:
@@ -634,7 +976,7 @@ async def review_approval(
                 event_type="human_approval",
                 method_or_tool=f"Approval #{approval_id}",
                 risk_level="BLOCKED",
-                summary=f"管理员 [{reviewer}] 驳回 L3 变更工单 #{approval_id}",
+                summary=f"审批人 [{reviewer}] 驳回 L3 变更工单 #{approval_id}",
                 payload_obj={"approval_id": approval_id, "reviewer": reviewer, "action": "reject", "note": req.review_note},
                 is_blocked=True,
             )
@@ -647,15 +989,14 @@ async def review_approval(
             asset_name=ticket["asset_name"],
             protocol=ticket["protocol"],
             tool_name="approval_review",
-            action_summary=f"驳回审批单 #{approval_id}",
+            action_summary=f"驳回审批单 #{approval_id} (by {reviewer})",
             risk_level=ticket["risk_level"],
             decision="blocked",
             status_code=403,
-            output_excerpt=req.review_note or "Rejected by admin",
+            output_excerpt=req.review_note or "Rejected",
         )
         return {"id": approval_id, "status": "rejected"}
 
-    # Approved -> execute deterministically via gateway connector bypassing LLM
     fetched = get_asset_with_decrypted_creds(ticket["asset_id"])
     if not fetched:
         raise HTTPException(status_code=404, detail="关联的目标资产已被删除，无法执行")
@@ -676,7 +1017,7 @@ async def review_approval(
                 status = ?, reviewer = ?, review_note = ?, execution_output = ?, reviewed_at = ?
             WHERE id = ?
             """,
-            (final_status, reviewer, req.review_note or "管理员批准并由堡垒机代执行", sanitized_out, now, approval_id),
+            (final_status, reviewer, req.review_note or "批准并由堡垒机代执行", sanitized_out, now, approval_id),
         )
         conn.commit()
     finally:
@@ -689,7 +1030,7 @@ async def review_approval(
             event_type="human_approval",
             method_or_tool=f"Approval #{approval_id} -> {asset['name']}",
             risk_level="L3",
-            summary=f"管理员 [{reviewer}] 批准并代执行工单 #{approval_id} ({final_status}, {exec_res.duration_ms}ms)",
+            summary=f"审批人 [{reviewer}] 批准并代执行工单 #{approval_id} ({final_status}, {exec_res.duration_ms}ms)",
             payload_obj={
                 "approval_id": approval_id,
                 "reviewer": reviewer,
@@ -708,7 +1049,7 @@ async def review_approval(
         asset_name=asset["name"],
         protocol=asset["protocol"],
         tool_name="approval_execute",
-        action_summary=f"批准执行审批单 #{approval_id}: {json.dumps(payload, ensure_ascii=False)[:200]}",
+        action_summary=f"批准执行审批单 #{approval_id} (by {reviewer}): {json.dumps(payload, ensure_ascii=False)[:180]}",
         request_payload=json.dumps(payload, ensure_ascii=False),
         risk_level="L3",
         decision="approved_exec",
@@ -733,7 +1074,7 @@ def list_mcp_sessions(
     agent_name: Optional[str] = Query(default=None),
     transport: Optional[str] = Query(default=None),
     has_blocked: Optional[bool] = Query(default=None),
-    _admin: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_viewer),
 ):
     clauses: List[str] = []
     params: List[Any] = []
@@ -759,7 +1100,7 @@ def list_mcp_sessions(
 
 
 @app.get("/api/mcp-sessions/{session_id}/replay")
-def get_mcp_session_replay(session_id: str, _admin: Dict[str, Any] = Depends(require_admin)):
+def get_mcp_session_replay(session_id: str, _user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         s_row = conn.execute("SELECT * FROM mcp_sessions WHERE session_id = ?", (session_id,)).fetchone()
@@ -801,7 +1142,7 @@ def list_audit_logs(
     agent_name: Optional[str] = Query(default=None),
     session_id: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
-    _admin: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_viewer),
 ):
     clauses: List[str] = []
     params: List[Any] = []
@@ -835,7 +1176,7 @@ def list_audit_logs(
 def export_audit_logs_csv(
     decision: Optional[str] = Query(default=None),
     limit: int = Query(default=1000, ge=1, le=5000),
-    _admin: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_viewer),
 ):
     conn = get_conn()
     try:
@@ -848,10 +1189,10 @@ def export_audit_logs_csv(
             rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
         buf = io.StringIO()
-        buf.write("\ufeff")  # UTF-8 BOM for Excel compatibility
+        buf.write("\ufeff")
         writer = csv.writer(buf)
         writer.writerow([
-            "ID", "CreatedAt(UTC)", "SessionID", "AgentName", "ClientIP",
+            "ID", "CreatedAt(UTC)", "SessionID", "AgentOrUser", "ClientIP",
             "AssetName", "Protocol", "ToolName", "RiskLevel", "Decision",
             "StatusCode", "DurationMs", "ActionSummary", "OutputExcerpt",
         ])
@@ -872,7 +1213,7 @@ def export_audit_logs_csv(
 
 
 @app.get("/api/audit-logs/{log_id}")
-def get_audit_log_detail(log_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+def get_audit_log_detail(log_id: int, _user: Dict[str, Any] = Depends(require_viewer)):
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()

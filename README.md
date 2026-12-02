@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -36,6 +36,12 @@
 ### 5. 智能体对接 MCP 全链路审计与交互式过程回放 (`v0.3.0+`)
 - **全生命周期会话录制**：自动捕获智能体接入鉴权（含非法/吊销 Token 探测告警）、`initialize` 协议握手、工具发现、每次 `JSON-RPC` 双向报文、安全护栏风险裁决、底层设备/数据库执行耗时以及管理员带外人工审批事件。
 - **交互式过程回放播放器**：Web 管控台内置可视化时序回放器（支持 `1x` / `2x` / `4x` 倍速自动回放、单步调试、时间轴拖拽、双向报文检视与单会话 JSON 取证录像归档导出），并提供全链路审计日志 CSV 合规报表导出。
+
+### 6. 企业多源统一身份认证（自建用户 / Active Directory / 飞书 SSO）与 RBAC (`v0.4.0+`)
+- **自建本地账号 (`local`)**：采用 `PBKDF2-HMAC-SHA256`（200,000 次迭代加盐）强哈希存储，支持在线创建用户、角色赋权、密码重置与防锁定最后一个管理员保护。
+- **Active Directory / LDAP 域认证 (`ad`)**：支持标准企业 `Search + Bind`（含 LDAP 过滤器防注入转义与空密码防匿名绑定保护）、`UPN 直连` 与 `NTLM 域直连` 三种模式，支持按 AD 安全组 `memberOf` 自动映射 `admin` 角色及在线域控连通性测试。
+- **飞书单点登录 (`feishu` OAuth2 / OIDC)**：完整对接飞书自建应用网页授权码流程，支持 HMAC 防伪造 `state` 校验与企业 `Tenant Key` 组织白名单限制，首次扫码自动同步入库（JIT Provisioning）。
+- **三级控制台 RBAC 权限**：内置 `admin`（系统超管）、`operator`（运维与 L3 审批工程师）、`auditor`（只读合规审计员）三级权限隔离。
 
 ---
 

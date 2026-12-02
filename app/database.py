@@ -281,6 +281,30 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_session_events_sid ON mcp_session_events(session_id, seq_no);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                auth_source TEXT NOT NULL DEFAULT 'local',
+                external_id TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'operator',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_login_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(username, auth_source)
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_providers (
+                provider TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                encrypted_secret TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
