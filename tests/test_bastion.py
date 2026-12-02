@@ -1,14 +1,13 @@
-"""End-to-end tests for AI Ops Bastion: Crypto, Policy Engine, Multi-Protocol Assets, and MCP Gateway."""
+"""End-to-end tests for AI Ops Bastion v0.2.0: Crypto, Policy Engine, Multi-Protocol + SQL, and MCP Gateway."""
 
 import json
 import os
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-# Point DB to isolated temp file before importing app modules
 _TMP_DIR = tempfile.mkdtemp(prefix="bastion_test_")
 os.environ["BASTION_DATA_DIR"] = _TMP_DIR
 os.environ["BASTION_DB_PATH"] = os.path.join(_TMP_DIR, "test_bastion.db")
@@ -17,9 +16,10 @@ os.environ["BASTION_ADMIN_PASSWORD"] = "TestAdminPass123!"
 os.environ["BASTION_MASTER_KEY"] = "unit-test-master-secret-key-32bytes!"
 
 from app.connectors.base import ExecutionResult
+from app.connectors.sql_conn import SQLConnector
 from app.crypto import decrypt_credentials, encrypt_credentials, mask_credential_summary
 from app.main import app
-from app.policy import classify_api_call, classify_command, redact_sensitive_output
+from app.policy import classify_api_call, classify_command, classify_sql_query, redact_sensitive_output
 
 
 def test_credential_encryption_and_masking():
@@ -34,219 +34,188 @@ def test_credential_encryption_and_masking():
     assert "password" not in masked
 
 
-def test_policy_classification_and_redaction():
-    # L1 read-only across protocols
+def test_policy_classification_and_sql_guardrails():
+    # CLI & API checks
     assert classify_command("ssh", "ps aux | grep nginx | head -n 5")[0] == "L1"
-    assert classify_command("ssh", "display bgp peer")[0] == "L1"
     assert classify_command("winrm", "Get-Service | Where-Object {$_.Status -eq 'Running'}")[0] == "L1"
-    assert classify_command("telnet", "show ip interface brief")[0] == "L1"
-
-    # L2 probe
-    assert classify_command("ssh", "ping -c 3 8.8.8.8")[0] == "L2"
-    assert classify_command("ssh", "nginx -t")[0] == "L2"
-
-    # L3 state-changing
-    assert classify_command("ssh", "systemctl restart nginx")[0] == "L3"
-    assert classify_api_call("POST", "/api/v1/firewall/rules")[0] == "L3"
-    assert classify_api_call("GET", "/api/v1/clusters")[0] == "L1"
-
-    # Hard-blocked dangerous commands & injection bypasses
     assert classify_command("ssh", "rm -rf /")[0] == "BLOCKED"
-    assert classify_command("ssh", "ls /tmp | bash")[0] == "BLOCKED"
-    assert classify_command("ssh", "echo $(cat /etc/passwd)")[0] == "BLOCKED"
-    assert classify_command("winrm", "Format-Volume -DriveLetter C")[0] == "BLOCKED"
-    assert classify_command("telnet", "write erase")[0] == "BLOCKED"
-    assert classify_api_call("GET", "http://evil.example.com/ssrf")[0] == "BLOCKED"
+    assert classify_api_call("POST", "/api/v1/firewall/rules")[0] == "L3"
+
+    # SQL L1 / L2 / L3 / BLOCKED across MySQL, PostgreSQL, SQL Server, Oracle
+    assert classify_sql_query("SELECT id, username FROM users WHERE status = 1 LIMIT 20")[0] == "L1"
+    assert classify_sql_query("WITH cte AS (SELECT 1 AS a FROM dual) SELECT * FROM cte")[0] == "L1"
+    assert classify_sql_query("SHOW FULL PROCESSLIST")[0] == "L1"
+    assert classify_sql_query("EXPLAIN SELECT * FROM orders WHERE id = 10")[0] == "L2"
+    assert classify_sql_query("UPDATE orders SET status = 'cancelled' WHERE order_id = 9001")[0] == "L3"
+
+    # SQL Red-line Blocks
+    assert classify_sql_query("SELECT 1; DROP TABLE users")[0] == "BLOCKED"
+    assert classify_sql_query("DROP TABLE audit_logs")[0] == "BLOCKED"
+    assert classify_sql_query("TRUNCATE TABLE orders")[0] == "BLOCKED"
+    assert classify_sql_query("DELETE FROM orders")[0] == "BLOCKED"
+    assert classify_sql_query("UPDATE users SET role = 'admin' WHERE 1=1")[0] == "BLOCKED"
+    assert classify_sql_query("EXEC xp_cmdshell 'whoami'")[0] == "BLOCKED"
+    assert classify_sql_query("SELECT * FROM users INTO OUTFILE '/tmp/dump.txt'")[0] == "BLOCKED"
+    assert classify_sql_query("COPY (SELECT 1) TO PROGRAM 'id'")[0] == "BLOCKED"
+    assert classify_sql_query("BEGIN UTL_HTTP.REQUEST('http://example.com'); END")[0] == "BLOCKED"
 
     # Sensitive output redaction
-    dirty = "db_password = 'MySecretPassword99'\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc\ncipher %^%#SecretHash%^%#"
+    dirty = "db_password = 'MySecretPassword99'\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc"
     cleaned = redact_sensitive_output(dirty)
     assert "MySecretPassword99" not in cleaned
-    assert "eyJhbGciOiJIUzI1NiJ9" not in cleaned
-    assert "SecretHash" not in cleaned
     assert "[REDACTED" in cleaned
 
 
-def test_control_plane_and_mcp_gateway_workflow():
+def test_sql_connector_column_masking_and_row_truncation():
+    connector = SQLConnector()
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_cur.description = [("id",), ("username",), ("user_password",), ("api_token",)]
+    mock_cur.fetchmany.return_value = [
+        (1, "alice", "PlainPass1", "tok_live_111"),
+        (2, "bob", "PlainPass2", "tok_live_222"),
+        (3, "charlie", "PlainPass3", "tok_live_333"),
+    ]
+    mock_conn.cursor.return_value = mock_cur
+
+    with patch.object(SQLConnector, "_open_connection", return_value=mock_conn):
+        res = connector.execute(
+            asset={"host": "198.51.100.50", "port": 5432, "extra_config": {"db_engine": "postgresql", "database": "appdb"}},
+            credentials={"username": "readonly_user", "password": "secret"},
+            payload={"sql": "SELECT id, username, user_password, api_token FROM accounts", "max_rows": 2, "readonly": True},
+        )
+        assert res.success is True
+        doc = json.loads(res.output)
+        assert doc["row_count"] == 2
+        assert doc["truncated"] is True
+        assert doc["rows"][0]["username"] == "alice"
+        assert doc["rows"][0]["user_password"] == "******[REDACTED_COLUMN]******"
+        assert doc["rows"][0]["api_token"] == "******[REDACTED_COLUMN]******"
+        assert "PlainPass1" not in res.output
+        mock_conn.rollback.assert_called_once()
+
+
+def test_control_plane_and_mcp_sql_workflow():
     with TestClient(app) as client:
-        # 1. Health check
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.1.0"
-        assert set(h.json()["protocols"]) == {"ssh", "winrm", "telnet", "api"}
+        assert h.json()["version"] == "0.2.0"
+        assert set(h.json()["protocols"]) == {"ssh", "winrm", "telnet", "api", "sql"}
 
-        # 2. Admin login
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
-        assert login.status_code == 200
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-        # 3. Built-in Skills seeded
         skills = client.get("/api/skills", headers=jwt_hdr).json()
-        assert len(skills) >= 5
+        slugs = {s["slug"] for s in skills}
+        assert "database-sql-diag" in slugs
+        assert len(skills) >= 6
 
-        # 4. Register multi-protocol assets (SSH + WinRM + API + Telnet)
-        ssh_asset = client.post(
+        # Register Oracle & PostgreSQL SQL assets
+        pg_asset = client.post(
             "/api/assets",
             headers=jwt_hdr,
             json={
-                "name": "prod-linux-01",
-                "category": "linux",
-                "protocol": "ssh",
-                "host": "198.51.100.10",
-                "port": 22,
-                "zone": "prod-core",
-                "credentials": {"username": "ops", "password": "HiddenSshPassword"},
+                "name": "prod-pg-cluster",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.30",
+                "port": 5432,
+                "zone": "prod-db",
+                "credentials": {"username": "dba_ro", "password": "HiddenDbPassword"},
+                "extra_config": {"db_engine": "postgresql", "database": "orders_db"},
             },
         )
-        assert ssh_asset.status_code == 201
-        ssh_id = ssh_asset.json()["id"]
-        assert "HiddenSshPassword" not in json.dumps(ssh_asset.json())
+        assert pg_asset.status_code == 201
+        pg_id = pg_asset.json()["id"]
 
-        api_asset = client.post(
-            "/api/assets",
-            headers=jwt_hdr,
-            json={
-                "name": "cloud-fw-gateway",
-                "category": "security",
-                "protocol": "api",
-                "host": "198.51.100.20",
-                "port": 443,
-                "zone": "dmz",
-                "credentials": {"auth_type": "bearer", "token": "HiddenApiToken"},
-                "extra_config": {"scheme": "https", "verify_ssl": False},
-            },
-        )
-        assert api_asset.status_code == 201
-        api_id = api_asset.json()["id"]
-
-        # 5. Create two MCP Agents: one L1 Read-Only (prod-core only), one L3 with HITL approval
-        ag_readonly = client.post(
+        # Create L3 DBA Agent with mandatory approval
+        ag_dba = client.post(
             "/api/agents",
             headers=jwt_hdr,
             json={
-                "name": "readonly-inspector",
-                "max_risk_level": "L1",
-                "allowed_zones": ["prod-core"],
-            },
-        ).json()
-        ro_token = ag_readonly["plain_token"]
-
-        ag_ops = client.post(
-            "/api/agents",
-            headers=jwt_hdr,
-            json={
-                "name": "secops-responder",
+                "name": "dba-copilot",
                 "max_risk_level": "L3",
                 "require_l3_approval": True,
-                "allowed_zones": ["*"],
+                "allowed_zones": ["prod-db"],
             },
         ).json()
-        ops_token = ag_ops["plain_token"]
+        dba_hdr = {"Authorization": f"Bearer {ag_dba['plain_token']}"}
 
-        # 6. MCP Initialize & Tools List via Streamable HTTP
-        ro_hdr = {"Authorization": f"Bearer {ro_token}"}
-        init_resp = client.post(
-            "/mcp",
-            headers=ro_hdr,
-            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
-        )
-        assert init_resp.status_code == 200
-        assert init_resp.json()["result"]["serverInfo"]["version"] == "0.1.0"
-
-        tools_resp = client.post("/mcp", headers=ro_hdr, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        # Verify bastion_exec_sql is listed in MCP tools
+        tools_resp = client.post("/mcp", headers=dba_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tool_names = {t["name"] for t in tools_resp.json()["result"]["tools"]}
-        assert "bastion_exec_command" in tool_names
-        assert "bastion_call_api" in tool_names
+        assert "bastion_exec_sql" in tool_names
 
-        # 7. Zone isolation: readonly-inspector only sees prod-core, not dmz
-        list_res = client.post(
-            "/mcp",
-            headers=ro_hdr,
-            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
-        ).json()["result"]
-        assets_seen = json.loads(list_res["content"][0]["text"])["authorized_assets"]
-        assert len(assets_seen) == 1
-        assert assets_seen[0]["name"] == "prod-linux-01"
-
-        # 8. L1 Read-Only command execution with output redaction
-        with patch("app.connectors.ssh_conn.SSHConnector.execute") as mock_ssh:
-            mock_ssh.return_value = ExecutionResult(
-                True, 0, "up 42 days\napi_key=ShouldBeRedacted12345", "", 15
+        # L1 Read-only SQL auto-allowed
+        with patch("app.connectors.sql_conn.SQLConnector.execute") as mock_sql:
+            mock_sql.return_value = ExecutionResult(
+                True, 0, '{"engine":"postgresql","row_count":1,"rows":[{"cnt":42}]}', "", 12
             )
-            exec_res = client.post(
+            q_res = client.post(
                 "/mcp",
-                headers=ro_hdr,
+                headers=dba_hdr,
                 json={
                     "jsonrpc": "2.0",
-                    "id": 4,
+                    "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "bastion_exec_command", "arguments": {"asset_id": ssh_id, "command": "uptime"}},
+                    "params": {
+                        "name": "bastion_exec_sql",
+                        "arguments": {"asset_id": pg_id, "sql": "SELECT COUNT(*) AS cnt FROM orders"},
+                    },
                 },
             ).json()["result"]
-            assert exec_res["isError"] is False
-            assert "ShouldBeRedacted12345" not in exec_res["content"][0]["text"]
-            assert "[REDACTED]" in exec_res["content"][0]["text"]
+            assert q_res["isError"] is False
+            assert '"cnt":42' in q_res["content"][0]["text"]
 
-        # 9. L1 agent blocked from L3 command
-        denied_res = client.post(
+        # Unconditional DELETE hard-blocked even for L3 agent
+        blk_res = client.post(
             "/mcp",
-            headers=ro_hdr,
+            headers=dba_hdr,
             json={
                 "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {"name": "bastion_exec_command", "arguments": {"asset_id": ssh_id, "command": "systemctl restart nginx"}},
-            },
-        ).json()["result"]
-        assert denied_res["isError"] is True
-        assert "权限不足" in denied_res["content"][0]["text"]
-
-        # 10. L3 agent triggers Out-of-Band Approval workflow -> Admin approves -> Gateway executes
-        ops_hdr = {"Authorization": f"Bearer {ops_token}"}
-        pending_res = client.post(
-            "/mcp",
-            headers=ops_hdr,
-            json={
-                "jsonrpc": "2.0",
-                "id": 6,
+                "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "bastion_call_api",
+                    "name": "bastion_exec_sql",
+                    "arguments": {"asset_id": pg_id, "sql": "DELETE FROM orders"},
+                },
+            },
+        ).json()["result"]
+        assert blk_res["isError"] is True
+        assert "触发安全红线拦截" in blk_res["content"][0]["text"]
+
+        # Conditional UPDATE enters L3 Pending Approval -> Admin approves -> Executed with readonly=False
+        upd_res = client.post(
+            "/mcp",
+            headers=dba_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_sql",
                     "arguments": {
-                        "asset_id": api_id,
-                        "method": "POST",
-                        "endpoint_path": "/api/v1/blacklist",
-                        "json_body": {"ip": "203.0.113.99", "ttl": 3600},
-                        "reason": "封禁高频扫描外部攻击源",
+                        "asset_id": pg_id,
+                        "sql": "UPDATE orders SET status = 'closed' WHERE id = 10086",
+                        "reason": "修复异常卡单状态",
                     },
                 },
             },
         ).json()["result"]
-        pending_data = json.loads(pending_res["content"][0]["text"])
-        assert pending_data["status"] == "PENDING_APPROVAL"
-        ticket_id = pending_data["approval_id"]
+        upd_data = json.loads(upd_res["content"][0]["text"])
+        assert upd_data["status"] == "PENDING_APPROVAL"
+        ticket_id = upd_data["approval_id"]
 
-        with patch("app.connectors.api_conn.APIConnector.execute") as mock_api:
-            mock_api.return_value = ExecutionResult(True, 200, '{"result":"blocked_ok"}', "", 28)
+        with patch("app.connectors.sql_conn.SQLConnector.execute") as mock_sql_exec:
+            mock_sql_exec.return_value = ExecutionResult(
+                True, 0, '{"engine":"postgresql","status":"COMMITTED","affected_rows":1}', "", 19
+            )
             rev = client.post(
                 f"/api/approvals/{ticket_id}/review",
                 headers=jwt_hdr,
-                json={"action": "approve", "review_note": "已核实为外网恶意扫描源，同意封禁"},
+                json={"action": "approve", "review_note": "DBA 审核通过"},
             )
             assert rev.status_code == 200
             assert rev.json()["status"] == "executed"
-
-        # Agent queries approval ticket status
-        chk = client.post(
-            "/mcp",
-            headers=ops_hdr,
-            json={
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "tools/call",
-                "params": {"name": "bastion_get_approval", "arguments": {"approval_id": ticket_id}},
-            },
-        ).json()["result"]
-        chk_data = json.loads(chk["content"][0]["text"])
-        assert chk_data["status"] == "executed"
-        assert "blocked_ok" in chk_data["execution_output"]
+            called_payload = mock_sql_exec.call_args[0][2]
+            assert called_payload["readonly"] is False

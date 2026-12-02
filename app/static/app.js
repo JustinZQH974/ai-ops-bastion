@@ -189,11 +189,15 @@ async function loadAssets() {
           : cs.has_token || cs.has_api_key
           ? `API凭据(${escapeHtml(cs.auth_type || "token")})已加密`
           : "未配置密钥";
+        const protoBadge =
+          a.protocol === "sql" && a.extra_config && a.extra_config.db_engine
+            ? `sql · ${a.extra_config.db_engine}`
+            : a.protocol;
         return `<tr>
           <td class="mono">#${a.id}</td>
           <td><strong>${escapeHtml(a.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
           <td>${escapeHtml(a.category)}</td>
-          <td><span class="pill pill-proto">${escapeHtml(a.protocol)}</span></td>
+          <td><span class="pill pill-proto">${escapeHtml(protoBadge)}</span></td>
           <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
           <td><code>${escapeHtml(a.zone)}</code></td>
           <td style="color:#34d399;font-size:12px;">${credDesc}</td>
@@ -265,6 +269,33 @@ function renderProtoFields(proto) {
       </div>
     `;
   }
+  if (proto === "sql") {
+    return `
+      <div class="form-row">
+        <div class="form-group">
+          <label>数据库引擎类型</label>
+          <select id="f-db-engine" onchange="onSqlEngineChange()">
+            <option value="postgresql">PostgreSQL (5432)</option>
+            <option value="mysql">MySQL / MariaDB (3306)</option>
+            <option value="sqlserver">SQL Server (1433)</option>
+            <option value="oracle">Oracle Database (1521)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>默认数据库名 / Oracle Service Name</label>
+          <input type="text" id="f-dbname" placeholder="如 postgres / mydb / ORCL" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>数据库账号</label><input type="text" id="f-user" placeholder="建议配置最小权限只读或运维账号" /></div>
+        <div class="form-group"><label>数据库密码</label><input type="password" id="f-pass" /></div>
+      </div>
+      <div class="form-group">
+        <label>Oracle SID（仅老版本 Oracle 按 SID 连接时选填，Service Name 留空即可）</label>
+        <input type="text" id="f-ora-sid" placeholder="可选，默认留空使用 Service Name" />
+      </div>
+    `;
+  }
   return `
     <div class="form-row">
       <div class="form-group">
@@ -302,6 +333,7 @@ function openAssetModal() {
         <select id="a-cat">
           <option value="linux">Linux 服务器</option>
           <option value="windows">Windows 服务器</option>
+          <option value="database">数据库系统 (MySQL/PG/SQL Server/Oracle)</option>
           <option value="network">网络设备 (交换机/路由器)</option>
           <option value="security">安全设备 (防火墙/WAF/态势)</option>
           <option value="cloud">云平台 API 网关</option>
@@ -315,6 +347,7 @@ function openAssetModal() {
         <select id="a-proto" onchange="onProtoChange()">
           <option value="ssh">SSH (Linux / 网络安全 CLI)</option>
           <option value="winrm">WinRM (Windows PowerShell)</option>
+          <option value="sql">SQL 数据库直连 (MySQL / PG / MSSQL / Oracle)</option>
           <option value="api">REST API (云平台 / 安全设备)</option>
           <option value="telnet">Telnet (传统网络终端)</option>
         </select>
@@ -337,9 +370,20 @@ function openAssetModal() {
 
 window.onProtoChange = function () {
   const proto = document.getElementById("a-proto").value;
-  const portMap = { ssh: 22, winrm: 5985, api: 443, telnet: 23 };
+  const portMap = { ssh: 22, winrm: 5985, sql: 5432, api: 443, telnet: 23 };
   document.getElementById("a-port").value = portMap[proto] || 22;
+  if (proto === "sql") {
+    document.getElementById("a-cat").value = "database";
+  }
   document.getElementById("proto-dynamic-fields").innerHTML = renderProtoFields(proto);
+};
+
+window.onSqlEngineChange = function () {
+  const eng = document.getElementById("f-db-engine")?.value;
+  const dbPorts = { postgresql: 5432, mysql: 3306, sqlserver: 1433, oracle: 1521 };
+  if (eng && dbPorts[eng]) {
+    document.getElementById("a-port").value = dbPorts[eng];
+  }
 };
 
 window.submitAsset = async function () {
@@ -373,6 +417,20 @@ window.submitAsset = async function () {
     };
     extra_config = {
       disable_paging_cmd: document.getElementById("f-paging").value.trim(),
+    };
+  } else if (proto === "sql") {
+    const dbEngine = document.getElementById("f-db-engine").value;
+    const dbName = document.getElementById("f-dbname").value.trim();
+    const oraSid = document.getElementById("f-ora-sid").value.trim();
+    credentials = {
+      username: document.getElementById("f-user").value.trim(),
+      password: document.getElementById("f-pass").value,
+    };
+    extra_config = {
+      db_engine: dbEngine,
+      database: dbName,
+      service_name: dbEngine === "oracle" ? dbName : "",
+      sid: dbEngine === "oracle" ? oraSid : "",
     };
   } else if (proto === "api") {
     const authType = document.getElementById("f-auth-type").value;
@@ -633,7 +691,7 @@ window.openSkillModal = function (skill = null) {
       <div class="form-group">
         <label>领域分类</label>
         <select id="sk-cat">
-          ${["linux", "windows", "network", "security", "cloud", "general"]
+          ${["linux", "windows", "database", "network", "security", "cloud", "general"]
             .map((c) => `<option value="${c}" ${skill?.category === c ? "selected" : ""}>${c}</option>`)
             .join("")}
         </select>

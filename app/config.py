@@ -5,9 +5,9 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集中式多协议基础设施 MCP 与 Skill 安全管控平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集中式多协议基础设施与数据库 MCP 及 Skill 安全管控平台"
 
 DATA_DIR = os.getenv("BASTION_DATA_DIR", os.path.join(os.getcwd(), "data"))
 DB_PATH = os.getenv("BASTION_DB_PATH", os.path.join(DATA_DIR, "bastion.db"))

@@ -6,12 +6,14 @@ from app.connectors.ssh_conn import SSHConnector
 from app.connectors.telnet_conn import TelnetConnector
 from app.connectors.winrm_conn import WinRMConnector
 from app.connectors.api_conn import APIConnector
+from app.connectors.sql_conn import SQLConnector
 
 CONNECTORS: Dict[str, BaseConnector] = {
     "ssh": SSHConnector(),
     "telnet": TelnetConnector(),
     "winrm": WinRMConnector(),
     "api": APIConnector(),
+    "sql": SQLConnector(),
 }
 
 

@@ -123,6 +123,32 @@ DEFAULT_SKILLS: List[Dict[str, str]] = [
 3. **变更管控**：扩容、迁移（vMotion / Live Migration）、快照回滚与实例销毁一律走 L3 审批闭环。
 """,
     },
+    {
+        "slug": "database-sql-diag",
+        "title": "企业数据库（MySQL / PG / SQL Server / Oracle）排障与变更规范",
+        "category": "database",
+        "description": "涵盖四大关系型数据库的活跃连接、慢查询、锁等待阻塞与容量巡检只读 SQL 对照及防删库红线。",
+        "content": """# 企业级关系型数据库排障与安全规范 (SOP)
+
+## 1. 数据库安全红线
+1. **强制单语句与行数收敛**：通过 `bastion_exec_sql` 执行诊断查询时严禁使用分号堆叠多条语句，大表排查必须携带行数限制（MySQL/PG: `LIMIT 50`；SQL Server: `SELECT TOP 50`；Oracle: `FETCH FIRST 50 ROWS ONLY` 或 `ROWNUM <= 50`）。
+2. **严禁无条件变更**：任何 `UPDATE` / `DELETE` 必须具备精确的主键或索引列 `WHERE` 条件（严禁 `WHERE 1=1`），且自动纳入 **L3 带外人工审批**。
+3. **严禁高危 DDL 与系统穿透**：严禁执行 `DROP`、`TRUNCATE`、`xp_cmdshell`、`INTO OUTFILE`、`COPY ... PROGRAM`、`UTL_FILE` 等高危操作。
+
+## 2. 四大数据库只读排障常用视图对照
+- **PostgreSQL**：
+  - 活跃慢会话：`SELECT pid, usename, state, wait_event_type, now() - query_start AS duration, left(query, 120) AS sql_text FROM pg_stat_activity WHERE state <> 'idle' ORDER BY duration DESC LIMIT 20`
+  - 数据库容量：`SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database`
+- **MySQL / MariaDB**：
+  - 活跃连接线程：`SHOW FULL PROCESSLIST`
+  - 表空间大小：`SELECT table_schema, ROUND(SUM(data_length + index_length)/1024/1024, 2) AS mb FROM information_schema.tables GROUP BY table_schema`
+- **SQL Server**：
+  - 阻塞与耗时请求：`SELECT TOP 20 session_id, status, blocking_session_id, wait_type, total_elapsed_time FROM sys.dm_exec_requests WHERE session_id > 50 ORDER BY total_elapsed_time DESC`
+- **Oracle**：
+  - 活跃等待会话：`SELECT sid, serial#, username, status, event, seconds_in_wait, sql_id FROM v$session WHERE username IS NOT NULL AND status = 'ACTIVE' FETCH FIRST 20 ROWS ONLY`
+  - 表空间使用率：`SELECT tablespace_name, ROUND(used_percent, 2) AS used_pct FROM dba_tablespace_usage_metrics`
+""",
+    },
 ]
 
 
@@ -216,18 +242,16 @@ def init_db() -> None:
             """
         )
 
-        # Seed built-in Ops Skills if table is empty
-        cur = conn.execute("SELECT COUNT(*) AS cnt FROM skills")
-        if cur.fetchone()["cnt"] == 0:
-            now = utc_now_iso()
-            for sk in DEFAULT_SKILLS:
-                conn.execute(
-                    """
-                    INSERT INTO skills (slug, title, category, description, content, enabled, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                    """,
-                    (sk["slug"], sk["title"], sk["category"], sk["description"], sk["content"], now, now),
-                )
+        # Ensure all built-in Ops Skills exist (idempotent across version upgrades)
+        now = utc_now_iso()
+        for sk in DEFAULT_SKILLS:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO skills (slug, title, category, description, content, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (sk["slug"], sk["title"], sk["category"], sk["description"], sk["content"], now, now),
+            )
         conn.commit()
     finally:
         conn.close()

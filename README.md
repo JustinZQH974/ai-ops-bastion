@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -16,6 +16,7 @@
 - **Linux 服务器 (`ssh`)**：基于 Paramiko 支持密码与私钥认证，内置阻塞命令超时与无限制 `ping` 自动收敛保护。
 - **网络与安全设备 CLI (`ssh` 交互式 Shell / `telnet`)**：支持华为 VRP、H3C Comware、Cisco IOS、FortiGate 等交换机/路由器/防火墙的交互式终端与自动去分页（如 `screen-length 0 temporary`、`terminal length 0`），原生实现 RFC 854 Socket Telnet 状态机，兼容 Python 3.12+。
 - **Windows Server (`winrm`)**：基于 WinRM 支持 PowerShell / CMD 远程诊断，支持 NTLM / Basic 认证及 HTTP(5985) / HTTPS(5986)。
+- **企业关系型数据库 (`sql`)**：免装重量级客户端直连 **MySQL / MariaDB** (`3306`)、**PostgreSQL** (`5432`)、**SQL Server** (`1433`) 与 **Oracle Database** (`1521` Thin 模式，支持 Service Name 与 SID)。内置会话级只读事务锁、查询行数硬上限、敏感列名（如 `password`/`token`/`id_card`）自动掩码及防无条件删改/防堆叠注入护栏。
 - **云平台、虚拟化与安全系统 (`api`)**：支持对接 vCenter、OpenStack、Proxmox VE、公有云网关及防火墙/WAF/态势感知 REST API，网关层自动注入 Bearer Token、自定义 Header API-Key 或 Basic 认证凭据，支持内网自签名证书环境。
 
 ### 2. 智能体“零凭据化”与细粒度 MCP 授权
@@ -85,6 +86,7 @@ http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token
 | `bastion_list_skills` | L1 | 查询平台集中管理的运维排障与变更规范 SOP 目录 |
 | `bastion_get_skill` | L1 | 按 `slug` 读取指定运维 Skill 的完整 Markdown 规范正文 |
 | `bastion_exec_command` | L1~L3 动态判定 | 在 SSH / WinRM / Telnet 资产上执行受控命令（自动分级、脱敏或转审批） |
+| `bastion_exec_sql` | L1~L3 动态判定 | 在 MySQL / PostgreSQL / SQL Server / Oracle 数据库上执行受控 SQL（强制只读事务、行数收敛与敏感列脱敏） |
 | `bastion_call_api` | L1~L3 动态判定 | 调用云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
 | `bastion_get_approval` | L1 | 查询已挂起的 L3 人工审批工单进度与执行回显 |
 

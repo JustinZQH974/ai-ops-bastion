@@ -23,6 +23,7 @@ from app.database import (
 from app.policy import (
     classify_api_call,
     classify_command,
+    classify_sql_query,
     evaluate_policy,
     rate_limiter,
     redact_sensitive_output,
@@ -43,7 +44,7 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "category": {
                     "type": "string",
-                    "description": "可选按资产类别过滤：linux, windows, network, security, cloud, virtualization",
+                    "description": "可选按资产类别过滤：linux, windows, network, security, cloud, virtualization, database",
                 },
                 "zone": {
                     "type": "string",
@@ -112,6 +113,36 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
             },
             "required": ["asset_id", "method", "endpoint_path"],
+        },
+    },
+    {
+        "name": "bastion_exec_sql",
+        "description": "通过运维堡垒机在已纳管的数据库资产（支持 MySQL、PostgreSQL、SQL Server、Oracle）上执行受控 SQL 语句。L1 只读查询强制启用只读事务保护、结果集行数上限与敏感列名自动掩码；DML/DDL 变更默认进入 L3 人工审批。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {
+                    "type": "integer",
+                    "description": "目标数据库资产 ID（protocol 必须为 sql）",
+                },
+                "sql": {
+                    "type": "string",
+                    "description": "待执行的单条 SQL 语句（请根据目标资产 db_engine 方言编写，禁止分号堆叠多语句）",
+                },
+                "database": {
+                    "type": "string",
+                    "description": "可选覆盖默认连接的数据库名称 / Schema",
+                },
+                "max_rows": {
+                    "type": "integer",
+                    "description": "查询最大返回行数（默认 100，最大 500）",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "执行该 SQL 的排障或业务变更原因说明",
+                },
+            },
+            "required": ["asset_id", "sql"],
         },
     },
     {
@@ -261,20 +292,23 @@ async def execute_mcp_tool(
                     continue
                 if zone_filter and a["zone"].lower() != zone_filter:
                     continue
-                # Strip internal host details if needed? Keep host/port/protocol/zone for operational context, zero credentials
-                visible.append(
-                    {
-                        "asset_id": a["id"],
-                        "name": a["name"],
-                        "category": a["category"],
-                        "protocol": a["protocol"],
-                        "host": a["host"],
-                        "port": a["port"],
-                        "zone": a["zone"],
-                        "tags": a["tags"],
-                        "description": a["description"],
-                    }
-                )
+                item_info: Dict[str, Any] = {
+                    "asset_id": a["id"],
+                    "name": a["name"],
+                    "category": a["category"],
+                    "protocol": a["protocol"],
+                    "host": a["host"],
+                    "port": a["port"],
+                    "zone": a["zone"],
+                    "tags": a["tags"],
+                    "description": a["description"],
+                }
+                if a["protocol"] == "sql":
+                    ext = a.get("extra_config") or {}
+                    item_info["db_engine"] = ext.get("db_engine", "postgresql")
+                    if ext.get("database") or ext.get("service_name"):
+                        item_info["database"] = ext.get("database") or ext.get("service_name")
+                visible.append(item_info)
         finally:
             conn.close()
 
@@ -613,6 +647,139 @@ async def execute_mcp_tool(
         )
         return _mcp_text_result(
             f"[资产: {asset['name']} | API {action_desc} | 风险等级: {decision.risk_level} | 耗时: {res.duration_ms}ms]\n{combined}",
+            is_error=not res.success,
+        )
+
+    # 7. Execute SQL Database Query / DML (MySQL / PostgreSQL / SQL Server / Oracle)
+    if tool_name == "bastion_exec_sql":
+        asset_id = int(arguments.get("asset_id") or 0)
+        sql = (arguments.get("sql") or "").strip()
+        db_override = (arguments.get("database") or "").strip()
+        max_rows = max(1, min(int(arguments.get("max_rows") or 100), 500))
+        user_reason = (arguments.get("reason") or "").strip()
+
+        fetched = get_asset_with_decrypted_creds(asset_id)
+        if not fetched:
+            return _mcp_text_result(f"目标资产 ID={asset_id} 不存在", is_error=True)
+        asset, creds = fetched
+
+        if not agent_can_access_asset(agent, asset):
+            record_audit_log(
+                agent_id=agent["id"],
+                agent_name=agent["name"],
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol=asset["protocol"],
+                tool_name=tool_name,
+                action_summary=sql[:300],
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=403,
+                output_excerpt="越权访问未授权数据库资产",
+                client_ip=client_ip,
+            )
+            return _mcp_text_result(f"拒绝访问：智能体无权操作数据库资产 [{asset['name']}]", is_error=True)
+
+        if asset["protocol"] != "sql":
+            return _mcp_text_result(
+                f"协议不匹配：资产 [{asset['name']}] 协议为 {asset['protocol']}，并非 sql 数据库资产",
+                is_error=True,
+            )
+
+        classified_lvl, cls_reason = classify_sql_query(sql)
+        decision = evaluate_policy(
+            agent_max_level=agent["max_risk_level"],
+            require_l3_approval=agent["require_l3_approval"],
+            classified_level=classified_lvl,
+            reason=cls_reason,
+        )
+
+        if not decision.allowed:
+            record_audit_log(
+                agent_id=agent["id"],
+                agent_name=agent["name"],
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol="sql",
+                tool_name=tool_name,
+                action_summary=sql[:300],
+                risk_level=decision.risk_level,
+                decision="blocked",
+                status_code=403,
+                output_excerpt=decision.reason,
+                client_ip=client_ip,
+            )
+            return _mcp_text_result(decision.reason, is_error=True)
+
+        is_readonly = decision.risk_level in ("L1", "L2")
+        sql_payload = {
+            "sql": sql,
+            "database": db_override,
+            "max_rows": max_rows,
+            "readonly": is_readonly,
+        }
+
+        if decision.requires_approval:
+            combined_reason = f"{decision.reason}" + (f" | 申请说明: {user_reason}" if user_reason else "")
+            ticket_id = _create_approval_ticket(
+                agent=agent,
+                asset=asset,
+                action_type="sql",
+                payload={**sql_payload, "readonly": False},
+                risk_level=decision.risk_level,
+                reason=combined_reason,
+            )
+            record_audit_log(
+                agent_id=agent["id"],
+                agent_name=agent["name"],
+                asset_id=asset["id"],
+                asset_name=asset["name"],
+                protocol="sql",
+                tool_name=tool_name,
+                action_summary=sql[:300],
+                risk_level=decision.risk_level,
+                decision="pending_approval",
+                status_code=202,
+                output_excerpt=f"已生成数据库 SQL 变更审批单 #{ticket_id}",
+                client_ip=client_ip,
+            )
+            return _mcp_text_result(
+                json.dumps(
+                    {
+                        "status": "PENDING_APPROVAL",
+                        "approval_id": ticket_id,
+                        "risk_level": decision.risk_level,
+                        "message": f"该数据库写操作已转入运维堡垒机人工审批队列（审批单 #{ticket_id}），待 DBA / 管理员核验放行后可通过 bastion_get_approval 获取执行结果。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+
+        connector = get_connector("sql")
+        res = await asyncio.to_thread(connector.execute, asset, creds, sql_payload)
+        safe_out = redact_sensitive_output(res.output)
+        safe_err = redact_sensitive_output(res.error)
+        combined = safe_out if not safe_err else f"{safe_out}\n[SQL ERROR]\n{safe_err}".strip()
+
+        record_audit_log(
+            agent_id=agent["id"],
+            agent_name=agent["name"],
+            asset_id=asset["id"],
+            asset_name=asset["name"],
+            protocol="sql",
+            tool_name=tool_name,
+            action_summary=sql[:300],
+            risk_level=decision.risk_level,
+            decision="allowed",
+            status_code=res.exit_code,
+            output_excerpt=combined[:1000],
+            duration_ms=res.duration_ms,
+            client_ip=client_ip,
+        )
+        engine_label = (asset.get("extra_config") or {}).get("db_engine", "sql").upper()
+        return _mcp_text_result(
+            f"[资产: {asset['name']} | 数据库: {engine_label} | 风险等级: {decision.risk_level} | 耗时: {res.duration_ms}ms]\n{combined}",
             is_error=not res.success,
         )
 
