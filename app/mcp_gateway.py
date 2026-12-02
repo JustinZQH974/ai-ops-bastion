@@ -25,6 +25,7 @@ from app.database import (
     update_mcp_session_client_info,
     utc_now_iso,
 )
+from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
     classify_api_call,
     classify_command,
@@ -190,6 +191,24 @@ MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "required": ["approval_id"],
         },
     },
+    {
+        "name": "bastion_verify_mfa",
+        "description": "完成飞书机器人动态验证码（MFA）二次认证。当调用其他 MCP 工具收到 MFA_REQUIRED 提示时，请向对话用户询问其飞书机器人收到的 6 位数字动态验证码，并调用本工具完成授权验证。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "otp_code": {
+                    "type": "string",
+                    "description": "用户从飞书机器人收到的 6 位动态验证码",
+                },
+                "challenge_id": {
+                    "type": "string",
+                    "description": "可选：MFA 挑战单号（如 mfa_xxx，不填自动匹配最新待验证挑战单）",
+                },
+            },
+            "required": ["otp_code"],
+        },
+    },
 ]
 
 
@@ -307,6 +326,104 @@ async def execute_mcp_tool(
             user_agent=user_agent,
         )
         return _mcp_text_result(msg, is_error=True)
+
+    # 0. MFA Verification Tool (exempt from MFA challenge interception itself)
+    if tool_name == "bastion_verify_mfa":
+        otp_code = (arguments.get("otp_code") or "").strip()
+        challenge_id = (arguments.get("challenge_id") or "").strip()
+        verified_ok, verify_info = await asyncio.to_thread(
+            verify_mfa_challenge_code,
+            agent=agent,
+            session_id=session_id,
+            client_ip=client_ip,
+            otp_code=otp_code,
+            challenge_id=challenge_id,
+        )
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="mfa_verify",
+            method_or_tool="bastion_verify_mfa",
+            risk_level="L1" if verified_ok else "BLOCKED",
+            summary=f"飞书动态码 MFA 二次认证{'通过' if verified_ok else '未通过'}: {verify_info.get('message', '')}",
+            payload_obj={"challenge_id": verify_info.get("challenge_id", challenge_id), "status": verify_info.get("status")},
+            is_blocked=(not verified_ok),
+        )
+        record_audit_log(
+            session_id=session_id,
+            agent_id=agent["id"],
+            agent_name=agent["name"],
+            tool_name="bastion_verify_mfa",
+            action_summary=f"提交飞书动态验证码二次认证 (单号: {verify_info.get('challenge_id', challenge_id or '-')})",
+            request_payload='{"otp_code":"******"}',
+            risk_level="L1" if verified_ok else "BLOCKED",
+            decision="allowed" if verified_ok else "unauthorized",
+            status_code=200 if verified_ok else 401,
+            output_excerpt=verify_info.get("message", ""),
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(json.dumps(verify_info, ensure_ascii=False, indent=2), is_error=not verified_ok)
+
+    # Estimate call risk level & summary ahead of MFA check (hard-blocked destructive actions fail fast without spamming OTP)
+    est_level = "L1"
+    call_summary = tool_name
+    if tool_name == "bastion_exec_command":
+        cmd_preview = (arguments.get("command") or "").strip()
+        call_summary = f"CLI: {cmd_preview[:140]}"
+        aid = int(arguments.get("asset_id") or 0)
+        fetched_pre = get_asset_with_decrypted_creds(aid)
+        if fetched_pre:
+            est_level, _ = classify_command(fetched_pre[0]["protocol"], cmd_preview)
+    elif tool_name == "bastion_exec_sql":
+        sql_preview = (arguments.get("sql") or "").strip()
+        call_summary = f"SQL: {sql_preview[:140]}"
+        est_level, _ = classify_sql_query(sql_preview)
+    elif tool_name == "bastion_call_api":
+        m_pre = (arguments.get("method") or "GET").upper().strip()
+        p_pre = (arguments.get("endpoint_path") or "").strip()
+        call_summary = f"API: {m_pre} {p_pre[:120]}"
+        est_level, _ = classify_api_call(m_pre, p_pre)
+
+    # Enforce Dynamic Feishu Bot MFA Challenge if enabled and not hard-blocked
+    if est_level != "BLOCKED":
+        mfa_ok, mfa_challenge = await asyncio.to_thread(
+            check_or_issue_mfa_challenge,
+            agent=agent,
+            session_id=session_id,
+            client_ip=client_ip,
+            tool_name=tool_name,
+            action_summary=call_summary,
+            estimated_risk_level=est_level,
+        )
+        if not mfa_ok and mfa_challenge:
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="mfa_challenge",
+                method_or_tool=tool_name,
+                risk_level="L2",
+                summary=f"触发飞书动态 MFA 二次认证拦截 (单号: {mfa_challenge.get('challenge_id')})",
+                payload_obj=mfa_challenge,
+            )
+            record_audit_log(
+                session_id=session_id,
+                agent_id=agent["id"],
+                agent_name=agent["name"],
+                tool_name=tool_name,
+                action_summary=f"[待MFA验证] {call_summary}",
+                request_payload=req_json_str,
+                risk_level=est_level,
+                decision="mfa_required",
+                status_code=202,
+                output_excerpt=mfa_challenge.get("message", ""),
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(
+                json.dumps(mfa_challenge, ensure_ascii=False, indent=2),
+                is_error=(mfa_challenge.get("status") == "MFA_DELIVERY_FAILED"),
+            )
 
     # 1. List authorized assets
     if tool_name == "bastion_list_assets":

@@ -441,7 +441,7 @@ tr:hover td {
   border: 1px solid rgba(16, 185, 129, 0.35);
 }
 
-.pill-l2, .pill-pending, .pill-pending_approval {
+.pill-l2, .pill-pending, .pill-pending_approval, .pill-mfa_required {
   background: rgba(245, 158, 11, 0.16);
   color: #fbbf24;
   border: 1px solid rgba(245, 158, 11, 0.35);

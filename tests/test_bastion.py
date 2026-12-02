@@ -87,7 +87,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "0.4.0"
+        assert h.json()["version"] == "0.5.0"
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         jwt_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -354,3 +354,125 @@ def test_multi_source_iam_local_ad_feishu_and_rbac():
         all_users = client.get("/api/iam/users", headers=admin_hdr).json()
         sources = {u["auth_source"] for u in all_users}
         assert sources == {"local", "ad", "feishu"}
+
+
+def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
+    import re
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Verify MCP MFA is OFF by default
+        prov = client.get("/api/iam/providers", headers=admin_hdr).json()
+        assert prov["mcp_mfa"]["enabled"] is False
+
+        ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={"name": "mfa-test-agent", "max_risk_level": "L1", "mfa_policy": "inherit"},
+        ).json()
+        ag_hdr = {"Authorization": f"Bearer {ag['plain_token']}"}
+
+        init_r = client.post("/mcp", headers=ag_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        sid = init_r.headers["Mcp-Session-Id"]
+        sess_hdr = {**ag_hdr, "Mcp-Session-Id": sid}
+
+        # While MFA is OFF, tool call succeeds directly without OTP challenge
+        direct_call = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert "authorized_assets" in direct_call["content"][0]["text"]
+
+        # 2. Admin enables Feishu Bot Dynamic MFA
+        client.put(
+            "/api/iam/providers/mcp_mfa",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {"trigger_scope": "all_tools", "verified_ttl_minutes": 30, "bot_mode": "webhook"},
+                "secrets": {
+                    "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/mock_hook_001",
+                    "webhook_sign_secret": "mock_sign_secret_key",
+                },
+            },
+        )
+
+        captured_cards = []
+
+        def fake_feishu_post(url, json=None, **kwargs):
+            captured_cards.append(json)
+            m = MagicMock()
+            m.json.return_value = {"code": 0, "msg": "success"}
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.side_effect = fake_feishu_post
+
+        # 3. Agent calls MCP tool -> intercepted with MFA_REQUIRED and Feishu Bot pushes 6-digit OTP
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            chal_res = client.post(
+                "/mcp",
+                headers=sess_hdr,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+            ).json()["result"]
+
+        chal_payload = json.loads(chal_res["content"][0]["text"])
+        assert chal_payload["status"] == "MFA_REQUIRED"
+        cid = chal_payload["challenge_id"]
+        assert len(captured_cards) == 1
+        assert "sign" in captured_cards[0]  # Webhook signature calculated
+
+        # Extract the 6-digit OTP sent to Feishu card
+        card_str = json.dumps(captured_cards[0], ensure_ascii=False)
+        otp_match = re.search(r"\*\*`(\d{6})`\*\*", card_str)
+        assert otp_match is not None
+        real_otp = otp_match.group(1)
+
+        # 4. Wrong OTP rejected
+        wrong_try = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "bastion_verify_mfa", "arguments": {"challenge_id": cid, "otp_code": "000000"}},
+            },
+        ).json()["result"]
+        assert wrong_try["isError"] is True
+        assert "WRONG_CODE" in wrong_try["content"][0]["text"]
+
+        # 5. Correct OTP unlocks session
+        ok_verify = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "bastion_verify_mfa", "arguments": {"challenge_id": cid, "otp_code": real_otp}},
+            },
+        ).json()["result"]
+        assert ok_verify["isError"] is False
+        assert "MFA_VERIFIED" in ok_verify["content"][0]["text"]
+
+        # Ensure raw OTP was redacted from audit logs and replay events
+        audits_txt = json.dumps(client.get(f"/api/audit-logs?session_id={sid}", headers=admin_hdr).json())
+        assert real_otp not in audits_txt
+
+        # 6. Retrying the MCP tool now succeeds within authorized MFA window!
+        unlocked_call = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert "authorized_assets" in unlocked_call["content"][0]["text"]
+
+        # 7. Admin revokes all active MFA sessions & turns MFA back OFF
+        rev_res = client.post("/api/iam/providers/mcp_mfa/revoke-sessions", headers=admin_hdr).json()
+        assert rev_res["revoked_count"] >= 1
+        client.put("/api/iam/providers/mcp_mfa", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})

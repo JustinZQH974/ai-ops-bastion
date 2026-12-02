@@ -568,9 +568,14 @@ async function loadAgents() {
     const list = await apiFetch("/api/agents");
     const tbody = document.getElementById("agents-tbody");
     if (!list.length) {
-      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">尚未创建对外智能体授权，请点击右上角签发 MCP Token</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">尚未创建对外智能体授权，请点击右上角签发 MCP Token</td></tr>`;
       return;
     }
+    const mfaLabelMap = {
+      inherit: '<span class="pill pill-proto">跟随全局</span>',
+      always: '<span class="pill pill-l3">强制开启</span>',
+      disabled: '<span class="pill pill-l2">豁免关闭</span>',
+    };
     tbody.innerHTML = list
       .map(
         (ag) => `<tr>
@@ -579,6 +584,7 @@ async function loadAgents() {
           <td><code>${escapeHtml(ag.token_prefix)}</code></td>
           <td>${riskPill(ag.max_risk_level)}</td>
           <td>${ag.require_l3_approval ? '<span class="pill pill-l1">强制审批</span>' : '<span class="pill pill-l2">自动放行</span>'}</td>
+          <td>${mfaLabelMap[ag.mfa_policy || "inherit"] || mfaLabelMap.inherit}${ag.mfa_recipient ? `<div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(ag.mfa_recipient)}</div>` : ""}</td>
           <td><code>${escapeHtml((ag.allowed_zones || []).join(", "))}</code></td>
           <td class="mono">${ag.rate_limit_per_min}/min</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(ag.last_used_at || "从未调用")}</td>
@@ -618,6 +624,20 @@ function openAgentModal() {
       </div>
     </div>
     <div class="form-row">
+      <div class="form-group">
+        <label>飞书动态 MFA 二次认证策略</label>
+        <select id="ag-mfa-policy">
+          <option value="inherit">跟随全局管理员开关（推荐默认）</option>
+          <option value="always">该智能体始终强制要求飞书 MFA</option>
+          <option value="disabled">豁免 MFA（适用于无人值守定时巡检）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>专属飞书接收人（可选覆盖全局默认邮箱 / OpenID）</label>
+        <input type="text" id="ag-mfa-rec" placeholder="留空则使用全局默认接收人或群机器人" />
+      </div>
+    </div>
+    <div class="form-row">
       <div class="form-group"><label>允许访问的安全域（逗号分隔，* 代表全部）</label><input type="text" id="ag-zones" value="*" /></div>
       <div class="form-group"><label>速率熔断阈值（每分钟最大调用次数）</label><input type="number" id="ag-rate" value="30" /></div>
     </div>
@@ -643,6 +663,8 @@ window.submitAgent = async function () {
         name: document.getElementById("ag-name").value.trim(),
         max_risk_level: document.getElementById("ag-level").value,
         require_l3_approval: document.getElementById("ag-approval").value === "true",
+        mfa_policy: document.getElementById("ag-mfa-policy").value,
+        mfa_recipient: document.getElementById("ag-mfa-rec").value.trim(),
         allowed_zones: zones.length ? zones : ["*"],
         rate_limit_per_min: Number(document.getElementById("ag-rate").value) || 30,
         description: document.getElementById("ag-desc").value.trim(),
@@ -1270,6 +1292,25 @@ async function loadIamCenter() {
     document.getElementById("ad-admingroup").value = adCfg.admin_group_dn || "";
     document.getElementById("ad-default-role").value = adCfg.default_role || "operator";
 
+    // Populate MCP Dynamic MFA (Feishu Bot) form
+    const mfa = prov.mcp_mfa || {};
+    const mfaCfg = mfa.config || {};
+    document.getElementById("mfa-enabled").checked = !!mfa.enabled;
+    document.getElementById("mfa-scope").value = mfaCfg.trigger_scope || "all_tools";
+    document.getElementById("mfa-ttl").value = mfaCfg.verified_ttl_minutes ?? 30;
+    document.getElementById("mfa-bot-mode").value = mfaCfg.bot_mode || "webhook";
+    document.getElementById("mfa-exp").value = mfaCfg.otp_expire_seconds || 300;
+    document.getElementById("mfa-webhook-url").value = "";
+    document.getElementById("mfa-webhook-secret").value = "";
+    document.getElementById("mfa-wh-hint").textContent = mfa.secret_summary?.has_webhook_url ? "(已加密配置)" : "";
+    document.getElementById("mfa-sign-hint").textContent = mfa.secret_summary?.has_webhook_sign_secret ? "(已加密配置)" : "";
+    document.getElementById("mfa-appid").value = mfaCfg.app_id || "";
+    document.getElementById("mfa-appsecret").value = "";
+    document.getElementById("mfa-appsec-hint").textContent = mfa.secret_summary?.has_app_secret ? "(已加密配置)" : "";
+    document.getElementById("mfa-rec-type").value = mfaCfg.receive_id_type || "email";
+    document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
+    onMfaBotModeChange();
+
     // Populate Feishu form
     const fs = prov.feishu || {};
     const fsCfg = fs.config || {};
@@ -1340,6 +1381,82 @@ window.saveAdSettings = async function () {
     });
     showToast("Active Directory 认证配置已加密保存");
     loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.onMfaBotModeChange = function () {
+  const mode = document.getElementById("mfa-bot-mode")?.value || "webhook";
+  document.getElementById("mfa-webhook-fields")?.classList.toggle("hidden", mode !== "webhook");
+  document.getElementById("mfa-appbot-fields")?.classList.toggle("hidden", mode !== "app_bot");
+};
+
+function collectMfaForm() {
+  const secrets = {};
+  const whUrl = document.getElementById("mfa-webhook-url").value.trim();
+  const whSec = document.getElementById("mfa-webhook-secret").value.trim();
+  const appSec = document.getElementById("mfa-appsecret").value.trim();
+  if (whUrl) secrets.webhook_url = whUrl;
+  if (whSec) secrets.webhook_sign_secret = whSec;
+  if (appSec) secrets.app_secret = appSec;
+
+  return {
+    enabled: document.getElementById("mfa-enabled").checked,
+    config: {
+      trigger_scope: document.getElementById("mfa-scope").value,
+      verified_ttl_minutes: Number(document.getElementById("mfa-ttl").value || 0),
+      bot_mode: document.getElementById("mfa-bot-mode").value,
+      otp_expire_seconds: Number(document.getElementById("mfa-exp").value || 300),
+      app_id: document.getElementById("mfa-appid").value.trim(),
+      receive_id_type: document.getElementById("mfa-rec-type").value,
+      default_recipient: document.getElementById("mfa-default-rec").value.trim(),
+    },
+    secrets,
+  };
+}
+
+window.saveMfaSettingsForm = async function () {
+  const f = collectMfaForm();
+  try {
+    await apiFetch("/api/iam/providers/mcp_mfa", {
+      method: "PUT",
+      body: JSON.stringify(f),
+    });
+    showToast(`MCP 飞书动态 MFA 已保存（当前状态：${f.enabled ? "已开启" : "已关闭"}）`);
+    loadIamCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.testMfaBotPush = async function () {
+  const f = collectMfaForm();
+  showToast("正在向飞书机器人推送测试动态验证码...");
+  try {
+    const res = await apiFetch("/api/iam/providers/mcp_mfa/test", {
+      method: "POST",
+      body: JSON.stringify({
+        config: f.config,
+        secrets: f.secrets,
+        recipient: f.config.default_recipient,
+      }),
+    });
+    openModal(
+      "飞书机器人动态验证码推送测试结果",
+      `<p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">推送成功</span>' : '<span class="pill pill-blocked">推送失败</span>'}</p>
+       <pre class="code-block">${escapeHtml(res.message)}</pre>`
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.revokeAllMfaSessions = async function () {
+  if (!confirm("确定立即清空所有智能体当前的 MFA 已认证会话窗口吗？清空后下次调用需重新输入飞书动态码。")) return;
+  try {
+    const res = await apiFetch("/api/iam/providers/mcp_mfa/revoke-sessions", { method: "POST" });
+    showToast(`已清空 ${res.revoked_count} 个有效 MFA 会话`);
   } catch (err) {
     showToast(err.message);
   }

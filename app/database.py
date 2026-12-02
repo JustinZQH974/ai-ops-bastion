@@ -305,8 +305,38 @@ def init_db() -> None:
                 encrypted_secret TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mfa_challenges (
+                challenge_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL DEFAULT '',
+                agent_id INTEGER NOT NULL,
+                agent_name TEXT NOT NULL,
+                client_ip TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL DEFAULT '',
+                action_summary TEXT NOT NULL DEFAULT '',
+                otp_hash TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                status TEXT NOT NULL DEFAULT 'pending',
+                expires_epoch INTEGER NOT NULL,
+                verified_until_epoch INTEGER NOT NULL DEFAULT 0,
+                single_use_consumed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                verified_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mfa_agent_sess ON mfa_challenges(agent_id, session_id, status);
             """
         )
+
+        # Idempotent schema migrations for existing SQLite DBs BEFORE creating indexes
+        agent_cols = {r["name"] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+        for col_name, col_def in [
+            ("mfa_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
+            ("mfa_recipient", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in agent_cols:
+                conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_def}")
 
         # Idempotent schema migrations for existing v0.1.0 / v0.2.0 SQLite DBs BEFORE creating index on new columns
         audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}

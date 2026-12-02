@@ -45,6 +45,13 @@ from app.iam import (
     verify_user_password,
 )
 from app.mcp_gateway import mcp_router
+from app.mfa import (
+    ensure_default_mfa_provider,
+    get_mfa_settings,
+    revoke_all_active_mfa_grants,
+    save_mfa_settings,
+    send_feishu_mfa_notification,
+)
 from app.policy import classify_api_call, classify_command, redact_sensitive_output
 
 
@@ -52,6 +59,7 @@ from app.policy import classify_api_call, classify_command, redact_sensitive_out
 async def lifespan(app: FastAPI):
     init_db()
     ensure_default_admin_and_providers()
+    ensure_default_mfa_provider()
     yield
 
 
@@ -106,6 +114,12 @@ class AdTestRequest(BaseModel):
     bind_password: Optional[str] = None
 
 
+class MfaTestRequest(BaseModel):
+    config: Dict[str, Any] = Field(default_factory=dict)
+    secrets: Dict[str, Any] = Field(default_factory=dict)
+    recipient: str = ""
+
+
 class AssetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     category: str = Field(default="linux")
@@ -138,6 +152,8 @@ class AgentCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     max_risk_level: str = Field(default="L1", pattern="^(L1|L2|L3)$")
     require_l3_approval: bool = True
+    mfa_policy: str = Field(default="inherit", pattern="^(inherit|always|disabled)$")
+    mfa_recipient: str = ""
     allowed_zones: List[str] = Field(default_factory=lambda: ["*"])
     allowed_asset_ids: List[Any] = Field(default_factory=lambda: ["*"])
     allowed_skill_categories: List[str] = Field(default_factory=lambda: ["*"])
@@ -150,6 +166,8 @@ class AgentUpdateRequest(BaseModel):
     name: Optional[str] = None
     max_risk_level: Optional[str] = Field(default=None, pattern="^(L1|L2|L3)$")
     require_l3_approval: Optional[bool] = None
+    mfa_policy: Optional[str] = Field(default=None, pattern="^(inherit|always|disabled)$")
+    mfa_recipient: Optional[str] = None
     allowed_zones: Optional[List[str]] = None
     allowed_asset_ids: Optional[List[Any]] = None
     allowed_skill_categories: Optional[List[str]] = None
@@ -366,6 +384,7 @@ def admin_get_auth_providers(_admin: Dict[str, Any] = Depends(require_admin)):
     return {
         "ad": get_provider_settings("ad", decrypt_secret=False),
         "feishu": get_provider_settings("feishu", decrypt_secret=False),
+        "mcp_mfa": get_mfa_settings(decrypt_secret=False),
     }
 
 
@@ -376,6 +395,8 @@ def admin_update_auth_provider(
     _admin: Dict[str, Any] = Depends(require_admin),
 ):
     p = provider.lower().strip()
+    if p == "mcp_mfa":
+        return save_mfa_settings(req.enabled, req.config, req.secrets)
     if p not in ("ad", "feishu"):
         raise HTTPException(status_code=400, detail="不支持的认证提供方类型")
     return update_provider_settings(p, req.enabled, req.config, req.secrets)
@@ -384,6 +405,28 @@ def admin_update_auth_provider(
 @app.post("/api/iam/providers/ad/test")
 async def admin_test_ad_provider(req: AdTestRequest, _admin: Dict[str, Any] = Depends(require_admin)):
     return await asyncio.to_thread(test_ad_connection, req.config, req.bind_password)
+
+
+@app.post("/api/iam/providers/mcp_mfa/test")
+async def admin_test_mcp_mfa_bot(req: MfaTestRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    ok, msg = await asyncio.to_thread(
+        send_feishu_mfa_notification,
+        otp_code="886699",
+        challenge_id="mfa_test_demo",
+        agent_name=f"管理员连通测试 ({admin.get('sub', 'admin')})",
+        tool_name="bastion_exec_command",
+        action_summary="飞书机器人动态验证码推送连通性测试（此验证码仅用于测试验证）",
+        recipient_override=req.recipient,
+        cfg_override=req.config,
+        sec_override=req.secrets,
+    )
+    return {"success": ok, "message": msg}
+
+
+@app.post("/api/iam/providers/mcp_mfa/revoke-sessions")
+def admin_revoke_mfa_sessions(_admin: Dict[str, Any] = Depends(require_admin)):
+    cleared = revoke_all_active_mfa_grants()
+    return {"revoked_count": cleared}
 
 
 @app.get("/api/iam/users")
@@ -525,6 +568,7 @@ def dashboard_stats(_user: Dict[str, Any] = Depends(require_viewer)):
         ]
         return {
             "version": APP_TAG,
+            "mcp_mfa_enabled": get_mfa_settings(decrypt_secret=False)["enabled"],
             "assets_total": total_assets,
             "by_protocol": {r["protocol"]: r["c"] for r in proto_rows},
             "by_category": {r["category"]: r["c"] for r in cat_rows},
@@ -710,9 +754,9 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
             """
             INSERT INTO agents (
                 name, token_hash, token_prefix, max_risk_level, require_l3_approval,
-                allowed_zones, allowed_asset_ids, allowed_skill_categories,
-                rate_limit_per_min, enabled, description, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                mfa_policy, mfa_recipient, allowed_zones, allowed_asset_ids,
+                allowed_skill_categories, rate_limit_per_min, enabled, description, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.name.strip(),
@@ -720,6 +764,8 @@ def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(requi
                 prefix,
                 req.max_risk_level,
                 1 if req.require_l3_approval else 0,
+                req.mfa_policy,
+                req.mfa_recipient.strip(),
                 json.dumps(req.allowed_zones or ["*"], ensure_ascii=False),
                 json.dumps(req.allowed_asset_ids or ["*"], ensure_ascii=False),
                 json.dumps(req.allowed_skill_categories or ["*"], ensure_ascii=False),
@@ -754,6 +800,7 @@ def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] 
             """
             UPDATE agents SET
                 name = ?, max_risk_level = ?, require_l3_approval = ?,
+                mfa_policy = ?, mfa_recipient = ?,
                 allowed_zones = ?, allowed_asset_ids = ?, allowed_skill_categories = ?,
                 rate_limit_per_min = ?, enabled = ?, description = ?
             WHERE id = ?
@@ -762,6 +809,8 @@ def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] 
                 (req.name if req.name is not None else c["name"]).strip(),
                 req.max_risk_level if req.max_risk_level is not None else c["max_risk_level"],
                 (1 if req.require_l3_approval else 0) if req.require_l3_approval is not None else c["require_l3_approval"],
+                req.mfa_policy if req.mfa_policy is not None else c.get("mfa_policy", "inherit"),
+                req.mfa_recipient.strip() if req.mfa_recipient is not None else c.get("mfa_recipient", ""),
                 json.dumps(req.allowed_zones, ensure_ascii=False) if req.allowed_zones is not None else c["allowed_zones"],
                 json.dumps(req.allowed_asset_ids, ensure_ascii=False) if req.allowed_asset_ids is not None else c["allowed_asset_ids"],
                 json.dumps(req.allowed_skill_categories, ensure_ascii=False) if req.allowed_skill_categories is not None else c["allowed_skill_categories"],

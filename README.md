@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v0.5.0-blue.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
 
@@ -42,6 +42,10 @@
 - **Active Directory / LDAP 域认证 (`ad`)**：支持标准企业 `Search + Bind`（含 LDAP 过滤器防注入转义与空密码防匿名绑定保护）、`UPN 直连` 与 `NTLM 域直连` 三种模式，支持按 AD 安全组 `memberOf` 自动映射 `admin` 角色及在线域控连通性测试。
 - **飞书单点登录 (`feishu` OAuth2 / OIDC)**：完整对接飞书自建应用网页授权码流程，支持 HMAC 防伪造 `state` 校验与企业 `Tenant Key` 组织白名单限制，首次扫码自动同步入库（JIT Provisioning）。
 - **三级控制台 RBAC 权限**：内置 `admin`（系统超管）、`operator`（运维与 L3 审批工程师）、`auditor`（只读合规审计员）三级权限隔离。
+
+### 7. 智能体调用 MCP 飞书机器人动态验证码 MFA 二次认证 (`v0.5.0+`)
+- **默认关闭、管理员随时可开关**：管理员可在管控台「用户与认证中心」一键开启或关闭 MCP 动态 MFA 二次认证，也支持对单个智能体设置 `跟随全局 / 强制开启 / 豁免关闭`。
+- **交互式动态 OTP 授权闭环**：开启后，当用户让智能体调用 MCP 时，堡垒机自动拦截并生成 6 位高熵动态验证码（HMAC-SHA256 哈希落盘、最多 5 次防暴力枚举保护），通过 **飞书群自定义机器人 Webhook（支持签名校验）** 或 **飞书企业应用机器人私聊** 实时推送给用户；用户在对话中输入验证码后，智能体调用 `bastion_verify_mfa` 解锁授权窗口（支持配置会话免重复验证时长或 `0` 分钟一单一验模式）。
 
 ---
 
@@ -99,6 +103,7 @@ http://YOUR_SERVER_IP:8688/mcp/sse?token=mcp_bst_your_generated_agent_token
 | `bastion_exec_sql` | L1~L3 动态判定 | 在 MySQL / PostgreSQL / SQL Server / Oracle 数据库上执行受控 SQL（强制只读事务、行数收敛与敏感列脱敏） |
 | `bastion_call_api` | L1~L3 动态判定 | 调用云平台、虚拟化或安全设备 REST API（网关代填认证凭据） |
 | `bastion_get_approval` | L1 | 查询已挂起的 L3 人工审批工单进度与执行回显 |
+| `bastion_verify_mfa` | L1 (认证解锁) | 提交用户飞书机器人收到的 6 位动态验证码，解锁当前智能体 MCP 授权访问窗口 |
 
 ---
 
