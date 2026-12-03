@@ -23,6 +23,7 @@ from app.config import APP_NAME, APP_VERSION
 from app.connectors import get_connector
 from app.database import (
     agent_can_access_asset,
+    agent_can_use_mcp_tool,
     append_session_event,
     authenticate_agent_token,
     close_mcp_session,
@@ -818,7 +819,35 @@ async def execute_mcp_tool(
     if active_jit:
         actor_label = f"{actor_label} [JIT:{active_jit['ticket_no']}]"
 
-    # 0D. Enforce Per-User Allowed MCP Tool Scope & Identity Verification Mode
+    # 0D. Enforce Token-Level Subset Scope + Per-User Allowed MCP Tool Scope & Identity Verification Mode
+    if not agent_can_use_mcp_tool(agent, tool_name) and not active_jit:
+        msg = f"个人令牌范围收敛拦截：当前 MCP 令牌 [{agent['name']}] 未开放工具或所属资产 [{tool_name}]"
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="policy_decision",
+            method_or_tool=tool_name,
+            risk_level="BLOCKED",
+            summary=msg,
+            payload_obj={"agent_allowed_mcp_tools": agent.get("allowed_mcp_tools"), "agent_allowed_asset_ids": agent.get("allowed_asset_ids")},
+            is_blocked=True,
+        )
+        record_audit_log(
+            session_id=session_id,
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            tool_name=tool_name,
+            action_summary=f"拦截超出个人令牌勾选子集的调用: {tool_name}",
+            request_payload=req_json_str,
+            risk_level="BLOCKED",
+            decision="unauthorized",
+            status_code=403,
+            output_excerpt=msg,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(msg, is_error=True)
+
     if dir_user:
         if not user_can_use_mcp_tool(dir_user, tool_name) and not active_jit:
             msg = (
@@ -2594,11 +2623,16 @@ async def handle_jsonrpc_message(
 
             if dir_user:
                 has_jit = find_active_jit_grant(agent_id=agent["id"], dir_username=dir_user["username"]) is not None
-                filtered_tools = all_tools if has_jit else [t for t in all_tools if user_can_use_mcp_tool(dir_user, t["name"])]
+                filtered_tools = [
+                    t
+                    for t in all_tools
+                    if (has_jit or agent_can_use_mcp_tool(agent, t["name"]))
+                    and (has_jit or user_can_use_mcp_tool(dir_user, t["name"]))
+                ]
             elif agent.get("require_user_match") or header_user_hint:
                 filtered_tools = [t for t in MCP_TOOLS_SCHEMA if t["name"] in ("bastion_authenticate_user", "bastion_verify_mfa")]
             else:
-                filtered_tools = all_tools
+                filtered_tools = [t for t in all_tools if agent_can_use_mcp_tool(agent, t["name"])]
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": filtered_tools}}
 
         elif method == "tools/call":

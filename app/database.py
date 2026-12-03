@@ -561,6 +561,9 @@ def init_db() -> None:
             ("mfa_recipient", "TEXT NOT NULL DEFAULT ''"),
             ("bound_user_id", "INTEGER DEFAULT NULL"),
             ("require_user_match", "INTEGER NOT NULL DEFAULT 0"),
+            ("allowed_mcp_tools", "TEXT NOT NULL DEFAULT '[\"*\"]'"),
+            ("expires_epoch", "INTEGER NOT NULL DEFAULT 0"),
+            ("expires_at", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in agent_cols:
                 conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_def}")
@@ -644,6 +647,38 @@ def init_db() -> None:
         conn.close()
 
 
+def classify_asset_group(category: str, protocol: str) -> str:
+    """Classify an asset into one of the unified pillars: `device`, `database`, or `system` (`mcp` lives in imported_mcp_servers)."""
+    cat = (category or "").strip().lower()
+    proto = (protocol or "").strip().lower()
+    if proto == "sql" or cat == "database":
+        return "database"
+    if proto == "portal" or cat in ("business_system", "system", "cloud", "virtualization"):
+        return "system"
+    if proto == "api" and cat not in ("security", "network", "linux", "windows"):
+        return "system"
+    return "device"
+
+
+def derive_asset_portal_url(asset_dict: Dict[str, Any]) -> str:
+    ext = asset_dict.get("extra_config") or {}
+    explicit = str(ext.get("portal_url") or "").strip()
+    if explicit:
+        return explicit
+    grp = classify_asset_group(asset_dict.get("category", ""), asset_dict.get("protocol", ""))
+    if grp != "system":
+        return ""
+    host = str(asset_dict.get("host") or "").strip()
+    if not host:
+        return ""
+    if host.startswith("http://") or host.startswith("https://"):
+        return host
+    port = int(asset_dict.get("port") or 443)
+    scheme = str(ext.get("scheme") or ("http" if port in (80, 8080, 3000) else "https")).strip().lower()
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    return f"{scheme}://{host}{'' if default_port else f':{port}'}"
+
+
 def serialize_asset(row: sqlite3.Row, include_cred_meta: bool = True) -> Dict[str, Any]:
     d = dict(row)
     enc = d.pop("encrypted_credentials", "")
@@ -653,6 +688,9 @@ def serialize_asset(row: sqlite3.Row, include_cred_meta: bool = True) -> Dict[st
         d["extra_config"] = {}
     d["enabled"] = bool(d.get("enabled"))
     d["is_honeypot"] = bool(d.get("is_honeypot"))
+    d["asset_group"] = classify_asset_group(d.get("category", ""), d.get("protocol", ""))
+    d["portal_url"] = derive_asset_portal_url(d)
+    d["api_enabled"] = d.get("protocol") == "api" and bool(d["extra_config"].get("api_enabled", True))
     if include_cred_meta:
         creds = decrypt_credentials(enc)
         d["credential_summary"] = mask_credential_summary(creds)
@@ -675,11 +713,16 @@ def get_asset_with_decrypted_creds(asset_id: int) -> Optional[tuple[Dict[str, An
 def serialize_agent(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
     d.pop("token_hash", None)
-    for json_field in ("allowed_zones", "allowed_asset_ids", "allowed_skill_categories"):
+    for json_field in ("allowed_zones", "allowed_asset_ids", "allowed_skill_categories", "allowed_mcp_tools"):
+        raw_val = d.get(json_field)
         try:
-            d[json_field] = json.loads(d.get(json_field) or '["*"]')
+            d[json_field] = json.loads(raw_val if raw_val is not None and raw_val != "" else '["*"]')
         except Exception:
             d[json_field] = ["*"]
+    exp_ep = int(d.get("expires_epoch") or 0)
+    d["expires_epoch"] = exp_ep
+    d["expires_at"] = str(d.get("expires_at") or "")
+    d["is_expired"] = bool(exp_ep > 0 and int(time.time()) >= exp_ep)
     d["enabled"] = bool(d.get("enabled"))
     d["require_l3_approval"] = bool(d.get("require_l3_approval"))
     d["require_user_match"] = bool(d.get("require_user_match"))
@@ -695,6 +738,9 @@ def authenticate_agent_token(raw_token: str) -> Optional[Dict[str, Any]]:
         row = conn.execute("SELECT * FROM agents WHERE token_hash = ? AND enabled = 1", (th,)).fetchone()
         if not row:
             return None
+        exp_ep = int(row["expires_epoch"] or 0) if "expires_epoch" in row.keys() else 0
+        if exp_ep > 0 and int(time.time()) >= exp_ep:
+            return None
         now = utc_now_iso()
         conn.execute("UPDATE agents SET last_used_at = ? WHERE id = ?", (now, row["id"]))
         conn.commit()
@@ -706,13 +752,52 @@ def authenticate_agent_token(raw_token: str) -> Optional[Dict[str, Any]]:
 def agent_can_access_asset(agent: Dict[str, Any], asset: Dict[str, Any]) -> bool:
     if not asset.get("enabled", True):
         return False
-    allowed_ids = agent.get("allowed_asset_ids") or ["*"]
+    raw_ids = agent.get("allowed_asset_ids")
+    allowed_ids = ["*"] if raw_ids is None else raw_ids
+    if not allowed_ids:
+        return False
     if "*" not in allowed_ids and asset["id"] not in allowed_ids and str(asset["id"]) not in [str(x) for x in allowed_ids]:
         return False
-    allowed_zones = agent.get("allowed_zones") or ["*"]
+    raw_zones = agent.get("allowed_zones")
+    allowed_zones = ["*"] if raw_zones is None else raw_zones
+    if not allowed_zones:
+        return False
     if "*" not in allowed_zones and asset.get("zone") not in allowed_zones:
         return False
     return True
+
+
+def agent_can_use_mcp_tool(agent: Dict[str, Any], tool_name: str) -> bool:
+    """Check whether a personal MCP token (`agent`) itself allows `tool_name` within its scoped subset."""
+    if tool_name in (
+        "bastion_verify_mfa",
+        "bastion_authenticate_user",
+        "bastion_get_approval",
+        "bastion_report_context",
+        "bastion_list_assets",
+        "bastion_list_skills",
+        "bastion_get_skill",
+    ):
+        return True
+    if tool_name in (
+        "bastion_exec_command",
+        "bastion_download_file",
+        "bastion_upload_file",
+        "bastion_exec_sql",
+        "bastion_call_api",
+    ):
+        raw_ids = agent.get("allowed_asset_ids")
+        allowed_ids = ["*"] if raw_ids is None else raw_ids
+        return len(allowed_ids) > 0
+    raw_mcp = agent.get("allowed_mcp_tools")
+    allowed_mcp = ["*"] if raw_mcp is None else [str(x) for x in raw_mcp]
+    if "*" in allowed_mcp or tool_name in allowed_mcp:
+        return True
+    if "__" in tool_name:
+        srv_slug = tool_name.split("__", 1)[0]
+        if f"mcp_server:{srv_slug}" in allowed_mcp:
+            return True
+    return False
 
 
 def record_audit_log(

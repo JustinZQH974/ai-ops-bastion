@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.6.2-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v2.0.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -102,6 +102,12 @@
 - **独立飞书姓名映射索引库与智能多维查人（零污染现有 AD 组织树）**：支持一键同步与缓存未命中自动刷新，按 **「姓名/英文名精确匹配 → 智能清洗括号与工号数字后缀 → 企业邮箱/账号前缀兜底与飞书 `batch_get_id` 实时反查」** 定位用户，首次唯一命中自动回写绑定 `feishu_open_id`。
 - **重名安全消歧与三大认证场景全覆盖**：同名员工自动结合企业邮箱、账号前缀与所属部门二次消歧，无法唯一区分时严格阻断绝不盲推；全面覆盖 **智能体 MCP 动态 MFA**（公共 Token 未传入人员时自动引导智能体先询问对话人姓名）、**员工个人自助门户飞书登录** 与 **后台管控台管理员登录二次认证**。
 
+### 17. 四大类统一资产中心、资产本位授权与个人门户业务系统/自助令牌架构 (`v2.0.0` 大版本重构)
+- **统一资产管理中心（四大资产支柱）**：将 **接入的设备（SSH/WinRM/Telnet）**、**接入的数据库（PG/MySQL/MSSQL/Oracle）**、**接入的业务系统（支持纯 Web 门户入口直达 + 后端 REST API 托管双模）** 与 **接入的 MCP 服务（Streamable HTTP / SSE / Stdio）** 统一纳入「资产管理中心」分类纳管。
+- **资产本位（Asset-Centric）人员与部门授权**：管理员在「组织架构与人员授权」中直接按四大类资产勾选分配访问权限与操作风险上限（`L1/L2/L3`），网关自动推导对应协议能力（MCP 资产支持整包或展开子工具授权），并自动合并同一自然人在已启用 AD 与飞书身份源下的有效权限。
+- **管理员不直接创建令牌（前后端双重安全收敛）**：管理后台移除创建与轮换令牌能力，改造为 **「用户令牌监管与吊销」** 只读风控台账（仅可审计、限流冻结与强制吊销），确保明文 MCP 令牌仅由员工本人在个人门户唯一生成并持有。
+- **个人门户「我的业务系统」卡片墙与子集/限时令牌**：员工登录个人门户后默认展示 **「我的业务系统」应用卡片墙（支持一键跳转访问）** 及获批的 MCP/数据库/设备资产，并可按资产子集、风险上限与有效期（`7天 / 30天 / 90天 / 长期有效`）自助创建个人 MCP 接入令牌。
+
 ---
 
 ## 快速部署（Docker Compose）
@@ -124,17 +130,16 @@ curl http://YOUR_SERVER_IP:8688/api/health
 
 ## 智能体 MCP 接入配置示例
 
-在管控台 **「智能体 MCP 授权」** 页面签发 Token 后，支持两种标准 MCP 协议传输模式：
+管理员在 **「组织架构与人员授权」** 中为员工分配资产访问权限后，员工登录 **「个人门户工作台」** 自助创建专属 MCP 接入令牌，支持两种标准 MCP 协议传输模式：
 
 ### 方式一：MCP Streamable HTTP（推荐，兼容 Claude / Cursor / Antigravity / Dify 等）
 ```json
 {
   "mcpServers": {
-    "ai-ops-bastion": {
+    "ai-ops-bastion-personal": {
       "url": "http://YOUR_SERVER_IP:8688/mcp",
       "headers": {
-        "Authorization": "Bearer mcp_bst_your_generated_agent_token",
-        "X-Bastion-User": "optional_ad_username_or_feishu_open_id"
+        "Authorization": "Bearer mcp_bst_your_personal_mcp_token"
       }
     }
   }

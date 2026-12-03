@@ -18,12 +18,12 @@ from app.database import get_conn, utc_now_iso
 
 PERMISSION_CATALOG: List[Dict[str, str]] = [
     {"code": "dashboard:view", "group": "监控态势", "label": "查看全景监控 Dashboard 与策略沙箱"},
-    {"code": "assets:view", "group": "资产管理", "label": "查看多协议设备与数据库资产"},
-    {"code": "assets:write", "group": "资产管理", "label": "纳管、编辑、移除资产与连通性探测"},
-    {"code": "directory:view", "group": "LDAP/AD与人员", "label": "查看 AD/飞书人员目录与资产授权矩阵"},
-    {"code": "directory:write", "group": "LDAP/AD与人员", "label": "同步 AD/飞书目录并配置人员 MCP/设备授权"},
-    {"code": "agents:view", "group": "智能体授权", "label": "查看智能体 MCP 接入列表"},
-    {"code": "agents:write", "group": "智能体授权", "label": "签发、编辑、轮换与吊销智能体 Token"},
+    {"code": "assets:view", "group": "资产管理", "label": "查看四大类资产（设备、数据库、业务系统与 MCP 服务）"},
+    {"code": "assets:write", "group": "资产管理", "label": "纳管、编辑、移除四大类资产与连通探测"},
+    {"code": "directory:view", "group": "LDAP/AD与人员", "label": "查看 AD/飞书人员目录与统一资产授权清单"},
+    {"code": "directory:write", "group": "LDAP/AD与人员", "label": "同步 AD/飞书目录并配置部门/人员资产访问权限"},
+    {"code": "agents:view", "group": "令牌风控", "label": "查看用户自助签发的 MCP 令牌监管台账"},
+    {"code": "agents:write", "group": "令牌风控", "label": "冻结、恢复与吊销异常用户 MCP 令牌"},
     {"code": "guardrails:view", "group": "安全防线", "label": "查看高危操作自动拦截规则"},
     {"code": "guardrails:write", "group": "安全防线", "label": "启停高危拦截引擎与维护自定义规则"},
     {"code": "skills:view", "group": "运维规范", "label": "查看运维 Skill (SOP) 规范库"},

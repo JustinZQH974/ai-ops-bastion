@@ -1562,37 +1562,96 @@ def update_department_grant(
 
 def compute_effective_user_grants(dir_user: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Merge an employee's direct grants with inherited grants from all ancestor departments
-    along their organizational hierarchy (`dept_key` -> `parent_key` -> ... -> root).
+    Merge an employee's direct grants across linked active identity records (same username / email / feishu_open_id)
+    with inherited grants from all ancestor departments, and automatically derive protocol gateway capabilities
+    from authorized Device / Database / Business System assets.
     """
-    direct_tools = list(dir_user.get("allowed_mcp_tools") or [])
-    direct_assets = [str(x) for x in (dir_user.get("allowed_asset_ids") or [])]
-    direct_zones = list(dir_user.get("allowed_zones") or [])
     risk_ord = {"L1": 1, "L2": 2, "L3": 3}
     ord_to_risk = {1: "L1", 2: "L2", 3: "L3"}
+
+    direct_tools: List[str] = []
+    direct_assets: List[str] = []
+    direct_zones: List[str] = []
+    eff_tools: List[str] = []
+    eff_assets: List[str] = []
+    eff_zones: List[str] = []
+    inherited_depts: List[str] = []
     max_ord = risk_ord.get(str(dir_user.get("max_risk_level") or "L1").upper(), 1)
 
-    eff_tools: List[str] = list(direct_tools)
-    eff_assets: List[str] = list(direct_assets)
-    eff_zones: List[str] = list(direct_zones)
-    inherited_depts: List[str] = []
+    active_sources = sorted(get_active_directory_sources())
+    conn = get_conn()
+    try:
+        profiles: List[Dict[str, Any]] = [dir_user]
+        uname = str(dir_user.get("username") or "").strip().lower()
+        uemail = str(dir_user.get("email") or "").strip().lower()
+        uoid = str(dir_user.get("feishu_open_id") or "").strip()
+        uid = dir_user.get("id")
 
-    src = (dir_user.get("identity_source") or "").strip().lower()
-    cur_dk = (dir_user.get("dept_key") or "").strip()
+        match_clauses: List[str] = []
+        match_params: List[Any] = []
+        if uname:
+            match_clauses.append("LOWER(username) = ?")
+            match_params.append(uname)
+        if uemail:
+            match_clauses.append("(email != '' AND LOWER(email) = ?)")
+            match_params.append(uemail)
+        if uoid:
+            match_clauses.append("(feishu_open_id != '' AND feishu_open_id = ?)")
+            match_params.append(uoid)
 
-    if src and cur_dk:
-        conn = get_conn()
-        try:
-            seen_dks: Set[str] = set()
-            while cur_dk and cur_dk not in seen_dks and len(seen_dks) < 20:
-                seen_dks.add(cur_dk)
+        if active_sources and match_clauses:
+            ph = ",".join("?" for _ in active_sources)
+            sib_rows = conn.execute(
+                f"""
+                SELECT * FROM directory_users
+                WHERE enabled = 1 AND identity_source IN ({ph})
+                  AND ({' OR '.join(match_clauses)})
+                """,
+                (*active_sources, *match_params),
+            ).fetchall()
+            for sr in sib_rows:
+                if uid is not None and sr["id"] == uid:
+                    continue
+                profiles.append(serialize_directory_user(sr))
+
+        seen_dks: Set[Tuple[str, str]] = set()
+        for prof in profiles:
+            p_rk = str(prof.get("max_risk_level") or "L1").upper()
+            if risk_ord.get(p_rk, 1) > max_ord:
+                max_ord = risk_ord[p_rk]
+
+            for t in (prof.get("allowed_mcp_tools") or []):
+                ts = str(t)
+                if ts not in direct_tools:
+                    direct_tools.append(ts)
+                if ts not in eff_tools:
+                    eff_tools.append(ts)
+            for a in (prof.get("allowed_asset_ids") or []):
+                as_str = str(a)
+                if as_str not in direct_assets:
+                    direct_assets.append(as_str)
+                if as_str not in eff_assets:
+                    eff_assets.append(as_str)
+            for z in (prof.get("allowed_zones") or []):
+                zs = str(z)
+                if zs not in direct_zones:
+                    direct_zones.append(zs)
+                if zs not in eff_zones:
+                    eff_zones.append(zs)
+
+            p_src = (prof.get("identity_source") or "").strip().lower()
+            cur_dk = (prof.get("dept_key") or "").strip()
+            hop = 0
+            while p_src and cur_dk and (p_src, cur_dk) not in seen_dks and hop < 20:
+                seen_dks.add((p_src, cur_dk))
+                hop += 1
                 row = conn.execute(
                     """
                     SELECT name, parent_key, allowed_mcp_tools, allowed_asset_ids, allowed_zones, max_risk_level
                     FROM directory_departments
                     WHERE identity_source = ? AND dept_key = ?
                     """,
-                    (src, cur_dk),
+                    (p_src, cur_dk),
                 ).fetchone()
                 if not row:
                     break
@@ -1602,7 +1661,8 @@ def compute_effective_user_grants(dir_user: Dict[str, Any]) -> Dict[str, Any]:
                 dr = (row["max_risk_level"] or "").strip().upper()
 
                 if dt or da or dz or dr:
-                    inherited_depts.append(row["name"])
+                    if row["name"] not in inherited_depts:
+                        inherited_depts.append(row["name"])
                 for x in dt:
                     if x not in eff_tools:
                         eff_tools.append(x)
@@ -1616,15 +1676,54 @@ def compute_effective_user_grants(dir_user: Dict[str, Any]) -> Dict[str, Any]:
                     max_ord = risk_ord[dr]
 
                 cur_dk = (row["parent_key"] or "").strip()
-        finally:
-            conn.close()
+
+        eff_risk_str = ord_to_risk.get(max_ord, "L1")
+
+        # Asset-Centric Protocol Derivation: granting an Asset automatically unlocks its protocol execution tool
+        if eff_assets or eff_zones:
+            asset_rows = conn.execute(
+                "SELECT id, protocol, zone, is_honeypot FROM assets WHERE enabled = 1"
+            ).fetchall()
+            wildcard_grant = ("*" in eff_assets) or ("*" in eff_zones)
+            eff_asset_set = set(eff_assets)
+            eff_zone_set = set(eff_zones)
+            matched_protos: Set[str] = set()
+            has_any_asset = wildcard_grant
+            for ar in asset_rows:
+                if ar["is_honeypot"]:
+                    continue
+                if wildcard_grant or str(ar["id"]) in eff_asset_set or (ar["zone"] or "") in eff_zone_set:
+                    has_any_asset = True
+                    matched_protos.add(str(ar["protocol"] or "").lower())
+
+            if has_any_asset:
+                for base_tool in ("bastion_list_assets", "bastion_list_skills", "bastion_get_skill"):
+                    if base_tool not in eff_tools:
+                        eff_tools.append(base_tool)
+            if matched_protos & {"ssh", "winrm", "telnet"}:
+                if "bastion_exec_command" not in eff_tools:
+                    eff_tools.append("bastion_exec_command")
+            if matched_protos & {"ssh", "winrm"}:
+                if "bastion_download_file" not in eff_tools:
+                    eff_tools.append("bastion_download_file")
+                if eff_risk_str == "L3" and "bastion_upload_file" not in eff_tools:
+                    eff_tools.append("bastion_upload_file")
+            if "sql" in matched_protos:
+                if "bastion_exec_sql" not in eff_tools:
+                    eff_tools.append("bastion_exec_sql")
+            if "api" in matched_protos:
+                if "bastion_call_api" not in eff_tools:
+                    eff_tools.append("bastion_call_api")
+    finally:
+        conn.close()
 
     return {
         "effective_mcp_tools": eff_tools,
         "effective_asset_ids": eff_assets,
         "effective_zones": eff_zones,
-        "effective_max_risk_level": ord_to_risk.get(max_ord, "L1"),
+        "effective_max_risk_level": eff_risk_str,
         "inherited_depts": inherited_depts,
+        "direct_mcp_tools": direct_tools,
         "direct_asset_ids": direct_assets,
         "direct_zones": direct_zones,
     }

@@ -5,7 +5,7 @@ from app.connectors.base import BaseConnector, ExecutionResult
 from app.connectors.ssh_conn import SSHConnector
 from app.connectors.telnet_conn import TelnetConnector
 from app.connectors.winrm_conn import WinRMConnector
-from app.connectors.api_conn import APIConnector
+from app.connectors.api_conn import APIConnector, PortalWebConnector
 from app.connectors.sql_conn import SQLConnector
 
 CONNECTORS: Dict[str, BaseConnector] = {
@@ -13,6 +13,7 @@ CONNECTORS: Dict[str, BaseConnector] = {
     "telnet": TelnetConnector(),
     "winrm": WinRMConnector(),
     "api": APIConnector(),
+    "portal": PortalWebConnector(),
     "sql": SQLConnector(),
 }
 

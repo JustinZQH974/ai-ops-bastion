@@ -8,6 +8,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
@@ -37,6 +38,7 @@ from app.connectors import CONNECTORS, get_connector
 from app.crypto import decrypt_credentials, encrypt_credentials
 from app.database import (
     append_session_event,
+    classify_asset_group,
     generate_agent_token,
     get_asset_with_decrypted_creds,
     get_conn,
@@ -57,6 +59,7 @@ from app.iam import (
     get_active_directory_sources,
     get_department_grant,
     get_descendant_dept_keys,
+    get_directory_user_by_id,
     get_provider_settings,
     purge_directory_source_data,
     hash_user_password,
@@ -299,7 +302,7 @@ class AssetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     category: str = Field(default="linux")
     protocol: str = Field(...)
-    host: str = Field(..., min_length=1)
+    host: str = Field(default="")
     port: int = Field(default=22, ge=1, le=65535)
     zone: str = Field(default="default")
     credentials: Dict[str, Any] = Field(default_factory=dict)
@@ -1057,7 +1060,10 @@ def list_directory_users(
         clauses.append("(username LIKE ? OR display_name LIKE ? OR email LIKE ? OR department LIKE ? OR dept_full_path LIKE ?)")
         params.extend([kw, kw, kw, kw, kw])
     if only_granted:
-        clauses.append("(allowed_asset_ids != '[]' OR allowed_zones != '[]' OR max_risk_level != 'L1')")
+        clauses.append(
+            "(allowed_asset_ids != '[]' OR allowed_zones != '[]' OR max_risk_level != 'L1' "
+            "OR (allowed_mcp_tools NOT IN ('[]', '[\"bastion_list_assets\",\"bastion_list_skills\",\"bastion_get_skill\"]')))"
+        )
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = get_conn()
@@ -1822,8 +1828,12 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
 
     conn = get_conn()
     try:
-        total_assets = conn.execute("SELECT COUNT(*) AS c FROM assets").fetchone()["c"]
-        enabled_assets = conn.execute("SELECT COUNT(*) AS c FROM assets WHERE enabled = 1").fetchone()["c"]
+        total_assets_db = conn.execute("SELECT COUNT(*) AS c FROM assets").fetchone()["c"]
+        enabled_assets_db = conn.execute("SELECT COUNT(*) AS c FROM assets WHERE enabled = 1").fetchone()["c"]
+        mcp_servers_total = conn.execute("SELECT COUNT(*) AS c FROM imported_mcp_servers").fetchone()["c"]
+        mcp_servers_enabled = conn.execute("SELECT COUNT(*) AS c FROM imported_mcp_servers WHERE enabled = 1").fetchone()["c"]
+        total_assets = total_assets_db + mcp_servers_total
+        enabled_assets = enabled_assets_db + mcp_servers_enabled
         active_agents = conn.execute("SELECT COUNT(*) AS c FROM agents WHERE enabled = 1").fetchone()["c"]
         active_skills = conn.execute("SELECT COUNT(*) AS c FROM skills WHERE enabled = 1").fetchone()["c"]
         total_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE enabled = 1").fetchone()["c"]
@@ -1840,7 +1850,14 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
 
         proto_map = {p: 0 for p in ("ssh", "winrm", "sql", "api", "telnet")}
         for r in conn.execute("SELECT protocol, COUNT(*) AS c FROM assets GROUP BY protocol").fetchall():
-            proto_map[r["protocol"]] = r["c"]
+            p_key = "api" if r["protocol"] == "portal" else r["protocol"]
+            if p_key in proto_map:
+                proto_map[p_key] += r["c"]
+
+        asset_group_map = {"device": 0, "database": 0, "system": 0, "mcp": mcp_servers_total}
+        for r in conn.execute("SELECT category, protocol, COUNT(*) AS c FROM assets GROUP BY category, protocol").fetchall():
+            g_key = classify_asset_group(r["category"], r["protocol"])
+            asset_group_map[g_key] = asset_group_map.get(g_key, 0) + r["c"]
 
         cat_map = {
             r["category"]: r["c"]
@@ -1953,6 +1970,7 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
             },
             "hourly_trend": hourly_trend,
             "by_protocol": proto_map,
+            "by_asset_group": asset_group_map,
             "by_category": cat_map,
             "by_risk_level": risk_map,
             "by_decision": decision_map,
@@ -1975,14 +1993,80 @@ def simulate_policy(req: PolicySimulateRequest, _user: Dict[str, Any] = Depends(
 
 # -------------------- Assets Management --------------------
 
+def _normalize_asset_endpoint(
+    category: str,
+    protocol: str,
+    host: str,
+    port: int,
+    extra_config: Optional[Dict[str, Any]],
+) -> tuple[str, int, Dict[str, Any]]:
+    ext = dict(extra_config or {})
+    portal_url = str(ext.get("portal_url") or "").strip()
+    clean_host = (host or "").strip()
+    clean_port = int(port or 443)
+
+    if portal_url and "://" not in portal_url:
+        portal_url = f"https://{portal_url}"
+        ext["portal_url"] = portal_url
+
+    if not clean_host and portal_url:
+        parsed = urlparse(portal_url)
+        clean_host = parsed.hostname or portal_url
+        clean_port = parsed.port or (80 if parsed.scheme == "http" else 443)
+        if "scheme" not in ext and parsed.scheme in ("http", "https"):
+            ext["scheme"] = parsed.scheme
+
+    if not clean_host:
+        raise HTTPException(status_code=400, detail="请填写资产连接地址 (Host) 或业务系统访问入口 URL")
+
+    return clean_host, clean_port, ext
+
+
 @app.get("/api/assets")
-def list_assets(_user: Dict[str, Any] = Depends(require_viewer)):
+def list_assets(
+    group: Optional[str] = Query(default=None),
+    _user: Dict[str, Any] = Depends(require_viewer),
+):
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM assets ORDER BY id DESC").fetchall()
-        return [serialize_asset(r, include_cred_meta=True) for r in rows]
+        items = [serialize_asset(r, include_cred_meta=True) for r in rows]
+        if group:
+            g_req = group.strip().lower()
+            items = [x for x in items if x.get("asset_group") == g_req]
+        return items
     finally:
         conn.close()
+
+
+@app.get("/api/assets/catalog")
+def list_unified_asset_catalog(_user: Dict[str, Any] = Depends(require_viewer)):
+    """Unified four-pillar asset catalog (`device`, `database`, `system`, `mcp`) for Admin Asset Center & Grants."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM assets ORDER BY id DESC").fetchall()
+        all_assets = [serialize_asset(r, include_cred_meta=True) for r in rows]
+    finally:
+        conn.close()
+
+    devices = [a for a in all_assets if a["asset_group"] == "device"]
+    databases = [a for a in all_assets if a["asset_group"] == "database"]
+    systems = [a for a in all_assets if a["asset_group"] == "system"]
+    mcps = list_imported_mcp_servers(enabled_only=False)
+
+    return {
+        "counts": {
+            "total": len(all_assets) + len(mcps),
+            "devices": len(devices),
+            "databases": len(databases),
+            "systems": len(systems),
+            "mcps": len(mcps),
+        },
+        "devices": devices,
+        "databases": databases,
+        "systems": systems,
+        "mcps": mcps,
+    }
 
 
 @app.post("/api/assets", status_code=201)
@@ -1990,6 +2074,9 @@ def create_asset(req: AssetCreateRequest, actor: Dict[str, Any] = Depends(requir
     proto = req.protocol.lower().strip()
     if proto not in CONNECTORS:
         raise HTTPException(status_code=400, detail=f"不支持的协议: {proto}")
+    clean_host, clean_port, norm_ext = _normalize_asset_endpoint(
+        req.category, proto, req.host, req.port, req.extra_config
+    )
     enc_creds = encrypt_credentials(req.credentials)
     now = utc_now_iso()
     conn = get_conn()
@@ -2005,11 +2092,11 @@ def create_asset(req: AssetCreateRequest, actor: Dict[str, Any] = Depends(requir
                 req.name.strip(),
                 req.category.strip(),
                 proto,
-                req.host.strip(),
-                req.port,
+                clean_host,
+                clean_port,
                 req.zone.strip() or "default",
                 enc_creds,
-                json.dumps(req.extra_config or {}, ensure_ascii=False),
+                json.dumps(norm_ext, ensure_ascii=False),
                 req.tags.strip(),
                 req.description.strip(),
                 1 if req.is_honeypot else 0,
@@ -2028,12 +2115,14 @@ def create_asset(req: AssetCreateRequest, actor: Dict[str, Any] = Depends(requir
             asset_name=row["name"],
             protocol=proto,
             tool_name="asset_create",
-            action_summary=f"新增纳管资产 [{row['name']}] ({proto}://{row['host']}:{row['port']}, 域={row['zone']})",
+            action_summary=f"新增纳管资产 [{row['name']}] ({proto}://{row['host']}:{row['port']}, 分类={row['category']}, 域={row['zone']})",
             risk_level="L1",
             decision="allowed",
             status_code=201,
         )
         return serialize_asset(row)
+    except HTTPException:
+        raise
     except Exception as exc:
         if "UNIQUE" in str(exc):
             raise HTTPException(status_code=409, detail=f"资产名称 [{req.name}] 已存在")
@@ -2047,6 +2136,7 @@ _ASSET_DEFAULT_PORTS = {
     "winrm": 5985,
     "telnet": 23,
     "api": 443,
+    "portal": 443,
     "sql": 3306,
 }
 _SQL_ENGINE_DEFAULT_PORTS = {
@@ -2061,7 +2151,8 @@ _PROTO_DEFAULT_CATEGORY = {
     "ssh": "linux",
     "winrm": "windows",
     "sql": "database",
-    "api": "cloud",
+    "api": "business_system",
+    "portal": "business_system",
     "telnet": "network",
 }
 
@@ -2435,11 +2526,16 @@ def update_asset(
         if new_proto not in CONNECTORS:
             raise HTTPException(status_code=400, detail=f"不支持的协议: {new_proto}")
 
-        new_extra = json.dumps(req.extra_config, ensure_ascii=False) if req.extra_config is not None else current["extra_config"]
+        merged_ext_obj = req.extra_config if req.extra_config is not None else json.loads(current["extra_config"] or "{}")
+        raw_host = req.host if req.host is not None else current["host"]
+        raw_port = req.port if req.port is not None else current["port"]
+        new_cat = (req.category if req.category is not None else current["category"]).strip()
+        new_host, new_port, norm_ext_obj = _normalize_asset_endpoint(
+            new_cat, new_proto, raw_host, raw_port, merged_ext_obj
+        )
+        new_extra = json.dumps(norm_ext_obj, ensure_ascii=False)
         new_hp = (1 if req.is_honeypot else 0) if req.is_honeypot is not None else int(current.get("is_honeypot") or 0)
         new_name = (req.name if req.name is not None else current["name"]).strip()
-        new_host = (req.host if req.host is not None else current["host"]).strip()
-        new_port = req.port if req.port is not None else current["port"]
         new_zone = (req.zone if req.zone is not None else current["zone"]).strip() or "default"
         new_enabled = (1 if req.enabled else 0) if req.enabled is not None else current["enabled"]
 
@@ -2453,7 +2549,7 @@ def update_asset(
             """,
             (
                 new_name,
-                (req.category if req.category is not None else current["category"]).strip(),
+                new_cat,
                 new_proto,
                 new_host,
                 new_port,
@@ -2538,13 +2634,13 @@ async def test_asset_connectivity(asset_id: int, _op: Dict[str, Any] = Depends(r
     }
 
 
-# -------------------- Agents (MCP Clients) Management --------------------
+# -------------------- User MCP Token Governance (Read / Freeze / Revoke ONLY — Admin Never Mints Tokens) --------------------
 
 def _enrich_agent_user_summary(conn: Any, agent_dict: Dict[str, Any]) -> Dict[str, Any]:
     b_uid = agent_dict.get("bound_user_id")
     if b_uid:
         u_row = conn.execute(
-            "SELECT id, username, display_name, identity_source, enabled FROM directory_users WHERE id = ?",
+            "SELECT id, username, display_name, email, department, dept_full_path, identity_source, enabled FROM directory_users WHERE id = ?",
             (b_uid,),
         ).fetchone()
         agent_dict["bound_user_summary"] = dict(u_row) if u_row else None
@@ -2563,146 +2659,99 @@ def list_agents(_user: Dict[str, Any] = Depends(require_viewer)):
         conn.close()
 
 
-@app.post("/api/agents", status_code=201)
-def create_agent(req: AgentCreateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
-    raw_token = generate_agent_token()
-    th = hash_agent_token(raw_token)
-    prefix = raw_token[:14] + "..."
-    now = utc_now_iso()
-    bound_uid = req.bound_user_id if req.bound_user_id and req.bound_user_id > 0 else None
-    conn = get_conn()
-    try:
-        if bound_uid:
-            u_exists = conn.execute("SELECT id FROM directory_users WHERE id = ?", (bound_uid,)).fetchone()
-            if not u_exists:
-                raise HTTPException(status_code=400, detail=f"绑定的企业授权人员 ID={bound_uid} 不存在")
-        cur = conn.execute(
-            """
-            INSERT INTO agents (
-                name, token_hash, token_prefix, max_risk_level, require_l3_approval,
-                mfa_policy, mfa_recipient, bound_user_id, require_user_match,
-                allowed_zones, allowed_asset_ids, allowed_skill_categories,
-                rate_limit_per_min, enabled, description, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                req.name.strip(),
-                th,
-                prefix,
-                req.max_risk_level,
-                1 if req.require_l3_approval else 0,
-                req.mfa_policy,
-                req.mfa_recipient.strip(),
-                bound_uid,
-                1 if req.require_user_match else 0,
-                json.dumps(req.allowed_zones or ["*"], ensure_ascii=False),
-                json.dumps(req.allowed_asset_ids or ["*"], ensure_ascii=False),
-                json.dumps(req.allowed_skill_categories or ["*"], ensure_ascii=False),
-                req.rate_limit_per_min,
-                1 if req.enabled else 0,
-                req.description.strip(),
-                now,
-            ),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM agents WHERE id = ?", (cur.lastrowid,)).fetchone()
-        data = _enrich_agent_user_summary(conn, serialize_agent(row))
-        data["plain_token"] = raw_token
-        return data
-    except HTTPException:
-        raise
-    except Exception as exc:
-        if "UNIQUE" in str(exc):
-            raise HTTPException(status_code=409, detail=f"智能体名称 [{req.name}] 已存在")
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+@app.post("/api/agents", status_code=403)
+def create_agent(req: AgentCreateRequest, _actor: Dict[str, Any] = Depends(require_viewer)):
+    raise HTTPException(
+        status_code=403,
+        detail="安全架构边界：管理员不直接创建 MCP 令牌。请在「组织架构与人员授权」中为用户分配资产（设备/数据库/业务系统/MCP）访问权限，由用户登录个人门户自助创建专属令牌。",
+    )
 
 
 @app.put("/api/agents/{agent_id}")
-def update_agent(agent_id: int, req: AgentUpdateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def update_agent(
+    agent_id: int,
+    req: AgentUpdateRequest,
+    actor: Dict[str, Any] = Depends(require_perm("agents:write", "iam:manage")),
+):
+    """Governance-only update: Admin may freeze/enable, adjust rate limit, MFA policy, or L3 approval requirement, never hijack ownership or escalate user scope."""
+    if "bound_user_id" in req.model_fields_set:
+        raise HTTPException(status_code=403, detail="安全架构边界：禁止管理员修改个人令牌归属员工")
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail="智能体不存在")
+            raise HTTPException(status_code=404, detail="令牌记录不存在")
         c = dict(row)
 
-        if "bound_user_id" in req.model_fields_set:
-            new_bound_uid = req.bound_user_id if req.bound_user_id and req.bound_user_id > 0 else None
-            if new_bound_uid:
-                u_exists = conn.execute("SELECT id FROM directory_users WHERE id = ?", (new_bound_uid,)).fetchone()
-                if not u_exists:
-                    raise HTTPException(status_code=400, detail=f"绑定的企业授权人员 ID={new_bound_uid} 不存在")
-        else:
-            new_bound_uid = c.get("bound_user_id")
-
-        new_req_match = (
-            (1 if req.require_user_match else 0)
-            if req.require_user_match is not None
-            else c.get("require_user_match", 0)
-        )
+        new_enabled = (1 if req.enabled else 0) if req.enabled is not None else c["enabled"]
+        new_rate = req.rate_limit_per_min if req.rate_limit_per_min is not None else c["rate_limit_per_min"]
+        new_appr = (1 if req.require_l3_approval else 0) if req.require_l3_approval is not None else c["require_l3_approval"]
+        new_mfa = req.mfa_policy if req.mfa_policy is not None else c.get("mfa_policy", "inherit")
+        new_rec = req.mfa_recipient.strip() if req.mfa_recipient is not None else c.get("mfa_recipient", "")
+        new_desc = req.description if req.description is not None else c["description"]
 
         conn.execute(
             """
             UPDATE agents SET
-                name = ?, max_risk_level = ?, require_l3_approval = ?,
-                mfa_policy = ?, mfa_recipient = ?, bound_user_id = ?, require_user_match = ?,
-                allowed_zones = ?, allowed_asset_ids = ?, allowed_skill_categories = ?,
+                require_l3_approval = ?,
+                mfa_policy = ?, mfa_recipient = ?,
                 rate_limit_per_min = ?, enabled = ?, description = ?
             WHERE id = ?
             """,
             (
-                (req.name if req.name is not None else c["name"]).strip(),
-                req.max_risk_level if req.max_risk_level is not None else c["max_risk_level"],
-                (1 if req.require_l3_approval else 0) if req.require_l3_approval is not None else c["require_l3_approval"],
-                req.mfa_policy if req.mfa_policy is not None else c.get("mfa_policy", "inherit"),
-                req.mfa_recipient.strip() if req.mfa_recipient is not None else c.get("mfa_recipient", ""),
-                new_bound_uid,
-                new_req_match,
-                json.dumps(req.allowed_zones, ensure_ascii=False) if req.allowed_zones is not None else c["allowed_zones"],
-                json.dumps(req.allowed_asset_ids, ensure_ascii=False) if req.allowed_asset_ids is not None else c["allowed_asset_ids"],
-                json.dumps(req.allowed_skill_categories, ensure_ascii=False) if req.allowed_skill_categories is not None else c["allowed_skill_categories"],
-                req.rate_limit_per_min if req.rate_limit_per_min is not None else c["rate_limit_per_min"],
-                (1 if req.enabled else 0) if req.enabled is not None else c["enabled"],
-                req.description if req.description is not None else c["description"],
+                new_appr,
+                new_mfa,
+                new_rec,
+                new_rate,
+                new_enabled,
+                new_desc,
                 agent_id,
             ),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=agent_id,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="admin_token_govern",
+            action_summary=f"管理员调整用户令牌风控状态 [{c['name']}] (enabled={bool(new_enabled)}, rate={new_rate}/min)",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
         return _enrich_agent_user_summary(conn, serialize_agent(updated))
     finally:
         conn.close()
 
 
-@app.post("/api/agents/{agent_id}/rotate-token")
-def rotate_agent_token(agent_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
-    raw_token = generate_agent_token()
-    th = hash_agent_token(raw_token)
-    prefix = raw_token[:14] + "..."
-    conn = get_conn()
-    try:
-        cur = conn.execute(
-            "UPDATE agents SET token_hash = ?, token_prefix = ? WHERE id = ?",
-            (th, prefix, agent_id),
-        )
-        conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="智能体不存在")
-        return {"id": agent_id, "token_prefix": prefix, "plain_token": raw_token}
-    finally:
-        conn.close()
+@app.post("/api/agents/{agent_id}/rotate-token", status_code=403)
+def rotate_agent_token(agent_id: int, _actor: Dict[str, Any] = Depends(require_viewer)):
+    raise HTTPException(
+        status_code=403,
+        detail="安全架构边界：管理员不可轮换或获取用户明文令牌；如发现异常或密钥泄露，请直接冻结或吊销该令牌。",
+    )
 
 
 @app.delete("/api/agents/{agent_id}")
-def delete_agent(agent_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+def delete_agent(agent_id: int, actor: Dict[str, Any] = Depends(require_perm("agents:write", "iam:manage"))):
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        old = conn.execute("SELECT name FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="令牌记录不存在")
+        conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
         conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="智能体不存在")
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=agent_id,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="admin_token_revoke",
+            action_summary=f"管理员强制吊销用户 MCP 令牌 [{old['name']}]",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
         return {"deleted": True, "id": agent_id}
     finally:
         conn.close()
@@ -3719,6 +3768,8 @@ def api_simulate_lateral_guard(
             conn.close()
 
     dir_user = resolve_directory_user(req.operator_user.strip()) if req.operator_user.strip() else None
+    if not dir_user and sim_agent.get("bound_user_id"):
+        dir_user = get_directory_user_by_id(int(sim_agent["bound_user_id"]))
     act_type = "sql" if src_asset["protocol"] == "sql" else "command"
 
     hit = inspect_lateral_movement(

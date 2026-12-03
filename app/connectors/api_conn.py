@@ -90,3 +90,49 @@ class APIConnector(BaseConnector):
         extra = asset.get("extra_config") or {}
         health_path = extra.get("health_path") or "/"
         return self.execute(asset, credentials, {"method": "GET", "endpoint_path": health_path, "timeout": 10})
+
+
+class PortalWebConnector(BaseConnector):
+    """Web Portal Entry Connector for Business Systems without backend API proxy."""
+
+    protocol = "portal"
+
+    def execute(self, asset: Dict[str, Any], credentials: Dict[str, Any], payload: Dict[str, Any]) -> ExecutionResult:
+        return ExecutionResult(
+            False,
+            400,
+            "",
+            f"业务系统 [{asset.get('name')}] 为纯 Web 门户入口资产（未开启后端 API 代理托管），请在个人门户直接点击进入访问",
+            0,
+        )
+
+    def test_connection(self, asset: Dict[str, Any], credentials: Dict[str, Any]) -> ExecutionResult:
+        t0 = time.perf_counter()
+        extra = asset.get("extra_config") or {}
+        portal_url = (extra.get("portal_url") or "").strip()
+        if not portal_url:
+            scheme = extra.get("scheme") or ("https" if int(asset.get("port") or 443) != 80 else "http")
+            host = (asset.get("host") or "").strip()
+            port = int(asset.get("port") or (443 if scheme == "https" else 80))
+            if host.startswith("http://") or host.startswith("https://"):
+                portal_url = host
+            else:
+                default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+                portal_url = f"{scheme}://{host}{'' if default_port else f':{port}'}/"
+        verify_ssl = bool(extra.get("verify_ssl", False))
+        try:
+            with httpx.Client(verify=verify_ssl, timeout=10, follow_redirects=False) as client:
+                resp = client.get(portal_url)
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            ok = 200 <= resp.status_code < 405
+            return ExecutionResult(
+                success=ok,
+                exit_code=resp.status_code,
+                output=f"业务系统入口可达: HTTP {resp.status_code} ({portal_url})",
+                error="" if ok else f"业务系统入口返回异常状态码: HTTP {resp.status_code}",
+                duration_ms=elapsed,
+            )
+        except Exception as exc:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(False, -1, "", f"业务系统入口探测异常: {exc}", elapsed)
+

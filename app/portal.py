@@ -14,6 +14,7 @@ import hmac
 import json
 import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -40,7 +41,7 @@ from app.iam import (
 )
 from app.jit_service import find_active_jit_grant, list_jit_grants
 from app.mcp_gateway import MCP_TOOLS_SCHEMA
-from app.mcp_hub import list_active_imported_tools_for_gateway
+from app.mcp_hub import list_active_imported_tools_for_gateway, list_imported_mcp_servers
 from app.mfa import send_feishu_mfa_notification
 from app.policy import RISK_LEVEL_ORDER
 
@@ -65,13 +66,17 @@ class PortalLoginRequest(BaseModel):
 class PersonalTokenCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
     max_risk_level: str = Field(default="L1", pattern="^(L1|L2|L3)$")
-    allowed_asset_ids: List[Any] = Field(default_factory=lambda: ["*"])
+    allowed_asset_ids: Optional[List[Any]] = Field(default=None)
+    allowed_mcp_tools: Optional[List[str]] = Field(default=None)
+    expires_in_days: int = Field(default=0, ge=0, le=3650)
     description: str = Field(default="", max_length=200)
 
 
 class PersonalTokenUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=2, max_length=80)
     max_risk_level: Optional[str] = Field(default=None, pattern="^(L1|L2|L3)$")
+    allowed_asset_ids: Optional[List[Any]] = None
+    allowed_mcp_tools: Optional[List[str]] = None
     description: Optional[str] = Field(default=None, max_length=200)
     enabled: Optional[bool] = None
 
@@ -284,6 +289,8 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
     eff_grants = compute_effective_user_grants(me)
     direct_ids = set(eff_grants["direct_asset_ids"])
     direct_zones = set(eff_grants["direct_zones"])
+    direct_mcp_set = set(eff_grants.get("direct_mcp_tools") or [])
+    eff_mcp_set = set(eff_grants.get("effective_mcp_tools") or [])
 
     # 1. Authorized Assets (direct + department-inherited + active JIT grants; never expose honeypots or raw credentials!)
     my_assets: List[Dict[str, Any]] = []
@@ -305,7 +312,11 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
             "id": a["id"],
             "name": a["name"],
             "category": a["category"],
+            "asset_group": a["asset_group"],
             "protocol": a["protocol"],
+            "portal_url": a.get("portal_url") or "",
+            "api_enabled": bool(a.get("api_enabled")),
+            "system_type": str(ext.get("system_type") or ""),
             "db_engine": ext.get("db_engine", "") if a["protocol"] == "sql" else "",
             "host": a["host"],
             "port": a["port"],
@@ -317,6 +328,51 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
             "jit_expires_at": jit_grant["expires_at"] if jit_grant else None,
         }
         my_assets.append(item)
+
+    my_systems = [x for x in my_assets if x["asset_group"] == "system"]
+    my_databases = [x for x in my_assets if x["asset_group"] == "database"]
+    my_devices = [x for x in my_assets if x["asset_group"] == "device"]
+
+    # 1B. Authorized MCP Server Assets (`imported_mcp_servers`)
+    my_mcp_servers: List[Dict[str, Any]] = []
+    for srv in list_imported_mcp_servers(enabled_only=True):
+        srv_token = f"mcp_server:{srv['slug']}"
+        whole_granted = ("*" in eff_mcp_set) or (srv_token in eff_mcp_set)
+        granted_subtools = []
+        for tl in srv.get("tools") or []:
+            if not tl.get("enabled") or tl.get("risk_level") == "BLOCKED":
+                continue
+            if whole_granted or user_can_use_mcp_tool(me, tl["qualified_name"]):
+                granted_subtools.append(
+                    {
+                        "qualified_name": tl["qualified_name"],
+                        "orig_name": tl["orig_name"],
+                        "risk_level": tl["risk_level"],
+                        "require_approval": tl["require_approval"],
+                        "description": tl["description"],
+                    }
+                )
+        if not whole_granted and not granted_subtools:
+            continue
+        is_direct_mcp = (
+            ("*" in direct_mcp_set)
+            or (srv_token in direct_mcp_set)
+            or any(t["qualified_name"] in direct_mcp_set for t in granted_subtools)
+        )
+        my_mcp_servers.append(
+            {
+                "id": srv["id"],
+                "slug": srv["slug"],
+                "name": srv["name"],
+                "asset_group": "mcp",
+                "transport_type": srv["transport_type"],
+                "description": srv["description"],
+                "whole_server_granted": whole_granted,
+                "grant_type": "permanent" if is_direct_mcp else "department_inherited",
+                "inherited_depts": eff_grants["inherited_depts"] if not is_direct_mcp else [],
+                "tools": granted_subtools,
+            }
+        )
 
     # 2. Authorized MCP Tools (built-in Bastion tools + imported custom MCP sub-tools!)
     internal_helper_tools = {"bastion_authenticate_user", "bastion_verify_mfa"}
@@ -345,6 +401,7 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
                 {
                     "name": ct["name"],
                     "source": "imported",
+                    "server_slug": meta.get("server_slug") or "",
                     "server_name": meta.get("server_name") or meta.get("server_slug") or "自定义 MCP",
                     "risk_level": meta.get("risk_level") or "L1",
                     "description": ct["description"],
@@ -387,12 +444,21 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
         "user": me_enriched,
         "summary": {
             "assets_count": len(my_assets),
+            "total_unified_assets_count": len(my_assets) + len(my_mcp_servers),
+            "business_systems_count": len(my_systems),
+            "mcp_servers_count": len(my_mcp_servers),
+            "databases_count": len(my_databases),
+            "devices_count": len(my_devices),
             "mcp_tools_count": len(my_tools),
             "skills_count": len(my_skills),
             "personal_tokens_count": personal_tokens_cnt,
             "max_personal_tokens": MAX_PERSONAL_TOKENS_PER_USER,
             "active_jit_count": len(my_jits),
         },
+        "authorized_business_systems": my_systems,
+        "authorized_mcp_servers": my_mcp_servers,
+        "authorized_databases": my_databases,
+        "authorized_devices": my_devices,
         "authorized_assets": my_assets,
         "authorized_mcp_tools": my_tools,
         "authorized_skills": my_skills,
@@ -422,7 +488,8 @@ def _validate_personal_token_scope(
     me: Dict[str, Any],
     requested_risk: str,
     requested_asset_ids: Optional[List[Any]] = None,
-) -> List[Any]:
+    requested_mcp_tools: Optional[List[str]] = None,
+) -> tuple[List[Any], List[str]]:
     eff_grants = compute_effective_user_grants(me)
     eff_max_risk = eff_grants["effective_max_risk_level"]
     user_max_ord = RISK_LEVEL_ORDER.get(eff_max_risk.upper(), 1)
@@ -433,27 +500,56 @@ def _validate_personal_token_scope(
             detail=f"权限收敛保护：个人 Token 最高风险等级 ({requested_risk}) 不能超过您本人及所属部门获批的最高等级 ({eff_max_risk})",
         )
 
-    if not requested_asset_ids or "*" in [str(x) for x in requested_asset_ids]:
-        # Wildcard on the token still strictly intersects with `me` (bound_user_id) at MCP gateway runtime!
-        return ["*"]
+    # 1. Validate infrastructure / DB / Business System asset subset
+    if requested_asset_ids is None or "*" in [str(x) for x in requested_asset_ids]:
+        clean_asset_ids: List[Any] = ["*"]
+    elif len(requested_asset_ids) == 0:
+        clean_asset_ids = []
+    else:
+        conn = get_conn()
+        try:
+            clean_asset_ids = []
+            for raw_id in requested_asset_ids:
+                aid = int(raw_id)
+                arow = conn.execute("SELECT * FROM assets WHERE id = ? AND enabled = 1", (aid,)).fetchone()
+                if not arow:
+                    raise HTTPException(status_code=400, detail=f"所选资产 #{aid} 不存在或未启用")
+                a_dict = serialize_asset(arow, include_cred_meta=False)
+                has_jit = find_active_jit_grant(agent_id=0, dir_username=me["username"], asset_id=aid) is not None
+                if not user_can_access_asset(me, a_dict) and not has_jit:
+                    raise HTTPException(status_code=403, detail=f"越权拒绝：您本人未被授权访问资产 [{a_dict['name']}]，无法将其绑定到个人 Token")
+                clean_asset_ids.append(aid)
+        finally:
+            conn.close()
 
-    # Verify every explicitly selected asset ID is authorized for this employee
-    conn = get_conn()
-    try:
-        clean_ids: List[int] = []
-        for raw_id in requested_asset_ids:
-            aid = int(raw_id)
-            arow = conn.execute("SELECT * FROM assets WHERE id = ? AND enabled = 1", (aid,)).fetchone()
-            if not arow:
-                raise HTTPException(status_code=400, detail=f"所选资产 #{aid} 不存在或未启用")
-            a_dict = serialize_asset(arow, include_cred_meta=False)
-            has_jit = find_active_jit_grant(agent_id=0, dir_username=me["username"], asset_id=aid) is not None
-            if not user_can_access_asset(me, a_dict) and not has_jit:
-                raise HTTPException(status_code=403, detail=f"越权拒绝：您本人未被授权访问资产 [{a_dict['name']}]，无法将其绑定到个人 Token")
-            clean_ids.append(aid)
-        return clean_ids
-    finally:
-        conn.close()
+    # 2. Validate MCP Server / Tool subset
+    eff_mcp_set = set(eff_grants.get("effective_mcp_tools") or [])
+    if requested_mcp_tools is None or "*" in [str(x) for x in requested_mcp_tools]:
+        clean_mcp_tools: List[str] = ["*"]
+    elif len(requested_mcp_tools) == 0:
+        clean_mcp_tools = []
+    else:
+        clean_mcp_tools = []
+        for raw_t in requested_mcp_tools:
+            ts = str(raw_t).strip()
+            if not ts:
+                continue
+            if ts.startswith("mcp_server:"):
+                slug = ts.split(":", 1)[1].strip()
+                has_srv = (
+                    ("*" in eff_mcp_set)
+                    or (ts in eff_mcp_set)
+                    or any(x.startswith(f"{slug}__") for x in eff_mcp_set)
+                )
+                if not has_srv:
+                    raise HTTPException(status_code=403, detail=f"越权拒绝：您本人未被授权访问 MCP 服务资产 [{slug}]")
+            else:
+                if not user_can_use_mcp_tool(me, ts):
+                    raise HTTPException(status_code=403, detail=f"越权拒绝：您本人未被授权调用 MCP 工具 [{ts}]")
+            if ts not in clean_mcp_tools:
+                clean_mcp_tools.append(ts)
+
+    return clean_asset_ids, clean_mcp_tools
 
 
 @portal_router.get("/tokens")
@@ -475,7 +571,9 @@ def portal_create_personal_token(
     request: Request,
     me: Dict[str, Any] = Depends(require_portal_user),
 ):
-    validated_assets = _validate_personal_token_scope(me, req.max_risk_level, req.allowed_asset_ids)
+    validated_assets, validated_mcps = _validate_personal_token_scope(
+        me, req.max_risk_level, req.allowed_asset_ids, req.allowed_mcp_tools
+    )
 
     raw_name = req.name.strip()
     qualified_name = raw_name if raw_name.startswith(f"[{me['username']}]") else f"[{me['username']}] {raw_name}"
@@ -483,6 +581,9 @@ def portal_create_personal_token(
     th = hash_agent_token(raw_token)
     prefix = raw_token[:14] + "..."
     now = utc_now_iso()
+    exp_days = int(req.expires_in_days or 0)
+    exp_epoch = (int(time.time()) + exp_days * 86400) if exp_days > 0 else 0
+    exp_at = datetime.fromtimestamp(exp_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if exp_epoch > 0 else ""
 
     conn = get_conn()
     try:
@@ -498,9 +599,9 @@ def portal_create_personal_token(
             INSERT INTO agents (
                 name, token_hash, token_prefix, max_risk_level, require_l3_approval,
                 mfa_policy, mfa_recipient, bound_user_id, require_user_match,
-                allowed_zones, allowed_asset_ids, allowed_skill_categories,
-                rate_limit_per_min, enabled, description, created_at
-            ) VALUES (?, ?, ?, ?, 1, 'inherit', '', ?, 1, '["*"]', ?, ?, 30, 1, ?, ?)
+                allowed_zones, allowed_asset_ids, allowed_mcp_tools, allowed_skill_categories,
+                expires_epoch, expires_at, rate_limit_per_min, enabled, description, created_at
+            ) VALUES (?, ?, ?, ?, 1, 'inherit', '', ?, 1, '["*"]', ?, ?, ?, ?, ?, 30, 1, ?, ?)
             """,
             (
                 qualified_name,
@@ -509,7 +610,10 @@ def portal_create_personal_token(
                 req.max_risk_level.upper(),
                 me["id"],
                 json.dumps(validated_assets, ensure_ascii=False),
+                json.dumps(validated_mcps, ensure_ascii=False),
                 json.dumps(me.get("allowed_skill_categories") or ["*"], ensure_ascii=False),
+                exp_epoch,
+                exp_at,
                 (req.description.strip() or f"员工 {me['display_name']} 个人自助签发对接凭证"),
                 now,
             ),
@@ -527,12 +631,13 @@ def portal_create_personal_token(
     finally:
         conn.close()
 
+    ttl_desc = f"{exp_days}天" if exp_days > 0 else "长期有效"
     record_audit_log(
         event_category="iam_rbac",
         agent_id=data["id"],
         agent_name=f"员工:{me['username']} ({me['display_name']})",
         tool_name="portal_token_create",
-        action_summary=f"普通用户自助签发个人专属 MCP Token [{qualified_name}] (上限={req.max_risk_level}, 前缀={prefix})",
+        action_summary=f"普通用户自助签发个人专属 MCP Token [{qualified_name}] (上限={req.max_risk_level}, 有效期={ttl_desc}, 前缀={prefix})",
         risk_level="L1",
         decision="allowed",
         status_code=201,
@@ -599,7 +704,9 @@ def portal_update_personal_token(
         cur = dict(row)
 
         new_risk = req.max_risk_level.upper() if req.max_risk_level is not None else cur["max_risk_level"]
-        _validate_personal_token_scope(me, new_risk)
+        validated_assets, validated_mcps = _validate_personal_token_scope(
+            me, new_risk, req.allowed_asset_ids, req.allowed_mcp_tools
+        )
 
         new_name = cur["name"]
         if req.name is not None:
@@ -608,10 +715,25 @@ def portal_update_personal_token(
 
         new_desc = req.description.strip() if req.description is not None else cur["description"]
         new_en = (1 if req.enabled else 0) if req.enabled is not None else cur["enabled"]
+        new_assets_json = (
+            json.dumps(validated_assets, ensure_ascii=False)
+            if req.allowed_asset_ids is not None
+            else cur["allowed_asset_ids"]
+        )
+        new_mcps_json = (
+            json.dumps(validated_mcps, ensure_ascii=False)
+            if req.allowed_mcp_tools is not None
+            else (cur.get("allowed_mcp_tools") or '["*"]')
+        )
 
         conn.execute(
-            "UPDATE agents SET name = ?, max_risk_level = ?, description = ?, enabled = ? WHERE id = ? AND bound_user_id = ?",
-            (new_name, new_risk, new_desc, new_en, token_id, me["id"]),
+            """
+            UPDATE agents SET
+                name = ?, max_risk_level = ?, allowed_asset_ids = ?, allowed_mcp_tools = ?,
+                description = ?, enabled = ?
+            WHERE id = ? AND bound_user_id = ?
+            """,
+            (new_name, new_risk, new_assets_json, new_mcps_json, new_desc, new_en, token_id, me["id"]),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM agents WHERE id = ?", (token_id,)).fetchone()

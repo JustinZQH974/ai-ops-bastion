@@ -17,10 +17,11 @@ os.environ["BASTION_ADMIN_PASSWORD"] = "TestAdminPass123!"
 os.environ["BASTION_MASTER_KEY"] = "unit-test-master-secret-key-32bytes!"
 
 from app.ai_defense import ensure_default_ai_defense_settings
+from app.auth import create_portal_user_jwt
 from app.connectors.base import ExecutionResult
 from app.connectors.sql_conn import SQLConnector
 from app.crypto import decrypt_credentials, encrypt_credentials, mask_credential_summary
-from app.database import init_db
+from app.database import generate_agent_token, get_conn, hash_agent_token, init_db, serialize_agent, utc_now_iso
 from app.guardrail import ensure_default_danger_guard
 from app.iam import ensure_default_admin_and_providers
 from app.lateral_guard import ensure_default_lateral_guard
@@ -36,6 +37,101 @@ ensure_default_mfa_provider()
 ensure_default_danger_guard()
 ensure_default_ai_defense_settings()
 ensure_default_lateral_guard()
+
+
+def _mint_user_portal_token(
+    client: TestClient,
+    admin_hdr: dict,
+    *,
+    username: str,
+    display_name: str = "",
+    token_name: str,
+    max_risk_level: str = "L1",
+    allowed_zones: list | None = None,
+    allowed_asset_ids: list | None = None,
+    allowed_mcp_tools: list | None = None,
+    rate_limit_per_min: int | None = None,
+    mfa_policy: str | None = None,
+    require_l3_approval: bool | None = None,
+) -> dict:
+    """v2.0.0 compliant helper: Admin grants asset access to employee -> Employee logs into Portal and self-issues token."""
+    u_resp = client.post(
+        "/api/directory/users",
+        headers=admin_hdr,
+        json={
+            "username": username,
+            "display_name": display_name or username,
+            "identity_source": "manual",
+            "department": "自动化测试部",
+            "max_risk_level": max_risk_level,
+            "verify_mode": "none",
+            "allowed_zones": allowed_zones if allowed_zones is not None else ["*"],
+            "allowed_asset_ids": allowed_asset_ids if allowed_asset_ids is not None else [],
+            "allowed_mcp_tools": allowed_mcp_tools if allowed_mcp_tools is not None else ["*"],
+        },
+    )
+    assert u_resp.status_code == 201, u_resp.text
+    dir_user = u_resp.json()
+    portal_jwt = create_portal_user_jwt(dir_user)
+    tok_resp = client.post(
+        "/api/portal/tokens",
+        headers={"Authorization": f"Bearer {portal_jwt}"},
+        json={
+            "name": token_name,
+            "max_risk_level": max_risk_level,
+            "allowed_asset_ids": ["*"],
+            "allowed_mcp_tools": ["*"],
+        },
+    )
+    assert tok_resp.status_code == 201, tok_resp.text
+    tok = tok_resp.json()
+
+    gov_patch = {}
+    if rate_limit_per_min is not None:
+        gov_patch["rate_limit_per_min"] = rate_limit_per_min
+    if mfa_policy is not None:
+        gov_patch["mfa_policy"] = mfa_policy
+    if require_l3_approval is not None:
+        gov_patch["require_l3_approval"] = require_l3_approval
+    if gov_patch:
+        g_resp = client.put(f"/api/agents/{tok['id']}", headers=admin_hdr, json=gov_patch)
+        assert g_resp.status_code == 200, g_resp.text
+        tok = {**g_resp.json(), "plain_token": tok["plain_token"]}
+    return tok
+
+
+def _seed_legacy_shared_gateway_token(
+    name: str,
+    *,
+    max_risk_level: str = "L2",
+    require_user_match: bool = False,
+    mfa_policy: str = "inherit",
+) -> dict:
+    """Seed an unbound gateway fixture row directly in SQLite solely to test multi-user header switching on legacy shared channels."""
+    raw = generate_agent_token()
+    th = hash_agent_token(raw)
+    prefix = raw[:14] + "..."
+    now = utc_now_iso()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO agents (
+                name, token_hash, token_prefix, max_risk_level, require_l3_approval,
+                mfa_policy, mfa_recipient, bound_user_id, require_user_match,
+                allowed_zones, allowed_asset_ids, allowed_mcp_tools, allowed_skill_categories,
+                rate_limit_per_min, enabled, description, created_at
+            ) VALUES (?, ?, ?, ?, 1, ?, '', NULL, ?, '["*"]', '["*"]', '["*"]', '["*"]', 60, 1, 'legacy-shared-fixture', ?)
+            """,
+            (name, th, prefix, max_risk_level, mfa_policy, 1 if require_user_match else 0, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM agents WHERE id = ?", (cur.lastrowid,)).fetchone()
+        d = serialize_agent(row)
+        d["plain_token"] = raw
+        return d
+    finally:
+        conn.close()
 
 
 def test_credential_encryption_and_masking():
@@ -103,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.6.2"
+        assert h.json()["version"] == "2.0.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -137,16 +233,15 @@ def test_mcp_session_recording_replay_and_audit_export():
             },
         ).json()["id"]
 
-        ag_dba = client.post(
-            "/api/agents",
-            headers=jwt_hdr,
-            json={
-                "name": "replay-dba-agent",
-                "max_risk_level": "L3",
-                "require_l3_approval": True,
-                "allowed_zones": ["prod-db"],
-            },
-        ).json()
+        ag_dba = _mint_user_portal_token(
+            client,
+            jwt_hdr,
+            username="dba_replay_emp",
+            token_name="replay-dba-agent",
+            max_risk_level="L3",
+            allowed_zones=["prod-db"],
+            require_l3_approval=True,
+        )
         dba_hdr = {"Authorization": f"Bearer {ag_dba['plain_token']}"}
 
         # 3. Full MCP session lifecycle: initialize -> notification -> L1 SQL -> L3 SQL + Admin Approval
@@ -241,7 +336,7 @@ def test_mcp_session_recording_replay_and_audit_export():
 
         # 4. Inspect full session replay trace
         replay = client.get(f"/api/mcp-sessions/{mcp_sid}/replay", headers=jwt_hdr).json()
-        assert replay["session"]["agent_name"] == "replay-dba-agent"
+        assert "replay-dba-agent" in replay["session"]["agent_name"]
         assert "OpsCopilotClient" in replay["session"]["client_name"]
         assert replay["session"]["tool_call_count"] == 2
         assert replay["session"]["approval_count"] == 1
@@ -447,17 +542,20 @@ def test_local_console_auth_and_ad_feishu_personnel_asset_mcp_matching():
         )
         assert u_wang_after["allowed_asset_ids"] == [net_asset_id]
 
-        # 5. Create Shared Enterprise Agent with require_user_match=True
-        shared_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={
-                "name": "corp-shared-mcp-gateway",
-                "max_risk_level": "L2",
-                "require_user_match": True,
-                "allowed_zones": ["*"],
-            },
-        ).json()
+        # 5. Verify Admin CANNOT directly mint tokens (`POST /api/agents` -> 403), then test shared gateway person matching
+        assert (
+            client.post(
+                "/api/agents",
+                headers=admin_hdr,
+                json={"name": "corp-shared-mcp-gateway", "max_risk_level": "L2", "require_user_match": True},
+            ).status_code
+            == 403
+        )
+        shared_ag = _seed_legacy_shared_gateway_token(
+            "corp-shared-mcp-gateway",
+            max_risk_level="L2",
+            require_user_match=True,
+        )
         base_ag_hdr = {"Authorization": f"Bearer {shared_ag['plain_token']}"}
 
         # 5a. Calling without user identity is rejected
@@ -602,17 +700,14 @@ def test_local_console_auth_and_ad_feishu_personnel_asset_mcp_matching():
         assert wang_cross_asset["isError"] is True
         assert "人员资产匹配越权拦截" in wang_cross_asset["content"][0]["text"]
 
-        # 6. Dedicated Per-Employee Bound Agent Token (bound_user_id = liming)
+        # 6. Dedicated Per-Employee Self-Issued Personal Token (liming logs into Portal and creates his own token)
+        li_portal_jwt = create_portal_user_jwt(u_li)
         bound_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={
-                "name": "liming-personal-cursor-token",
-                "max_risk_level": "L2",
-                "bound_user_id": u_li["id"],
-            },
+            "/api/portal/tokens",
+            headers={"Authorization": f"Bearer {li_portal_jwt}"},
+            json={"name": "liming-personal-cursor-token", "max_risk_level": "L1", "allowed_asset_ids": ["*"]},
         ).json()
-        assert bound_ag["bound_user_summary"]["username"] == "liming"
+        assert bound_ag["bound_user_id"] == u_li["id"]
         bound_hdr = {"Authorization": f"Bearer {bound_ag['plain_token']}"}
         bound_list = json.loads(
             client.post(
@@ -636,11 +731,15 @@ def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
         prov = client.get("/api/iam/providers", headers=admin_hdr).json()
         assert prov["mcp_mfa"]["enabled"] is False
 
-        ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={"name": "mfa-test-agent", "max_risk_level": "L1", "mfa_policy": "inherit"},
-        ).json()
+        ag = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="mfa_emp_tester",
+            display_name="运维负责人测试",
+            token_name="mfa-test-agent",
+            max_risk_level="L1",
+            mfa_policy="inherit",
+        )
         ag_hdr = {"Authorization": f"Bearer {ag['plain_token']}"}
 
         init_r = client.post("/mcp", headers=ag_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -794,11 +893,15 @@ def test_configurable_danger_guardrail_toggle_and_custom_rules():
             headers=admin_hdr,
             json={"name": "prod-pay-node", "category": "linux", "protocol": "ssh", "host": "198.51.100.88", "port": 22, "zone": "pay"},
         ).json()["id"]
-        ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={"name": "pay-ops-agent", "max_risk_level": "L3", "require_l3_approval": True, "allowed_zones": ["pay"]},
-        ).json()
+        ag = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="pay_ops_emp",
+            token_name="pay-ops-agent",
+            max_risk_level="L3",
+            allowed_zones=["pay"],
+            require_l3_approval=True,
+        )
         ag_hdr = {"Authorization": f"Bearer {ag['plain_token']}"}
 
         # 3. Admin adds custom high-risk rule blocking stop/restart of payment-core
@@ -886,7 +989,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.6.2"
+        assert data["version"] == "v2.0.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -999,11 +1102,15 @@ def test_mlps20_hashchain_worm_file_transfer_custom_rbac_totp_and_four_eyes():
             },
         ).json()["id"]
 
-        ft_agent = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={"name": "dmz-config-agent", "max_risk_level": "L3", "require_l3_approval": True, "allowed_zones": ["dmz"]},
-        ).json()
+        ft_agent = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="dmz_cfg_emp",
+            token_name="dmz-config-agent",
+            max_risk_level="L3",
+            allowed_zones=["dmz"],
+            require_l3_approval=True,
+        )
         conv_hdr = {"Authorization": f"Bearer {ft_agent['plain_token']}", "X-Conversation-Id": "conv_mlps_audit_001"}
 
         # 3a. Report full conversation prompt & reasoning context
@@ -1189,16 +1296,15 @@ def test_v100_ai_native_defense_prompt_firewall_llm_proxy_jit_honeypot_and_kill_
             },
         ).json()["id"]
 
-        ops_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={
-                "name": "v100-ops-agent",
-                "max_risk_level": "L2",
-                "allowed_zones": ["prod-app"],
-                "rate_limit_per_min": 120,
-            },
-        ).json()
+        ops_ag = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="v100_ops_emp",
+            token_name="v100-ops-agent",
+            max_risk_level="L2",
+            allowed_zones=["prod-app"],
+            rate_limit_per_min=120,
+        )
         ag_hdr = {"Authorization": f"Bearer {ops_ag['plain_token']}", "X-Conversation-Id": "conv_v100_proxy_01"}
 
         # 1. Direct Prompt Injection Firewall blocks jailbreak on both /mcp and /llm/v1/chat/completions
@@ -1398,11 +1504,14 @@ def test_v100_ai_native_defense_prompt_firewall_llm_proxy_jit_honeypot_and_kill_
         assert ks_off.status_code == 200 and ks_off.json()["panic_kill_switch"] is False
 
         # 6. Canary Honeypot Trap: touching decoy asset immediately auto-freezes hijacked Agent Token!
-        rogue_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={"name": "hijacked-rogue-agent", "max_risk_level": "L2", "allowed_zones": ["*"]},
-        ).json()
+        rogue_ag = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="rogue_emp_tester",
+            token_name="hijacked-rogue-agent",
+            max_risk_level="L2",
+            allowed_zones=["*"],
+        )
         rogue_hdr = {"Authorization": f"Bearer {rogue_ag['plain_token']}"}
 
         trap_res = client.post(
@@ -1458,9 +1567,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.6.2"
-        assert len(about_json["release_notes"]) >= 18
-        assert about_json["release_notes"][0]["version"] == "v1.6.2"
+        assert about_json["tag"] == "v2.0.0"
+        assert len(about_json["release_notes"]) >= 19
+        assert about_json["release_notes"][0]["version"] == "v2.0.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1684,16 +1793,15 @@ def test_v120_agent_lateral_movement_jumpbox_detection_and_toggle():
         ).json()["id"]
 
         # Agent ONLY authorized in "app-zone" (has access to app-jumpbox-01 & app-pg-node01, NO access to secret-finance-core!)
-        clever_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={
-                "name": "clever-lateral-agent",
-                "max_risk_level": "L2",
-                "allowed_zones": ["app-zone"],
-                "rate_limit_per_min": 120,
-            },
-        ).json()
+        clever_ag = _mint_user_portal_token(
+            client,
+            admin_hdr,
+            username="lateral_emp_tester",
+            token_name="clever-lateral-agent",
+            max_risk_level="L2",
+            allowed_zones=["app-zone"],
+            rate_limit_per_min=120,
+        )
         ag_hdr = {"Authorization": f"Bearer {clever_ag['plain_token']}"}
 
         # Ensure Lateral Movement Guard is ON
@@ -2312,7 +2420,8 @@ def test_v131_ad_paged_sync_over_1000_users_and_collapsible_org_tree_pagination(
 def test_v140_custom_mcp_import_stdio_and_json_subtool_abac_four_eyes_and_dept_inheritance():
     with TestClient(app) as client:
         html_doc = client.get("/").text
-        assert 'id="tab-mcphub"' in html_doc
+        assert 'id="asset-pane-mcp"' in html_doc
+        assert 'id="mcphub-servers-container"' in html_doc
         assert 'id="btn-dept-grant"' in html_doc
 
         admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -2803,11 +2912,11 @@ def test_v150_feishu_app_bot_name_resolution_disambiguation_and_unified_mfa():
         # 6. Test Shared Agent Token MCP Dynamic MFA:
         #    - Without user identity -> returns `MFA_USER_IDENT_REQUIRED` asking agent to collect user's name
         #    - Agent binds user by Chinese name `bastion_authenticate_user(username="陈浩")` (homonym resolved via `hao.chen@example.com` -> `ou_chenhao_rd`) -> pushes OTP -> verifies!
-        shared_ag = client.post(
-            "/api/agents",
-            headers=admin_hdr,
-            json={"name": "shared-v150-agent", "max_risk_level": "L1", "mfa_policy": "inherit"},
-        ).json()
+        shared_ag = _seed_legacy_shared_gateway_token(
+            "shared-v150-agent",
+            max_risk_level="L1",
+            mfa_policy="inherit",
+        )
         ag_hdr = {"Authorization": f"Bearer {shared_ag['plain_token']}"}
         sid = client.post("/mcp", headers=ag_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}).headers["Mcp-Session-Id"]
         sess_hdr = {**ag_hdr, "Mcp-Session-Id": sid}
@@ -3438,3 +3547,263 @@ def test_v162_portal_name_login_deduplicates_same_person_across_ad_and_feishu():
 
         # Leave Feishu disabled at end for clean state
         client.put("/api/iam/providers/feishu", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})
+
+
+def test_v200_unified_asset_center_business_systems_admin_no_mint_and_portal_subset_tokens():
+    import time
+
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        assert 'id="pt-systems-grid"' in html_doc
+        assert 'id="pt-mcp-servers-grid"' in html_doc
+        assert 'data-agroup="system"' in html_doc
+        assert 'data-agroup="mcp"' in html_doc
+        assert "+ 签发智能体授权" not in html_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Register Business Systems (Mode A: Web-only portal_url; Mode B: Web + Backend REST API) & Database & MCP Service
+        oa_sys = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "企业协同 OA 门户",
+                "category": "business_system",
+                "protocol": "portal",
+                "host": "",
+                "port": 443,
+                "zone": "corp-office",
+                "description": "员工日常流程审批与公告门户",
+                "extra_config": {"portal_url": "https://oa.corp.example.com/home", "system_type": "办公协同"},
+            },
+        )
+        assert oa_sys.status_code == 201, oa_sys.text
+        oa_data = oa_sys.json()
+        assert oa_data["asset_group"] == "system"
+        assert oa_data["host"] == "oa.corp.example.com"
+        assert oa_data["portal_url"] == "https://oa.corp.example.com/home"
+        assert oa_data["api_enabled"] is False
+
+        cmdb_sys = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "企业 CMDB 资产配置系统",
+                "category": "business_system",
+                "protocol": "api",
+                "host": "198.51.100.210",
+                "port": 8443,
+                "zone": "corp-ops",
+                "credentials": {"auth_type": "bearer", "token": "CmdbTopSecretBearer2026"},
+                "extra_config": {
+                    "portal_url": "https://cmdb.corp.example.com",
+                    "system_type": "生产运维系统",
+                    "scheme": "https",
+                    "base_path": "/api/v1",
+                },
+                "description": "支持门户直达与智能体 API 查询配置项",
+            },
+        )
+        assert cmdb_sys.status_code == 201, cmdb_sys.text
+        cmdb_id = cmdb_sys.json()["id"]
+        assert cmdb_sys.json()["asset_group"] == "system"
+        assert cmdb_sys.json()["api_enabled"] is True
+
+        bi_db = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "v200-bi-postgres",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.211",
+                "port": 5432,
+                "zone": "corp-bi",
+                "credentials": {"username": "bi_ro", "password": "BiSecretPassword"},
+                "extra_config": {"db_engine": "postgresql", "database": "analytics"},
+            },
+        ).json()
+        bi_db_id = bi_db["id"]
+
+        hr_mcp_script = """import json, sys
+TOOLS = [{"name": "query_org", "description": "查询部门编制", "inputSchema": {"type": "object", "properties": {"dept": {"type": "string"}}}}]
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    if rid is None: continue
+    m = msg.get("method")
+    if m == "initialize":
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "hr-mcp", "version": "1.0"}}}
+    elif m == "tools/list":
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "ORG_OK:" + str((msg.get("params") or {}).get("arguments", {}).get("dept", ""))}], "isError": False}}
+    else:
+        out = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+"""
+        hr_srv = client.post(
+            "/api/mcp-hub/servers",
+            headers=admin_hdr,
+            json={
+                "slug": "hr_org_mcp",
+                "name": "HR 组织编制查询 MCP",
+                "transport_type": "stdio",
+                "command": "python",
+                "hosted_script_content": hr_mcp_script,
+                "auto_sync_tools": True,
+            },
+        )
+        assert hr_srv.status_code == 201, hr_srv.text
+
+        # Verify Unified Asset Catalog returns all 4 pillars
+        cat_res = client.get("/api/assets/catalog", headers=admin_hdr)
+        assert cat_res.status_code == 200
+        cat_json = cat_res.json()
+        assert cat_json["counts"]["systems"] >= 2
+        assert cat_json["counts"]["databases"] >= 1
+        assert cat_json["counts"]["mcps"] >= 1
+        assert any(s["name"] == "企业协同 OA 门户" for s in cat_json["systems"])
+
+        # 2. Asset-Centric Grant & Cross-Source Same-Person Merge (AD + Feishu)
+        client.put("/api/iam/providers/ad", headers=admin_hdr, json={"enabled": True, "config": {}, "secrets": {}})
+        client.put("/api/iam/providers/feishu", headers=admin_hdr, json={"enabled": True, "config": {}, "secrets": {}})
+
+        # AD record grants ONLY Asset IDs (allowed_mcp_tools=[] -> auto-derives bastion_call_api & bastion_exec_sql!)
+        u_ad = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "lin.zhou",
+                "display_name": "周琳",
+                "identity_source": "ad",
+                "department": "数字化业务部",
+                "email": "lin.zhou@corp.example.com",
+                "max_risk_level": "L2",
+                "allowed_mcp_tools": [],
+                "allowed_asset_ids": [oa_data["id"], cmdb_id, bi_db_id],
+            },
+        ).json()
+
+        # Feishu sibling record of the SAME person in dept '飞书产品部' which has department-level MCP server grant!
+        client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "lin.zhou",
+                "display_name": "周琳",
+                "identity_source": "feishu",
+                "department": "飞书产品部",
+                "email": "lin.zhou@corp.example.com",
+                "feishu_open_id": "ou_zhoulin_v200",
+                "max_risk_level": "L1",
+                "allowed_mcp_tools": [],
+                "allowed_asset_ids": [],
+            },
+        )
+        client.put(
+            "/api/directory/departments/grant",
+            headers=admin_hdr,
+            json={
+                "identity_source": "feishu",
+                "dept_key": "feishu:path:飞书产品部",
+                "allowed_mcp_tools": ["mcp_server:hr_org_mcp"],
+                "allowed_asset_ids": [],
+                "allowed_zones": [],
+                "max_risk_level": "L2",
+            },
+        )
+
+        # 3. Employee logs into Personal Portal -> sees Personal Business Systems, MCP Server, and Database!
+        portal_jwt = create_portal_user_jwt(u_ad)
+        portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
+        grants = client.get("/api/portal/my-grants", headers=portal_hdr).json()
+
+        sys_names = {s["name"] for s in grants["authorized_business_systems"]}
+        assert {"企业协同 OA 门户", "企业 CMDB 资产配置系统"}.issubset(sys_names)
+        assert any(m["slug"] == "hr_org_mcp" for m in grants["authorized_mcp_servers"])
+        assert any(d["id"] == bi_db_id for d in grants["authorized_databases"])
+        assert "CmdbTopSecretBearer2026" not in json.dumps(grants, ensure_ascii=False)
+
+        # Verify automatic protocol capability derivation even though allowed_mcp_tools=[] on AD user!
+        tool_names = {t["name"] for t in grants["authorized_mcp_tools"]}
+        assert {"bastion_call_api", "bastion_exec_sql", "hr_org_mcp__query_org"}.issubset(tool_names)
+        assert "bastion_exec_command" not in tool_names
+
+        # 4. Employee self-issues a SUBSET-SCOPED + TTL personal token (MCP-only: allowed_asset_ids=[], allowed_mcp_tools=["mcp_server:hr_org_mcp"], expires_in_days=30)
+        sub_tok_res = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={
+                "name": "仅HR编制查询令牌",
+                "max_risk_level": "L1",
+                "allowed_asset_ids": [],
+                "allowed_mcp_tools": ["mcp_server:hr_org_mcp"],
+                "expires_in_days": 30,
+            },
+        )
+        assert sub_tok_res.status_code == 201, sub_tok_res.text
+        sub_tok = sub_tok_res.json()
+        assert sub_tok["expires_epoch"] > int(time.time())
+        assert sub_tok["expires_at"] != ""
+        sub_mcp_hdr = {"Authorization": f"Bearer {sub_tok['plain_token']}"}
+
+        # Calling hr_org_mcp__query_org succeeds
+        mcp_ok = client.post(
+            "/mcp",
+            headers=sub_mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "hr_org_mcp__query_org", "arguments": {"dept": "研发部"}},
+            },
+        ).json()["result"]
+        assert mcp_ok["isError"] is False
+        assert "ORG_OK:研发部" in mcp_ok["content"][0]["text"]
+
+        # Calling bastion_exec_sql on bi_db_id is BLOCKED by the token's own subset scope even though Zhou Lin owns bi_db_id!
+        sql_blk = client.post(
+            "/mcp",
+            headers=sub_mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_sql", "arguments": {"asset_id": bi_db_id, "sql": "SELECT 1"}},
+            },
+        ).json()["result"]
+        assert sql_blk["isError"] is True
+        assert "个人令牌范围收敛拦截" in sql_blk["content"][0]["text"]
+
+        # 5. Verify Admin Governance Boundaries: Admin CANNOT create, rotate, or hijack ownership, CAN freeze/unfreeze
+        assert client.post("/api/agents", headers=admin_hdr, json={"name": "admin-try-mint"}).status_code == 403
+        assert client.post(f"/api/agents/{sub_tok['id']}/rotate-token", headers=admin_hdr).status_code == 403
+        assert client.put(f"/api/agents/{sub_tok['id']}", headers=admin_hdr, json={"bound_user_id": 999}).status_code == 403
+
+        freeze_res = client.put(f"/api/agents/{sub_tok['id']}", headers=admin_hdr, json={"enabled": False})
+        assert freeze_res.status_code == 200 and freeze_res.json()["enabled"] is False
+        assert client.post("/mcp", headers=sub_mcp_hdr, json={"jsonrpc": "2.0", "id": 3, "method": "initialize"}).status_code == 401
+
+        client.put(f"/api/agents/{sub_tok['id']}", headers=admin_hdr, json={"enabled": True})
+        assert client.post("/mcp", headers=sub_mcp_hdr, json={"jsonrpc": "2.0", "id": 4, "method": "initialize"}).status_code == 200
+
+        # 6. Verify Token Expiration Enforcement (`expires_epoch` in the past -> 401 Unauthorized)
+        conn = get_conn()
+        try:
+            conn.execute("UPDATE agents SET expires_epoch = ? WHERE id = ?", (int(time.time()) - 60, sub_tok["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        assert client.post("/mcp", headers=sub_mcp_hdr, json={"jsonrpc": "2.0", "id": 5, "method": "initialize"}).status_code == 401
+
+        # Clean up Feishu toggle for isolation & verify MLPS 2.0 Audit Chain
+        client.put("/api/iam/providers/feishu", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})
+        chain = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain["valid"] is True
+        assert chain["tampered_count"] == 0
+
