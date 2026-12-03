@@ -102,7 +102,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.3.0"
+        assert h.json()["version"] == "1.3.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -854,7 +854,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.3.0"
+        assert data["version"] == "v1.3.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1426,9 +1426,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.3.0"
-        assert len(about_json["release_notes"]) >= 7
-        assert about_json["release_notes"][0]["version"] == "v1.3.0"
+        assert about_json["tag"] == "v1.3.1"
+        assert len(about_json["release_notes"]) >= 8
+        assert about_json["release_notes"][0]["version"] == "v1.3.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -2134,6 +2134,110 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
         assert client.get("/api/portal/tokens", headers=portal_hdr).json() == []
 
         # 9. Verify MLPS 2.0 Hash Chain remains 100% valid across all Portal & Token lifecycle events
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v131_ad_paged_sync_over_1000_users_and_collapsible_org_tree_pagination():
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        js_doc = client.get("/static/app.js").text
+        for ui_id in (
+            'id="org-tree-search"',
+            'id="org-hide-empty"',
+            'id="dir-only-granted"',
+            'id="dir-page-size"',
+            'id="dir-pagination-bar"',
+        ):
+            assert ui_id in html_doc
+        assert "toggleOrgNodeExpand" in js_doc
+        assert "expandNextOrgLevel" in js_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Ensure AD provider is enabled for paged sync test
+        client.put(
+            "/api/iam/providers/ad",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "server_url": "ldap://ad.example.com:389",
+                    "auth_mode": "search_bind",
+                    "base_dn": "DC=example,DC=com",
+                    "bind_dn": "CN=svc_bastion,DC=example,DC=com",
+                    "sync_filter": "(&(objectClass=person)(objectClass=user))",
+                    "default_max_risk_level": "L1",
+                },
+                "secrets": {"bind_password": "MockBindPassword"},
+            },
+        )
+
+        # Simulate Active Directory with 3 RFC 2696 LDAP pages (500 + 500 + 350 = 1,350 users > 1,000 MaxPageSize!)
+        def _make_ad_entry(idx: int):
+            e = MagicMock()
+            div = f"Center_{(idx % 5) + 1}"
+            team = f"Dept_{(idx % 15) + 1}"
+            e.entry_dn = f"CN=Emp{idx},OU={team},OU={div},DC=example,DC=com"
+            e.sAMAccountName = f"ad_paged_u{idx:04d}"
+            e.userPrincipalName = f"ad_paged_u{idx:04d}@example.com"
+            e.displayName = f"员工{idx:04d}"
+            e.mail = f"ad_paged_u{idx:04d}@example.com"
+            e.department = team
+            return e
+
+        page1 = [_make_ad_entry(i) for i in range(1, 501)]
+        page2 = [_make_ad_entry(i) for i in range(501, 1001)]
+        page3 = [_make_ad_entry(i) for i in range(1001, 1351)]
+
+        paged_conn = MagicMock()
+
+        def _paged_search_side_effect(*args, **kwargs):
+            flt = kwargs.get("search_filter", "")
+            cookie = kwargs.get("paged_cookie")
+            if "organizationalUnit" in flt:
+                paged_conn.entries = []
+                paged_conn.result = {"controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b""}}}}
+                return True
+            if cookie is None:
+                paged_conn.entries = page1
+                paged_conn.result = {"controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b"ck_page_1"}}}}
+            elif cookie == b"ck_page_1":
+                paged_conn.entries = page2
+                paged_conn.result = {"controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b"ck_page_2"}}}}
+            else:
+                paged_conn.entries = page3
+                paged_conn.result = {"controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b""}}}}
+            return True
+
+        paged_conn.search.side_effect = _paged_search_side_effect
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", return_value=paged_conn
+        ):
+            sync_res = client.post("/api/directory/sync/ad", headers=admin_hdr)
+            assert sync_res.status_code == 200
+            sync_json = sync_res.json()
+            assert sync_json["synced_total"] == 1350
+            assert sync_json["ldap_pages_fetched"] >= 3
+
+        # Verify server-side pagination returns exact page slices + total > 1,350
+        p1 = client.get("/api/directory/users?source=ad&page=1&page_size=50", headers=admin_hdr).json()
+        assert len(p1["items"]) == 50
+        assert p1["total"] >= 1350
+        assert p1["total_pages"] >= 27
+
+        # Verify org-tree includes depth metadata & sorted multi-level hierarchy summing > 1,350 members
+        tree_res = client.get("/api/directory/org-tree?source=ad", headers=admin_hdr).json()
+        assert tree_res["total_users"] >= 1350
+        assert tree_res["trees"][0]["depth"] == 0
+        assert tree_res["trees"][0]["member_count"] >= 1350
+
+        # Verify `only_granted=true` filters down from 1,350+ users to only granted personnel
+        granted_only = client.get("/api/directory/users?only_granted=true&page=1&page_size=50", headers=admin_hdr).json()
+        assert granted_only["total"] < p1["total"]
+
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0

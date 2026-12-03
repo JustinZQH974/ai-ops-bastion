@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.3.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.3.1-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -79,7 +79,7 @@
 
 ### 12. 科学分组布局、统一系统配置中心、AD/飞书多级组织架构树同步与资产全字段编辑 (`v1.1.0+`)
 - **四域分组式粘性侧边栏导航**：按「监控与资产 / 组织与授权 / 安全与审计 / 平台管理」重构信息架构，新增独立 **「系统配置中心」** 菜单，统一收拢系统安全合规基线、AI 原生防御与网关参数、AD/飞书身份源与飞书 MFA 机器人对接、4 套可视化主题外观卡片及关于与版本演进说明。
-- **AD 与飞书多级组织架构树一致性同步**：自动同步 Active Directory 的多级 `OU` 组织单元与部门层级，以及飞书企业通讯录 `contact/v3/departments` 多级部门树，在「组织架构与人员授权」提供左侧树状组织导航联动筛选。
+- **AD 与飞书多级组织架构树一致性同步（支持万级人员分页同步与逐层折叠展开 `v1.3.1`）**：基于 RFC 2696 LDAP Simple Paged Results 游标分页与单事务批量落库，突破 AD 域控默认 `MaxPageSize=1000` 截断限制，支持 6000+ 乃至数万名域员工及多级 `OU` 秒级全量同步；「组织架构与人员授权」提供可逐层折叠/展开（▾/▸）、部门关键字搜索、隐藏空节点的多级部门树与服务端高速分页表格。
 - **多协议资产全字段编辑**：纳管资产列表支持点击「编辑」随时修改连接地址、端口、协议扩展参数、安全域、启停状态及局部更新或保留加密凭据。
 
 ### 13. 智能体跳板机横向移动识别与阻断引擎 (`v1.2.0+`，可随时开启/关闭)

@@ -1040,9 +1040,12 @@ window.removeAsset = async function (id) {
 /* -------------------- MCP Agents Authorization -------------------- */
 async function loadAgents() {
   try {
-    const [list, dirUsers] = await Promise.all([apiFetch("/api/agents"), apiFetch("/api/directory/users")]);
+    const [list, dirPage] = await Promise.all([
+      apiFetch("/api/agents"),
+      apiFetch("/api/directory/users?page=1&page_size=150"),
+    ]);
     cachedAgents = list;
-    cachedDirectoryUsers = dirUsers;
+    cachedDirectoryUsers = dirPage.items || [];
     const tbody = document.getElementById("agents-tbody");
     if (!list.length) {
       tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">尚未创建对外智能体授权，请点击右上角签发 MCP Token</td></tr>`;
@@ -1094,7 +1097,8 @@ window.onAgentMatchModeChange = function () {
 window.openAgentModal = async function (editId = null) {
   if (!cachedDirectoryUsers.length) {
     try {
-      cachedDirectoryUsers = await apiFetch("/api/directory/users");
+      const dRes = await apiFetch("/api/directory/users?page=1&page_size=150");
+      cachedDirectoryUsers = dRes.items || [];
     } catch (_e) {}
   }
   const ag = editId ? cachedAgents.find((x) => x.id === editId) : null;
@@ -1107,11 +1111,22 @@ window.openAgentModal = async function (editId = null) {
       : "agent_only"
     : "require_match";
 
-  const userOptions = cachedDirectoryUsers.length
-    ? cachedDirectoryUsers
+  // Ensure currently bound user appears in option list even if beyond first 150 rows
+  let optUsers = [...cachedDirectoryUsers];
+  if (ag?.bound_user_id && ag?.bound_user_summary && !optUsers.some((u) => u.id === ag.bound_user_id)) {
+    optUsers.unshift({
+      id: ag.bound_user_id,
+      identity_source: ag.bound_user_summary.identity_source || "ad",
+      display_name: ag.bound_user_summary.display_name || ag.bound_user_summary.username,
+      username: ag.bound_user_summary.username,
+    });
+  }
+
+  const userOptions = optUsers.length
+    ? optUsers
         .map(
           (u) =>
-            `<option value="${u.id}" ${ag?.bound_user_id === u.id ? "selected" : ""}>[${escapeHtml(u.identity_source.toUpperCase())}] ${escapeHtml(u.display_name)} (${escapeHtml(u.username)})</option>`
+            `<option value="${u.id}" ${ag?.bound_user_id === u.id ? "selected" : ""}>[${escapeHtml(String(u.identity_source).toUpperCase())}] ${escapeHtml(u.display_name)} (${escapeHtml(u.username)})</option>`
         )
         .join("")
     : `<option value="">尚未同步或录入企业授权人员，请先前往「人员与资产授权匹配」添加</option>`;
@@ -1130,7 +1145,8 @@ window.openAgentModal = async function (editId = null) {
         </select>
       </div>
       <div class="form-group ${initMode === "bound_user" ? "" : "hidden"}" id="ag-bound-user-wrap">
-        <label>选择绑定的企业人员（AD / 飞书目录）</label>
+        <label>选择绑定的企业人员（支持输入姓名/账号实时检索全库）</label>
+        <input type="text" id="ag-bound-kw" placeholder="输入姓名或域账号检索..." style="margin-bottom:6px;padding:6px 10px;font-size:12px;" oninput="searchBoundUsersForAgentModal()" />
         <select id="ag-bound-uid">${userOptions}</select>
       </div>
     </div>
@@ -1950,54 +1966,198 @@ window.exportAuditsCsv = async function () {
   }
 };
 
-/* -------------------- Enterprise Org Tree & Personnel Directory (AD / Feishu) -------------------- */
+/* -------------------- Enterprise Org Tree & Personnel Directory (AD / Feishu v1.3.1) -------------------- */
 let selectedOrgSource = "";
 let selectedOrgDeptKey = "";
 let selectedOrgDeptLabel = "全部组织架构节点";
 let cachedOrgTreeData = null;
+let expandedOrgKeys = new Set();
+let orgTreeInitializedForKey = "";
+let dirCurrentPage = 1;
+let dirTotalUsers = 0;
+let dirTotalPages = 1;
+
+window.searchBoundUsersForAgentModal = async function () {
+  const kw = document.getElementById("ag-bound-kw")?.value.trim() || "";
+  const sel = document.getElementById("ag-bound-uid");
+  if (!sel) return;
+  clearTimeout(window._agBoundSearchTimer);
+  window._agBoundSearchTimer = setTimeout(async () => {
+    try {
+      const qs = new URLSearchParams({ page: "1", page_size: "80" });
+      if (kw) qs.set("keyword", kw);
+      const dRes = await apiFetch(`/api/directory/users?${qs.toString()}`);
+      const items = dRes.items || [];
+      sel.innerHTML = items.length
+        ? items
+            .map(
+              (u) =>
+                `<option value="${u.id}">[${escapeHtml(String(u.identity_source).toUpperCase())}] ${escapeHtml(u.display_name)} (${escapeHtml(u.username)})</option>`
+            )
+            .join("")
+        : `<option value="">未检索到匹配员工</option>`;
+    } catch (_e) {}
+  }, 220);
+};
+
+function _nodeMapKey(node) {
+  return `${node.identity_source || ""}|${node.dept_key}`;
+}
+
+function _initDefaultExpandedNodes(trees, maxDepth = 1) {
+  expandedOrgKeys.clear();
+  function walk(list, depth) {
+    (list || []).forEach((n) => {
+      if (depth <= maxDepth && n.children && n.children.length) {
+        expandedOrgKeys.add(_nodeMapKey(n));
+        walk(n.children, depth + 1);
+      }
+    });
+  }
+  walk(trees, 0);
+}
+
+window.toggleOrgNodeExpand = function (ev, mapKey) {
+  if (ev) ev.stopPropagation();
+  if (expandedOrgKeys.has(mapKey)) {
+    expandedOrgKeys.delete(mapKey);
+  } else {
+    expandedOrgKeys.add(mapKey);
+  }
+  renderOrgTreeView();
+};
+
+window.expandNextOrgLevel = function () {
+  if (!cachedOrgTreeData?.trees) return;
+  const newlyAdded = [];
+  function walk(list) {
+    (list || []).forEach((n) => {
+      const mk = _nodeMapKey(n);
+      if (n.children && n.children.length) {
+        if (expandedOrgKeys.has(mk)) {
+          walk(n.children);
+        } else {
+          newlyAdded.push(mk);
+        }
+      }
+    });
+  }
+  walk(cachedOrgTreeData.trees);
+  newlyAdded.forEach((k) => expandedOrgKeys.add(k));
+  renderOrgTreeView();
+};
+
+window.expandAllOrgNodes = function () {
+  if (!cachedOrgTreeData?.trees) return;
+  function walk(list) {
+    (list || []).forEach((n) => {
+      if (n.children && n.children.length) {
+        expandedOrgKeys.add(_nodeMapKey(n));
+        walk(n.children);
+      }
+    });
+  }
+  walk(cachedOrgTreeData.trees);
+  renderOrgTreeView();
+};
+
+window.collapseAllOrgNodes = function () {
+  if (!cachedOrgTreeData?.trees) return;
+  // Collapse back to root level only so top domains remain visible
+  _initDefaultExpandedNodes(cachedOrgTreeData.trees, 0);
+  renderOrgTreeView();
+};
+
+window.onOrgTreeSearchInput = function () {
+  renderOrgTreeView();
+};
 
 window.selectOrgSourceFilter = function (src) {
   selectedOrgSource = src || "";
   selectedOrgDeptKey = "";
+  dirCurrentPage = 1;
   selectedOrgDeptLabel = src ? `全部 ${src.toUpperCase()} 组织节点` : "全部组织架构节点";
   const hiddenSel = document.getElementById("dir-source-filter");
   if (hiddenSel) hiddenSel.value = selectedOrgSource;
   document.querySelectorAll(".org-src-btn").forEach((b) => {
     b.classList.toggle("active", (b.dataset.orgSrc || "") === selectedOrgSource);
   });
+  orgTreeInitializedForKey = "";
   loadDirectoryCenter();
 };
 
-window.selectOrgDeptNode = function (deptKey, fullLabel, nodeSource = "") {
+window.selectOrgDeptNode = function (deptKey, fullLabel, nodeSource = "", mapKey = "") {
   selectedOrgDeptKey = deptKey || "";
   selectedOrgDeptLabel = fullLabel || "全部组织架构节点";
+  dirCurrentPage = 1;
+  if (mapKey) {
+    expandedOrgKeys.add(mapKey);
+  }
+  document.getElementById("dir-clear-dept-btn")?.classList.toggle("hidden", !selectedOrgDeptKey);
   renderOrgTreeView();
   loadDirectoryUsersOnly(nodeSource || selectedOrgSource);
 };
+
+function _filterTreeNodesForDisplay(nodes, kwLower, hideEmpty) {
+  if (!nodes || !nodes.length) return [];
+  const res = [];
+  for (const n of nodes) {
+    if (hideEmpty && (n.member_count ?? 0) === 0 && selectedOrgDeptKey !== n.dept_key) {
+      continue;
+    }
+    const filteredChildren = _filterTreeNodesForDisplay(n.children || [], kwLower, hideEmpty);
+    const selfMatch = !kwLower || String(n.name || "").toLowerCase().includes(kwLower);
+    if (selfMatch || filteredChildren.length > 0) {
+      res.push({
+        ...n,
+        _forceOpen: !!kwLower && filteredChildren.length > 0,
+        _displayChildren: selfMatch && kwLower && !filteredChildren.length ? [] : filteredChildren,
+      });
+    }
+  }
+  return res;
+}
 
 function renderOrgTreeNodesHtml(nodes) {
   if (!nodes || !nodes.length) return "";
   return nodes
     .map((n) => {
+      const mk = _nodeMapKey(n);
+      const children = n._displayChildren || [];
+      const hasChildren = children.length > 0;
+      const isExpanded = n._forceOpen || expandedOrgKeys.has(mk);
       const isAct = selectedOrgDeptKey === n.dept_key;
-      const srcTag = !selectedOrgSource
-        ? `<span style="font-size:10px;opacity:0.7;font-family:var(--font-mono);">[${escapeHtml(String(n.identity_source).toUpperCase())}]</span> `
+      const srcTag = !selectedOrgSource && (n.depth || 0) === 0
+        ? `<span style="font-size:10px;opacity:0.75;font-family:var(--font-mono);margin-right:3px;">[${escapeHtml(String(n.identity_source).toUpperCase())}]</span>`
         : "";
-      const childrenHtml =
-        n.children && n.children.length
-          ? `<div class="org-children">${renderOrgTreeNodesHtml(n.children)}</div>`
-          : "";
+
+      const safeMk = escapeHtml(mk).replace(/'/g, "\\'");
       const safeKey = escapeHtml(n.dept_key).replace(/'/g, "\\'");
       const safeFull = escapeHtml(n.full_path || n.name).replace(/'/g, "\\'");
       const safeSrc = escapeHtml(n.identity_source || "").replace(/'/g, "\\'");
+      const cnt = n.member_count ?? 0;
+
+      const toggleHtml = hasChildren
+        ? `<button type="button" class="org-toggle-btn ${isExpanded ? "expanded" : ""}" onclick="toggleOrgNodeExpand(event, '${safeMk}')" title="${isExpanded ? "折叠子部门" : "展开子部门"}">
+             <svg class="chev-svg" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
+           </button>`
+        : `<span class="org-leaf-spacer">·</span>`;
+
+      const childrenHtml = hasChildren && isExpanded
+        ? `<div class="org-children">${renderOrgTreeNodesHtml(children)}</div>`
+        : "";
+
       return `
         <div>
-          <button type="button" class="org-node-btn ${isAct ? "active" : ""}" onclick="selectOrgDeptNode('${safeKey}', '${safeFull}', '${safeSrc}')">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(n.full_path || n.name)}">
-              ${srcTag}${escapeHtml(n.name)}
-            </span>
-            <span class="org-count-pill">${n.member_count ?? 0}</span>
-          </button>
+          <div class="org-node-row">
+            ${toggleHtml}
+            <button type="button" class="org-node-btn ${isAct ? "active" : ""}" onclick="selectOrgDeptNode('${safeKey}', '${safeFull}', '${safeSrc}', '${safeMk}')">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(n.full_path || n.name)}">
+                ${srcTag}${escapeHtml(n.name)}
+              </span>
+              <span class="org-count-pill ${cnt === 0 ? "zero" : ""}">${cnt}</span>
+            </button>
+          </div>
           ${childrenHtml}
         </div>
       `;
@@ -2012,6 +2172,7 @@ function renderOrgTreeView() {
   if (banner) {
     banner.textContent = `当前范围：${selectedOrgDeptLabel}`;
   }
+  document.getElementById("dir-clear-dept-btn")?.classList.toggle("hidden", !selectedOrgDeptKey);
   if (!box || !cachedOrgTreeData) return;
 
   if (deptBadge) {
@@ -2020,17 +2181,33 @@ function renderOrgTreeView() {
 
   const allActive = !selectedOrgDeptKey;
   const allLabel = selectedOrgSource ? `全部 ${selectedOrgSource.toUpperCase()} 组织节点` : "全部组织架构节点";
-  const trees = cachedOrgTreeData.trees || [];
+  const rawTrees = cachedOrgTreeData.trees || [];
+  const initSig = `${selectedOrgSource}|${rawTrees.length}|${cachedOrgTreeData.total_departments || 0}`;
+  if (orgTreeInitializedForKey !== initSig) {
+    _initDefaultExpandedNodes(rawTrees, 1);
+    orgTreeInitializedForKey = initSig;
+  }
+
+  const kwLower = (document.getElementById("org-tree-search")?.value || "").trim().toLowerCase();
+  const hideEmpty = !!document.getElementById("org-hide-empty")?.checked;
+  const displayTrees = _filterTreeNodesForDisplay(rawTrees, kwLower, hideEmpty);
 
   box.innerHTML = `
-    <button type="button" class="org-node-btn ${allActive ? "active" : ""}" onclick="selectOrgDeptNode('', '${escapeHtml(allLabel)}')">
-      <span><strong>${escapeHtml(allLabel)}</strong></span>
-      <span class="org-count-pill">${cachedOrgTreeData.total_users ?? 0}</span>
-    </button>
+    <div class="org-node-row" style="margin-bottom:4px;">
+      <span class="org-leaf-spacer">◈</span>
+      <button type="button" class="org-node-btn ${allActive ? "active" : ""}" onclick="selectOrgDeptNode('', '${escapeHtml(allLabel)}')">
+        <span><strong>${escapeHtml(allLabel)}</strong></span>
+        <span class="org-count-pill">${cachedOrgTreeData.total_users ?? 0}</span>
+      </button>
+    </div>
     ${
-      trees.length
-        ? `<div style="margin-top:4px;">${renderOrgTreeNodesHtml(trees)}</div>`
-        : `<div style="font-size:12px;color:var(--text-muted);padding:14px 6px;text-align:center;">暂无已同步组织节点，可在「系统配置 -> 对接身份源」配置后同步 AD 或飞书架构</div>`
+      displayTrees.length
+        ? `<div>${renderOrgTreeNodesHtml(displayTrees)}</div>`
+        : `<div style="font-size:12px;color:var(--text-muted);padding:16px 8px;text-align:center;">${
+            rawTrees.length
+              ? "没有匹配当前搜索或过滤条件的部门节点"
+              : "暂无已同步组织节点，可在「系统配置 -> 对接身份源」配置后同步 AD 或飞书架构"
+          }</div>`
     }
   `;
 }
@@ -2092,91 +2269,160 @@ function populateIdentityProviderForms(prov) {
   }
 }
 
+window.resetDirPageAndLoad = function () {
+  dirCurrentPage = 1;
+  loadDirectoryUsersOnly();
+};
+
+window.resetDirFilters = function () {
+  const kwEl = document.getElementById("dir-kw-filter");
+  if (kwEl) kwEl.value = "";
+  const onlyChk = document.getElementById("dir-only-granted");
+  if (onlyChk) onlyChk.checked = false;
+  dirCurrentPage = 1;
+  loadDirectoryUsersOnly();
+};
+
+window.goToDirPage = function (targetPage) {
+  const p = Math.max(1, Math.min(dirTotalPages, Number(targetPage) || 1));
+  if (p === dirCurrentPage) return;
+  dirCurrentPage = p;
+  loadDirectoryUsersOnly();
+};
+
+function renderDirPaginationBar(total, page, pageSize, totalPages) {
+  const bar = document.getElementById("dir-pagination-bar");
+  if (!bar) return;
+  if (!total) {
+    bar.innerHTML = "";
+    return;
+  }
+  const startIdx = (page - 1) * pageSize + 1;
+  const endIdx = Math.min(total, page * pageSize);
+  bar.innerHTML = `
+    <div>显示第 <strong class="mono">${startIdx} - ${endIdx}</strong> 条 · 共 <strong class="mono">${total}</strong> 名员工</div>
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-secondary btn-sm" ${page <= 1 ? "disabled" : ""} onclick="goToDirPage(1)">首页</button>
+      <button type="button" class="btn btn-secondary btn-sm" ${page <= 1 ? "disabled" : ""} onclick="goToDirPage(${page - 1})">上一页</button>
+      <span class="mono" style="padding:0 6px;">第 <strong>${page}</strong> / ${totalPages} 页</span>
+      <button type="button" class="btn btn-secondary btn-sm" ${page >= totalPages ? "disabled" : ""} onclick="goToDirPage(${page + 1})">下一页</button>
+      <button type="button" class="btn btn-secondary btn-sm" ${page >= totalPages ? "disabled" : ""} onclick="goToDirPage(${totalPages})">末页</button>
+    </div>
+  `;
+}
+
 window.loadDirectoryUsersOnly = async function (overrideSource = null) {
   try {
     const src = overrideSource !== null ? overrideSource : selectedOrgSource;
     const kw = document.getElementById("dir-kw-filter")?.value.trim() || "";
-    const qs = new URLSearchParams();
+    const onlyGranted = !!document.getElementById("dir-only-granted")?.checked;
+    const pageSize = Number(document.getElementById("dir-page-size")?.value || 50);
+
+    const qs = new URLSearchParams({
+      page: String(dirCurrentPage),
+      page_size: String(pageSize),
+    });
     if (src) qs.set("source", src);
     if (selectedOrgDeptKey) qs.set("dept_key", selectedOrgDeptKey);
     if (kw) qs.set("keyword", kw);
+    if (onlyGranted) qs.set("only_granted", "true");
 
     const canWriteDir = userHasPerm("directory:write") || userHasPerm("iam:manage");
     document.getElementById("btn-add-dir-user")?.classList.toggle("hidden", !canWriteDir);
 
-    const [dirUsers, assets, tools] = await Promise.all([
+    const [pageData, assets, tools] = await Promise.all([
       apiFetch(`/api/directory/users?${qs.toString()}`),
       cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets"),
       cachedGrantableTools.length ? Promise.resolve(cachedGrantableTools) : apiFetch("/api/directory/mcp-tools"),
     ]);
+
+    const dirUsers = Array.isArray(pageData) ? pageData : pageData.items || [];
+    dirTotalUsers = Array.isArray(pageData) ? dirUsers.length : pageData.total ?? dirUsers.length;
+    dirTotalPages = Array.isArray(pageData) ? 1 : pageData.total_pages ?? 1;
+    dirCurrentPage = Array.isArray(pageData) ? 1 : pageData.page ?? dirCurrentPage;
+
     cachedDirectoryUsers = dirUsers;
     cachedAssets = assets;
     cachedGrantableTools = tools;
 
-    document.getElementById("dir-count-badge").textContent = `共 ${dirUsers.length} 名人员`;
+    document.getElementById("dir-count-badge").textContent = `共 ${dirTotalUsers} 名人员`;
 
     const assetNameMap = {};
     assets.forEach((a) => {
-      assetNameMap[String(a.id)] = `#${a.id} ${a.name} (${a.protocol})`;
+      assetNameMap[String(a.id)] = `#${a.id} ${a.name}`;
     });
 
     const verifyBadgeMap = {
-      none: '<span class="pill pill-proto">免密信任传入身份</span>',
-      ad_password: '<span class="pill pill-l2">实时核验 AD 口令</span>',
-      feishu_otp: '<span class="pill pill-l3">飞书动态码二次确认</span>',
+      none: '<span style="font-size:11px;color:var(--text-muted);">免密透传</span>',
+      ad_password: '<span class="pill pill-l2">AD口令核验</span>',
+      feishu_otp: '<span class="pill pill-l3">飞书OTP核验</span>',
     };
 
     const tbody = document.getElementById("dir-users-tbody");
     if (!dirUsers.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">当前组织架构节点下暂无人员，可通过顶部按钮一键同步 AD / 飞书架构，或点击右上角新增人员授权</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:24px;">当前组织架构节点或筛选条件下暂无人员</td></tr>`;
     } else {
       tbody.innerHTML = dirUsers
         .map((u) => {
           const toolsArr = u.allowed_mcp_tools || [];
-          const toolsSummary = toolsArr.includes("*")
-            ? '<span class="pill pill-l1">全部 MCP 工具 (*)</span>'
-            : toolsArr.length
-            ? toolsArr.map((t) => `<code style="margin-right:4px;">${escapeHtml(t.replace("bastion_", ""))}</code>`).join("")
-            : '<span class="pill pill-blocked">未分配工具</span>';
+          let toolsSummary = "";
+          if (toolsArr.includes("*")) {
+            toolsSummary = '<span class="pill pill-l1">全部工具 (*)</span>';
+          } else if (toolsArr.length) {
+            const shortNames = toolsArr.map((t) => t.replace("bastion_", ""));
+            const shown = shortNames.slice(0, 2).map((s) => `<code style="margin-right:3px;">${escapeHtml(s)}</code>`).join("");
+            const extra = shortNames.length > 2 ? `<span class="org-count-pill" title="${escapeHtml(shortNames.join(", "))}">+${shortNames.length - 2}</span>` : "";
+            toolsSummary = `${shown}${extra}`;
+          } else {
+            toolsSummary = '<span class="pill pill-blocked">未分配</span>';
+          }
 
           const aIds = (u.allowed_asset_ids || []).map(String);
           const aZones = u.allowed_zones || [];
-          let assetSummaryParts = [];
+          let assetSummary = "";
           if (aIds.includes("*") || aZones.includes("*")) {
-            assetSummaryParts.push('<span class="pill pill-l3">全部资产 (*)</span>');
+            assetSummary = '<span class="pill pill-l3">全部资产 (*)</span>';
+          } else if (aIds.length || aZones.length) {
+            const labels = [
+              ...aIds.map((id) => assetNameMap[id] || `#${id}`),
+              ...aZones.map((z) => `域:${z}`),
+            ];
+            const firstTwo = labels.slice(0, 2).map((lb) => `<code style="margin-right:3px;">${escapeHtml(lb)}</code>`).join("");
+            const more = labels.length > 2 ? `<span class="org-count-pill" title="${escapeHtml(labels.join(", "))}">+${labels.length - 2}</span>` : "";
+            assetSummary = `${firstTwo}${more}`;
           } else {
-            if (aIds.length) {
-              assetSummaryParts.push(
-                aIds.map((id) => `<code>${escapeHtml(assetNameMap[id] || "#" + id)}</code>`).join(" ")
-              );
-            }
-            if (aZones.length) {
-              assetSummaryParts.push(`安全域: <code>${escapeHtml(aZones.join(","))}</code>`);
-            }
+            assetSummary = '<span style="color:var(--text-muted);font-size:12px;">默认零资产</span>';
           }
-          const assetSummary = assetSummaryParts.length
-            ? assetSummaryParts.join(" · ")
-            : '<span style="color:var(--text-muted);font-size:12px;">零信任待分配</span>';
 
-          const deptPath = u.dept_full_path || u.department || "-";
+          const fullPath = u.dept_full_path || u.department || "-";
+          const pathParts = fullPath.split(" / ").filter(Boolean);
+          const leafDept = pathParts.length ? pathParts[pathParts.length - 1] : fullPath;
+          const parentPath = pathParts.length > 1 ? pathParts.slice(1, -1).join(" / ") : "";
 
           return `<tr>
-            <td class="mono">#${u.id}</td>
             <td>
-              <strong>${escapeHtml(u.display_name || u.username)}</strong>
-              <div class="mono" style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(u.username)}${u.feishu_open_id ? ` · ${escapeHtml(u.feishu_open_id.slice(0, 12))}...` : ""}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${escapeHtml(u.display_name || u.username)}</strong>
+                <span class="pill pill-proto" style="font-size:10px;padding:1px 5px;">${escapeHtml(String(u.identity_source).toUpperCase())}</span>
+              </div>
+              <div class="mono" style="font-size:11.5px;color:var(--text-muted);">
+                ${escapeHtml(u.username)}${u.has_portal_password ? ' · <span style="color:var(--emerald);" title="已设置个人自助门户密码">门户密</span>' : ""}
+              </div>
             </td>
-            <td><span class="pill pill-proto">${escapeHtml(String(u.identity_source).toUpperCase())}</span></td>
-            <td style="font-size:12px;">
-              <span title="${escapeHtml(deptPath)}">${escapeHtml(deptPath)}</span>
-              <div style="color:var(--text-muted);">${escapeHtml(u.email || "")}</div>
+            <td title="${escapeHtml(fullPath)}">
+              <div style="font-weight:600;font-size:12.5px;">${escapeHtml(leafDept)}</div>
+              <div class="dir-dept-subpath">${escapeHtml(parentPath ? parentPath + (u.email ? " · " + u.email : "") : (u.email || fullPath))}</div>
             </td>
-            <td>${riskPill(u.max_risk_level)}</td>
-            <td style="max-width:240px;">${toolsSummary}</td>
-            <td style="max-width:260px;">${assetSummary}</td>
-            <td>${verifyBadgeMap[u.verify_mode] || verifyBadgeMap.none}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                ${riskPill(u.max_risk_level)}
+                ${verifyBadgeMap[u.verify_mode] || verifyBadgeMap.none}
+              </div>
+            </td>
+            <td>${toolsSummary}</td>
+            <td>${assetSummary}</td>
             <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
-            <td>
+            <td style="white-space:nowrap;">
               ${
                 canWriteDir
                   ? `<button class="btn btn-primary btn-sm" onclick="openDirectoryUserModal(${u.id})">授权配置</button>
@@ -2188,6 +2434,7 @@ window.loadDirectoryUsersOnly = async function (overrideSource = null) {
         })
         .join("");
     }
+    renderDirPaginationBar(dirTotalUsers, dirCurrentPage, pageSize, dirTotalPages);
   } catch (err) {
     showToast(err.message);
   }

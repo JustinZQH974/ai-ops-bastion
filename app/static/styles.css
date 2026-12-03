@@ -1128,15 +1128,15 @@ pre.code-block {
   font-weight: 500;
 }
 
-/* Split Layout for Organization Tree + Personnel Matrix */
+/* Split Layout for Organization Tree + Personnel Matrix (v1.3.1 Collapsible Hierarchy) */
 .org-directory-layout {
   display: grid;
-  grid-template-columns: 296px minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1160px) {
   .org-directory-layout {
     grid-template-columns: 1fr;
   }
@@ -1148,11 +1148,11 @@ pre.code-block {
   -webkit-backdrop-filter: var(--backdrop-blur);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 15px 14px;
+  padding: 14px 13px;
   box-shadow: var(--card-shadow);
   position: sticky;
   top: 68px;
-  max-height: calc(100vh - 96px);
+  height: calc(100vh - 94px);
   display: flex;
   flex-direction: column;
 }
@@ -1165,7 +1165,7 @@ pre.code-block {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 3px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .org-src-btn {
@@ -1185,14 +1185,115 @@ pre.code-block {
   color: var(--on-primary);
 }
 
+.org-tree-search-input {
+  width: 100%;
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+  border-radius: var(--radius-sm);
+}
+
+.org-tree-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 8px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.org-mini-btn {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.14s;
+  white-space: nowrap;
+}
+
+.org-mini-btn:hover {
+  color: var(--text-main);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.org-empty-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 0 !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
 .org-tree-scroll {
   overflow-y: auto;
+  overflow-x: hidden;
   flex: 1;
-  padding-right: 2px;
+  padding-right: 3px;
+}
+
+.org-node-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 2px;
+}
+
+.org-toggle-btn {
+  width: 20px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: color 0.14s, background 0.14s;
+}
+
+.org-toggle-btn:hover {
+  color: var(--primary);
+  background: var(--bg-hover);
+}
+
+.org-toggle-btn .chev-svg {
+  width: 13px;
+  height: 13px;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  fill: none;
+  transition: transform 0.16s ease;
+}
+
+.org-toggle-btn.expanded .chev-svg {
+  transform: rotate(90deg);
+}
+
+.org-leaf-spacer {
+  width: 20px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--border-strong);
+  font-size: 10px;
 }
 
 .org-node-btn {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1200,12 +1301,11 @@ pre.code-block {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-main);
-  padding: 6px 8px;
+  padding: 5px 7px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
-  margin-bottom: 2px;
   transition: all 0.14s;
 }
 
@@ -1221,9 +1321,9 @@ pre.code-block {
 }
 
 .org-children {
-  margin-left: 13px;
-  padding-left: 9px;
-  border-left: 1px dashed var(--border);
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
 }
 
 .org-count-pill {
@@ -1235,6 +1335,50 @@ pre.code-block {
   border: 1px solid var(--border);
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.org-count-pill.zero {
+  opacity: 0.45;
+}
+
+.dir-matrix-header {
+  padding-bottom: 12px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dir-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dir-compact-table td {
+  padding: 9px 10px;
+  vertical-align: middle;
+}
+
+.dir-dept-subpath {
+  max-width: 245px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.dir-pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-muted);
 }
 
 /* System Settings Center Sub-Navigation & Cards */

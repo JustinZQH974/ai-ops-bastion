@@ -751,34 +751,82 @@ def list_directory_users(
     source: Optional[str] = Query(default=None),
     dept_key: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
+    only_granted: bool = Query(default=False),
+    page: Optional[int] = Query(default=None, ge=1),
+    page_size: int = Query(default=50, ge=10, le=500),
     _user: Dict[str, Any] = Depends(require_viewer),
 ):
     clauses: List[str] = []
     params: List[Any] = []
+    large_sub_key_set: Optional[set] = None
+
     if source:
         clauses.append("identity_source = ?")
         params.append(source.strip().lower())
     if dept_key:
-        sub_keys = get_descendant_dept_keys(dept_key, source)
-        if sub_keys:
-            placeholders = ",".join("?" for _ in sub_keys)
-            clauses.append(f"dept_key IN ({placeholders})")
-            params.extend(sub_keys)
+        dk_clean = dept_key.strip()
+        if dk_clean.endswith(":root"):
+            root_src = dk_clean.split(":", 1)[0].lower()
+            clauses.append("identity_source = ?")
+            params.append(root_src)
         else:
-            clauses.append("dept_key = ?")
-            params.append(dept_key.strip())
+            sub_keys = get_descendant_dept_keys(dk_clean, source)
+            if sub_keys and len(sub_keys) <= 400:
+                placeholders = ",".join("?" for _ in sub_keys)
+                clauses.append(f"dept_key IN ({placeholders})")
+                params.extend(sub_keys)
+            elif sub_keys:
+                large_sub_key_set = set(sub_keys)
+            else:
+                clauses.append("dept_key = ?")
+                params.append(dk_clean)
     if keyword:
         kw = f"%{keyword.strip()}%"
         clauses.append("(username LIKE ? OR display_name LIKE ? OR email LIKE ? OR department LIKE ? OR dept_full_path LIKE ?)")
         params.extend([kw, kw, kw, kw, kw])
+    if only_granted:
+        clauses.append("(allowed_asset_ids != '[]' OR allowed_zones != '[]' OR max_risk_level != 'L1' OR portal_password_hash != '')")
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = get_conn()
     try:
+        if page is not None and large_sub_key_set is None:
+            total_cnt = conn.execute(
+                f"SELECT COUNT(*) AS c FROM directory_users {where_sql}",
+                tuple(params),
+            ).fetchone()["c"]
+            offset = (page - 1) * page_size
+            rows = conn.execute(
+                f"SELECT * FROM directory_users {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, page_size, offset),
+            ).fetchall()
+            return {
+                "items": [serialize_directory_user(r) for r in rows],
+                "total": total_cnt,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": max(1, (total_cnt + page_size - 1) // page_size),
+            }
+
         rows = conn.execute(
             f"SELECT * FROM directory_users {where_sql} ORDER BY id DESC",
             tuple(params),
         ).fetchall()
+        if large_sub_key_set is not None:
+            rows = [r for r in rows if (r["dept_key"] or "") in large_sub_key_set]
+
+        if page is not None:
+            total_cnt = len(rows)
+            offset = (page - 1) * page_size
+            sliced = rows[offset : offset + page_size]
+            return {
+                "items": [serialize_directory_user(r) for r in sliced],
+                "total": total_cnt,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": max(1, (total_cnt + page_size - 1) // page_size),
+            }
+
         return [serialize_directory_user(r) for r in rows]
     finally:
         conn.close()

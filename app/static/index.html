@@ -127,7 +127,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.3.0</span>
+            <span id="sidebar-version" class="version-pill">v1.3.1</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -552,9 +552,9 @@
           </div>
 
           <div class="org-directory-layout">
-            <!-- 左侧：与身份源一致的多级组织架构树 -->
+            <!-- 左侧：可逐层折叠/展开的多级组织架构树 -->
             <aside class="org-tree-panel" aria-label="企业组织架构树">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                 <strong style="font-size:13.5px;">组织架构树</strong>
                 <span id="org-dept-total-badge" class="mono" style="font-size:11.5px;color:var(--text-muted);">0 个部门</span>
               </div>
@@ -564,6 +564,21 @@
                 <button type="button" class="org-src-btn" data-org-src="ad" onclick="selectOrgSourceFilter('ad')">AD域</button>
                 <button type="button" class="org-src-btn" data-org-src="feishu" onclick="selectOrgSourceFilter('feishu')">飞书</button>
                 <button type="button" class="org-src-btn" data-org-src="manual" onclick="selectOrgSourceFilter('manual')">自建</button>
+              </div>
+
+              <div style="margin-bottom:8px;">
+                <input type="text" id="org-tree-search" class="org-tree-search-input" placeholder="筛选部门 / OU 名称..." oninput="onOrgTreeSearchInput()" />
+              </div>
+
+              <div class="org-tree-toolbar">
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="org-mini-btn" onclick="expandNextOrgLevel()" title="逐层向下展开一级">+展开一层</button>
+                  <button type="button" class="org-mini-btn" onclick="expandAllOrgNodes()" title="展开全部层级">全展开</button>
+                  <button type="button" class="org-mini-btn" onclick="collapseAllOrgNodes()" title="折叠回顶层架构">全折叠</button>
+                </div>
+                <label class="org-empty-toggle" title="隐藏人数为 0 的空 OU 组织单元">
+                  <input type="checkbox" id="org-hide-empty" onchange="renderOrgTreeView()" /> 隐藏空节点
+                </label>
               </div>
 
               <!-- 保留隐藏 select 供兼容逻辑同步读取 -->
@@ -577,38 +592,51 @@
               <div id="org-tree-container" class="org-tree-scroll"></div>
             </aside>
 
-            <!-- 右侧：人员 — MCP 工具 — 资产授权匹配矩阵 -->
+            <!-- 右侧：整洁分页版 人员 — MCP 工具 — 资产授权匹配矩阵 -->
             <div class="panel-box" style="margin-bottom:0;">
-              <div class="panel-title">
-                <div>
-                  <span>人员 — MCP 工具 — 设备资产授权匹配矩阵</span>
-                  <div id="dir-active-dept-banner" style="font-size:12px;color:var(--primary);font-weight:500;margin-top:2px;">当前范围：全部组织架构节点</div>
+              <div class="dir-matrix-header">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:14.5px;">人员 — MCP 工具 — 资产授权清单</strong>
+                    <span id="dir-active-dept-banner" class="pill pill-proto" style="font-weight:500;">当前范围：全部组织架构节点</span>
+                    <button type="button" id="dir-clear-dept-btn" class="org-mini-btn hidden" onclick="selectOrgDeptNode('', '全部组织架构节点')">返回全部节点</button>
+                  </div>
+                  <span class="pill pill-l1 mono" id="dir-count-badge">共 0 名人员</span>
                 </div>
-                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                  <input type="text" id="dir-kw-filter" placeholder="搜索姓名 / 账号 / 邮箱 / 部门路径..." style="width:220px;" />
-                  <button class="btn btn-secondary btn-sm" onclick="loadDirectoryUsersOnly()">检索</button>
-                  <span class="mono" style="font-size:12px;color:var(--text-muted);" id="dir-count-badge">共 0 名人员</span>
+
+                <div class="dir-filter-bar">
+                  <input type="text" id="dir-kw-filter" placeholder="输入姓名 / 域账号 / 邮箱 / 部门路径回车检索..." style="flex:1;min-width:210px;" onkeydown="if(event.key==='Enter'){event.preventDefault();resetDirPageAndLoad();}" />
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-main);margin:0;cursor:pointer;white-space:nowrap;">
+                    <input type="checkbox" id="dir-only-granted" onchange="resetDirPageAndLoad()" /> 仅看已分配权限人员
+                  </label>
+                  <select id="dir-page-size" onchange="resetDirPageAndLoad()" style="width:112px;">
+                    <option value="20">20 条 / 页</option>
+                    <option value="50" selected>50 条 / 页</option>
+                    <option value="100">100 条 / 页</option>
+                  </select>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="resetDirPageAndLoad()">检索</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="resetDirFilters()">重置</button>
                 </div>
               </div>
+
               <div class="table-wrap">
-                <table>
+                <table class="dir-compact-table">
                   <thead>
                     <tr>
-                      <th>ID</th>
-                      <th>员工姓名 / 账号标识</th>
-                      <th>身份来源</th>
-                      <th>所属组织架构 / 邮箱</th>
-                      <th>最高风险</th>
-                      <th>授权可用 MCP 工具</th>
-                      <th>匹配授权资产 / 安全域</th>
-                      <th>调用核验策略</th>
-                      <th>状态</th>
-                      <th>操作</th>
+                      <th style="min-width:165px;">员工姓名 / 账号</th>
+                      <th style="min-width:210px;">所属部门层级 / 邮箱</th>
+                      <th style="min-width:130px;">风险上限 & 核验</th>
+                      <th style="min-width:170px;">授权 MCP 工具</th>
+                      <th style="min-width:175px;">关联资产 / 安全域</th>
+                      <th style="width:72px;">状态</th>
+                      <th style="width:138px;">操作</th>
                     </tr>
                   </thead>
                   <tbody id="dir-users-tbody"></tbody>
                 </table>
               </div>
+
+              <div id="dir-pagination-bar" class="dir-pagination-bar"></div>
             </div>
           </div>
         </section>
@@ -1513,7 +1541,7 @@
             <div class="panel-box">
               <div class="panel-title">
                 <span>关于 AI Ops Bastion（AI 时代的运维堡垒机）</span>
-                <span id="about-version-tag" class="pill pill-proto mono">v1.3.0</span>
+                <span id="about-version-tag" class="pill pill-proto mono">v1.3.1</span>
               </div>
               <p id="about-desc" style="font-size:13.5px;color:var(--text-main);margin-bottom:14px;line-height:1.65;"></p>
               <div class="stats-grid" id="about-meta-cards" style="margin-bottom:0;"></div>
@@ -1542,7 +1570,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人自助工作台</span>
-            <span id="portal-version-pill" class="version-pill">v1.3.0</span>
+            <span id="portal-version-pill" class="version-pill">v1.3.1</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">查询个人获批设备资产 / MCP 工具 / 运维 Skill · 自助签发专属对接 Token</div>
         </div>
