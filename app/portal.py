@@ -33,6 +33,7 @@ from app.database import (
 from app.iam import (
     compute_effective_user_grants,
     resolve_directory_user,
+    resolve_directory_user_with_reason,
     user_can_access_asset,
     user_can_use_mcp_tool,
     verify_ad_employee_credentials,
@@ -86,55 +87,67 @@ def _hash_portal_otp(dir_user_id: int, code: str) -> str:
 async def portal_send_feishu_login_code(req: PortalSendFeishuCodeRequest, request: Request):
     ident = req.identifier.strip()
     client_ip = request.client.host if request.client else ""
-    dir_user = resolve_directory_user(ident)
+    dir_user, dir_err = resolve_directory_user_with_reason(ident)
     if not dir_user:
-        raise HTTPException(status_code=404, detail="未在企业授权人员目录中找到该账号或邮箱，请联系管理员同步或开通")
+        code_status = 400 if "同名" in dir_err else 404
+        raise HTTPException(status_code=code_status, detail=dir_err)
 
-    recipient = (dir_user.get("feishu_open_id") or dir_user.get("email") or "").strip()
     otp_code = f"{secrets.randbelow(900000) + 100000:06d}"
     code_h = _hash_portal_otp(dir_user["id"], otp_code)
     exp_ts = int(time.time()) + 300
-
-    conn = get_conn()
-    try:
-        conn.execute(
-            """
-            INSERT INTO portal_login_codes (dir_user_id, code_hash, attempts, expires_epoch, used, created_at)
-            VALUES (?, ?, 0, ?, 0, ?)
-            """,
-            (dir_user["id"], code_h, exp_ts, utc_now_iso()),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
     ok, msg = await asyncio.to_thread(
         send_feishu_mfa_notification,
         otp_code=otp_code,
         challenge_id=f"portal_login_{dir_user['id']}",
-        agent_name=f"员工自助门户登录 ({dir_user['display_name']})",
+        agent_name=f"员工自助门户登录 ({dir_user['display_name']} / {dir_user['username']})",
         tool_name="portal_user_login",
-        action_summary="普通用户登录 AI 运维堡垒机个人自助工作台身份验证",
-        recipient_override=recipient,
+        action_summary="普通员工登录 AI 运维堡垒机个人自助工作台身份验证",
+        person_ctx={
+            "dir_user_id": dir_user["id"],
+            "display_name": dir_user.get("display_name") or "",
+            "username": dir_user.get("username") or "",
+            "email": dir_user.get("email") or "",
+            "department": dir_user.get("department") or "",
+            "dept_full_path": dir_user.get("dept_full_path") or "",
+            "feishu_open_id": dir_user.get("feishu_open_id") or "",
+        },
+        scene_title="🛡️ AI Ops Bastion — 员工自助门户登录动态验证",
     )
+    if ok:
+        conn = get_conn()
+        try:
+            conn.execute("UPDATE portal_login_codes SET used = 1 WHERE dir_user_id = ? AND used = 0", (dir_user["id"],))
+            conn.execute(
+                """
+                INSERT INTO portal_login_codes (dir_user_id, code_hash, attempts, expires_epoch, used, created_at)
+                VALUES (?, ?, 0, ?, 0, ?)
+                """,
+                (dir_user["id"], code_h, exp_ts, utc_now_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     record_audit_log(
         event_category="login",
         agent_id=None,
         agent_name=f"员工门户:{dir_user['username']}",
         tool_name="portal_feishu_otp_send",
-        action_summary=f"发送员工门户飞书动态登录验证码 ({'成功' if ok else '失败: ' + msg})",
+        action_summary=f"发送员工门户飞书动态登录验证码 ({'成功: ' + msg if ok else '失败: ' + msg})",
         risk_level="L1" if ok else "L2",
         decision="allowed" if ok else "blocked",
         status_code=200 if ok else 502,
         client_ip=client_ip,
     )
     if not ok:
-        raise HTTPException(status_code=400, detail=f"飞书动态码发送失败：{msg}")
+        raise HTTPException(status_code=400, detail=f"飞书动态令牌发送失败：{msg}")
     return {
         "sent": True,
         "username": dir_user["username"],
+        "display_name": dir_user["display_name"],
         "expires_in_seconds": 300,
-        "message": f"6 位登录验证码已通过飞书机器人推送给 [{dir_user['display_name']}]，5 分钟内有效",
+        "message": f"{msg}（5 分钟内有效）",
     }
 
 
@@ -152,9 +165,9 @@ async def portal_user_login(req: PortalLoginRequest, request: Request):
         code_in = (req.otp_code or "").strip()
         if not code_in:
             raise HTTPException(status_code=400, detail="请输入飞书收到的 6 位数字验证码")
-        target = resolve_directory_user(ident)
+        target, dir_err = resolve_directory_user_with_reason(ident)
         if not target:
-            fail_reason = f"未找到已启用的授权员工 [{ident}]"
+            fail_reason = dir_err
         else:
             now_ts = int(time.time())
             conn = get_conn()

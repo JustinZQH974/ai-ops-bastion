@@ -103,11 +103,16 @@ from app.mcp_hub import (
 )
 from app.portal import portal_router
 from app.mfa import (
+    batch_bind_directory_users_feishu_open_id,
     ensure_default_mfa_provider,
+    get_feishu_contact_index_stats,
     get_mfa_settings,
+    issue_admin_login_feishu_code,
     revoke_all_active_mfa_grants,
     save_mfa_settings,
     send_feishu_mfa_notification,
+    sync_feishu_bot_contacts,
+    verify_admin_login_feishu_code,
 )
 from app.policy import classify_api_call, classify_command, redact_sensitive_output
 from app.rbac import (
@@ -164,6 +169,16 @@ class LoginRequest(BaseModel):
 class TotpVerifyLoginRequest(BaseModel):
     preauth_token: str
     totp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class PreauthResendRequest(BaseModel):
+    preauth_token: str
+
+
+class OwnFeishuMfaBindRequest(BaseModel):
+    enabled: bool = True
+    feishu_target_name: str = ""
+    password: str = ""
 
 
 class TotpEnableRequest(BaseModel):
@@ -244,6 +259,9 @@ class LocalUserCreateRequest(BaseModel):
     email: str = ""
     password: str = Field(..., min_length=6, max_length=128)
     role: str = Field(default="operator", min_length=2, max_length=40)
+    mfa_mode: str = Field(default="none", pattern="^(none|feishu_bot|totp)$")
+    feishu_target_name: str = ""
+    feishu_open_id: str = ""
     enabled: bool = True
 
 
@@ -252,6 +270,9 @@ class UserUpdateRequest(BaseModel):
     email: Optional[str] = None
     password: Optional[str] = None
     role: Optional[str] = Field(default=None, min_length=2, max_length=40)
+    mfa_mode: Optional[str] = Field(default=None, pattern="^(none|feishu_bot|totp)$")
+    feishu_target_name: Optional[str] = None
+    feishu_open_id: Optional[str] = None
     enabled: Optional[bool] = None
 
 
@@ -490,9 +511,66 @@ def console_login(req: LoginRequest, request: Request):
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=err)
 
-    # Check if TOTP Multi-Factor Authentication is enabled for this console user
-    if user.get("totp_enabled"):
-        inline_code = (req.totp_code or "").strip()
+    # Check if Multi-Factor Authentication (Feishu App Bot OTP or TOTP) is enabled for this console user
+    mfa_mode = user.get("mfa_mode") or ("totp" if user.get("totp_enabled") else "none")
+    inline_code = (req.totp_code or "").strip()
+
+    if mfa_mode == "feishu_bot":
+        if not inline_code:
+            ok_send, send_msg = issue_admin_login_feishu_code(user)
+            if not ok_send:
+                record_audit_log(
+                    event_category="login",
+                    agent_id=None,
+                    agent_name=f"用户:{user['username']} (LOCAL)",
+                    tool_name="console_login_feishu_mfa_send",
+                    action_summary=f"管理员登录飞书动态令牌推送失败: {send_msg}",
+                    risk_level="L2",
+                    decision="blocked",
+                    status_code=502,
+                    output_excerpt=send_msg,
+                    client_ip=client_ip,
+                    user_agent=ua,
+                )
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"飞书动态令牌发送失败：{send_msg}")
+            pre_tok = create_totp_preauth_jwt(user)
+            record_audit_log(
+                event_category="login",
+                agent_id=None,
+                agent_name=f"用户:{user['username']} (LOCAL)",
+                tool_name="console_login_mfa_challenge",
+                action_summary=f"一阶段密码校验通过，{send_msg} (角色: {user['role']})",
+                risk_level="L1",
+                decision="mfa_required",
+                status_code=202,
+                client_ip=client_ip,
+                user_agent=ua,
+            )
+            return {
+                "mfa_required": True,
+                "mfa_type": "feishu_bot",
+                "preauth_token": pre_tok,
+                "username": user["username"],
+                "delivery": send_msg,
+                "message": f"{send_msg}，请输入飞书收到的 6 位动态令牌",
+            }
+        ok_v, err_v = verify_admin_login_feishu_code(user["id"], inline_code)
+        if not ok_v:
+            record_audit_log(
+                event_category="login",
+                agent_id=None,
+                agent_name=f"用户:{user['username']} (LOCAL)",
+                tool_name="console_feishu_mfa_verify",
+                action_summary=f"控制台登录飞书动态令牌校验失败: {err_v}",
+                risk_level="BLOCKED",
+                decision="unauthorized",
+                status_code=401,
+                client_ip=client_ip,
+                user_agent=ua,
+            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=err_v)
+
+    elif mfa_mode == "totp" or user.get("totp_enabled"):
         if not inline_code:
             pre_tok = create_totp_preauth_jwt(user)
             record_audit_log(
@@ -509,6 +587,7 @@ def console_login(req: LoginRequest, request: Request):
             )
             return {
                 "mfa_required": True,
+                "mfa_type": "totp",
                 "preauth_token": pre_tok,
                 "username": user["username"],
                 "message": "该账号已开启多因素认证（TOTP），请输入身份验证器 6 位动态口令",
@@ -541,7 +620,7 @@ def console_login(req: LoginRequest, request: Request):
         agent_id=None,
         agent_name=f"用户:{user['username']} (LOCAL)",
         tool_name="console_login_local",
-        action_summary=f"控制台登录成功 (角色: {user['role']}, TOTP双因子: {'已验证' if user.get('totp_enabled') else '未启用'})",
+        action_summary=f"控制台登录成功 (角色: {user['role']}, MFA模式: {mfa_mode})",
         risk_level="L1",
         decision="allowed",
         status_code=200,
@@ -558,8 +637,28 @@ def console_login(req: LoginRequest, request: Request):
         "role": user["role"],
         "permissions": user.get("permissions", []),
         "totp_enabled": user.get("totp_enabled", False),
+        "mfa_mode": mfa_mode,
+        "feishu_target_name": user.get("feishu_target_name", ""),
         "version": APP_TAG,
     }
+
+
+@app.post("/api/auth/login/resend-feishu-mfa")
+async def console_resend_feishu_login_mfa(req: PreauthResendRequest, request: Request):
+    pre = verify_totp_preauth_jwt(req.preauth_token)
+    uid = pre["uid"]
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ? AND enabled = 1", (uid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="用户不存在或已被禁用")
+        user = serialize_user(row)
+    finally:
+        conn.close()
+    ok_send, send_msg = await asyncio.to_thread(issue_admin_login_feishu_code, user)
+    if not ok_send:
+        raise HTTPException(status_code=400, detail=f"飞书动态令牌重发失败：{send_msg}")
+    return {"sent": True, "message": send_msg}
 
 
 @app.post("/api/auth/login/verify-totp")
@@ -574,21 +673,41 @@ def console_verify_totp_login(req: TotpVerifyLoginRequest, request: Request):
         row = conn.execute("SELECT * FROM users WHERE id = ? AND enabled = 1", (uid,)).fetchone()
         if not row:
             raise HTTPException(status_code=401, detail="用户不存在或已被禁用")
-        totp_sec = decrypt_user_totp_secret(row["totp_secret_enc"])
-        if not verify_totp_code(totp_sec, req.totp_code):
-            record_audit_log(
-                event_category="login",
-                agent_id=None,
-                agent_name=f"用户:{row['username']} (LOCAL)",
-                tool_name="console_totp_verify",
-                action_summary="控制台 TOTP 双因子动态口令校验失败",
-                risk_level="BLOCKED",
-                decision="unauthorized",
-                status_code=401,
-                client_ip=client_ip,
-                user_agent=ua,
-            )
-            raise HTTPException(status_code=401, detail="6 位动态口令验证失败或已过期")
+        user_info = serialize_user(row)
+        mfa_mode = user_info.get("mfa_mode") or "none"
+
+        if mfa_mode == "feishu_bot":
+            ok_f, err_f = verify_admin_login_feishu_code(uid, req.totp_code)
+            if not ok_f:
+                record_audit_log(
+                    event_category="login",
+                    agent_id=None,
+                    agent_name=f"用户:{row['username']} (LOCAL)",
+                    tool_name="console_feishu_mfa_verify",
+                    action_summary=f"控制台飞书动态令牌校验失败: {err_f}",
+                    risk_level="BLOCKED",
+                    decision="unauthorized",
+                    status_code=401,
+                    client_ip=client_ip,
+                    user_agent=ua,
+                )
+                raise HTTPException(status_code=401, detail=err_f)
+        else:
+            totp_sec = decrypt_user_totp_secret(row["totp_secret_enc"])
+            if not verify_totp_code(totp_sec, req.totp_code):
+                record_audit_log(
+                    event_category="login",
+                    agent_id=None,
+                    agent_name=f"用户:{row['username']} (LOCAL)",
+                    tool_name="console_totp_verify",
+                    action_summary="控制台 TOTP 双因子动态口令校验失败",
+                    risk_level="BLOCKED",
+                    decision="unauthorized",
+                    status_code=401,
+                    client_ip=client_ip,
+                    user_agent=ua,
+                )
+                raise HTTPException(status_code=401, detail="6 位动态口令验证失败或已过期")
 
         conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (utc_now_iso(), uid))
         conn.commit()
@@ -597,12 +716,13 @@ def console_verify_totp_login(req: TotpVerifyLoginRequest, request: Request):
         conn.close()
 
     token = create_user_jwt(user)
+    mfa_tag = "FEISHU_BOT" if user.get("mfa_mode") == "feishu_bot" else "TOTP"
     record_audit_log(
         event_category="login",
         agent_id=None,
-        agent_name=f"用户:{user['username']} (LOCAL+TOTP)",
-        tool_name="console_totp_verify",
-        action_summary=f"控制台双因子 (密码 + TOTP) 登录成功 (角色: {user['role']})",
+        agent_name=f"用户:{user['username']} (LOCAL+{mfa_tag})",
+        tool_name="console_mfa_verify",
+        action_summary=f"控制台双因子 (密码 + {mfa_tag}) 登录成功 (角色: {user['role']})",
         risk_level="L1",
         decision="allowed",
         status_code=200,
@@ -617,7 +737,9 @@ def console_verify_totp_login(req: TotpVerifyLoginRequest, request: Request):
         "auth_source": "local",
         "role": user["role"],
         "permissions": user.get("permissions", []),
-        "totp_enabled": True,
+        "totp_enabled": user.get("totp_enabled", False),
+        "mfa_mode": user.get("mfa_mode", "none"),
+        "feishu_target_name": user.get("feishu_target_name", ""),
         "version": APP_TAG,
     }
 
@@ -668,7 +790,10 @@ def enable_own_totp(req: TotpEnableRequest, request: Request, current_user: Dict
             raise HTTPException(status_code=400, detail="请先生成 TOTP 密钥")
         if not verify_totp_code(secret, req.totp_code):
             raise HTTPException(status_code=400, detail="6 位动态口令校验不通过，请核对验证器时间与验证码")
-        conn.execute("UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?", (utc_now_iso(), current_user["uid"]))
+        conn.execute(
+            "UPDATE users SET totp_enabled = 1, mfa_mode = 'totp', updated_at = ? WHERE id = ?",
+            (utc_now_iso(), current_user["uid"]),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -684,7 +809,7 @@ def enable_own_totp(req: TotpEnableRequest, request: Request, current_user: Dict
         status_code=200,
         client_ip=request.client.host if request.client else "",
     )
-    return {"totp_enabled": True}
+    return {"totp_enabled": True, "mfa_mode": "totp"}
 
 
 @app.post("/api/auth/totp/disable")
@@ -695,7 +820,7 @@ def disable_own_totp(req: TotpDisableRequest, request: Request, current_user: Di
         if not row or not verify_user_password(req.password, row["password_hash"]):
             raise HTTPException(status_code=400, detail="登录密码验证不正确，无法解绑双因子认证")
         conn.execute(
-            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', updated_at = ? WHERE id = ?",
+            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', mfa_mode = 'none', feishu_open_id = '', updated_at = ? WHERE id = ?",
             (utc_now_iso(), current_user["uid"]),
         )
         conn.commit()
@@ -707,13 +832,54 @@ def disable_own_totp(req: TotpDisableRequest, request: Request, current_user: Di
         agent_id=None,
         agent_name=f"用户:{current_user['sub']}",
         tool_name="console_totp_disable",
-        action_summary="解绑控制台 TOTP 双因子认证",
+        action_summary="解绑控制台双因子认证",
         risk_level="L2",
         decision="allowed",
         status_code=200,
         client_ip=request.client.host if request.client else "",
     )
-    return {"totp_enabled": False}
+    return {"totp_enabled": False, "mfa_mode": "none"}
+
+
+@app.put("/api/auth/mfa/feishu-bind")
+def update_own_feishu_mfa(req: OwnFeishuMfaBindRequest, request: Request, current_user: Dict[str, Any] = Depends(require_viewer)):
+    target_name = (req.feishu_target_name or "").strip()
+    if req.enabled and not target_name:
+        raise HTTPException(status_code=400, detail="启用飞书动态令牌登录保护时，请填写您在飞书中的真实姓名或企业邮箱")
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (current_user["uid"],)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        if not req.enabled and req.password:
+            if not verify_user_password(req.password, row["password_hash"]):
+                raise HTTPException(status_code=400, detail="登录密码验证不正确")
+        new_mode = "feishu_bot" if req.enabled else "none"
+        new_oid = row["feishu_open_id"] if (req.enabled and target_name == (row["feishu_target_name"] or "")) else ""
+        conn.execute(
+            """
+            UPDATE users SET mfa_mode = ?, feishu_target_name = ?, feishu_open_id = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_mode, target_name, new_oid, utc_now_iso(), current_user["uid"]),
+        )
+        conn.commit()
+        updated = serialize_user(conn.execute("SELECT * FROM users WHERE id = ?", (current_user["uid"],)).fetchone())
+    finally:
+        conn.close()
+
+    record_audit_log(
+        event_category="login",
+        agent_id=None,
+        agent_name=f"用户:{current_user['sub']}",
+        tool_name="console_feishu_mfa_bind",
+        action_summary=f"{'启用' if req.enabled else '关闭'}管控台飞书机器人登录 MFA (关联姓名: {target_name or '-'})",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+        client_ip=request.client.host if request.client else "",
+    )
+    return updated
 
 
 @app.get("/api/auth/me")
@@ -1303,12 +1469,58 @@ async def admin_test_mcp_mfa_bot(req: MfaTestRequest, admin: Dict[str, Any] = De
         challenge_id="mfa_test_demo",
         agent_name=f"管理员连通测试 ({admin.get('sub', 'admin')})",
         tool_name="bastion_exec_command",
-        action_summary="飞书机器人动态验证码推送连通性测试（此验证码仅用于测试验证）",
+        action_summary="飞书应用机器人按姓名一对一私聊动态令牌连通性测试",
         recipient_override=req.recipient,
         cfg_override=req.config,
         sec_override=req.secrets,
     )
-    return {"success": ok, "message": msg}
+    return {"success": ok, "message": msg, "contact_index": get_feishu_contact_index_stats()}
+
+
+@app.get("/api/iam/providers/mcp_mfa/contacts-stats")
+def admin_get_feishu_mfa_contact_stats(_admin: Dict[str, Any] = Depends(require_admin)):
+    return get_feishu_contact_index_stats()
+
+
+@app.post("/api/iam/providers/mcp_mfa/sync-contacts")
+async def admin_sync_feishu_mfa_contacts(req: MfaTestRequest, admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        res = await asyncio.to_thread(sync_feishu_bot_contacts, req.config, req.secrets)
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="feishu_bot_contacts_sync",
+            action_summary=f"同步飞书机器人通讯录姓名索引库成功: 共缓存 {res['synced_contacts']} 名飞书成员",
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/iam/providers/mcp_mfa/batch-match-ad")
+async def admin_batch_match_ad_feishu_open_ids(admin: Dict[str, Any] = Depends(require_admin)):
+    try:
+        res = await asyncio.to_thread(batch_bind_directory_users_feishu_open_id)
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{admin.get('sub', 'admin')}",
+            tool_name="feishu_ad_batch_match",
+            action_summary=(
+                f"批量为人员目录匹配绑定飞书 OpenID: 成功绑定 {res['matched_count']} 人，"
+                f"同名待消歧 {res['ambiguous_count']} 人，未命中 {res['unmatched_count']} 人"
+            ),
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/iam/providers/mcp_mfa/revoke-sessions")
@@ -1334,14 +1546,20 @@ def admin_create_local_user(req: LocalUserCreateRequest, admin: Dict[str, Any] =
     role_code = req.role.strip().lower()
     if not role_exists(role_code):
         raise HTTPException(status_code=400, detail=f"RBAC 角色 [{role_code}] 不存在，请先创建该自定义角色")
+    mfa_mode = (req.mfa_mode or "none").strip().lower()
+    fs_name = req.feishu_target_name.strip()
+    fs_oid = req.feishu_open_id.strip()
+    if mfa_mode == "feishu_bot" and not (fs_name or req.email.strip() or fs_oid):
+        raise HTTPException(status_code=400, detail="开启飞书机器人登录 MFA 时，请填写该管理员关联的飞书真实姓名或企业邮箱")
     conn = get_conn()
     try:
         cur = conn.execute(
             """
             INSERT INTO users (
                 username, display_name, email, auth_source, external_id,
-                password_hash, role, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, 'local', '', ?, ?, ?, ?, ?)
+                password_hash, role, mfa_mode, feishu_target_name, feishu_open_id,
+                enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, 'local', '', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uname,
@@ -1349,6 +1567,9 @@ def admin_create_local_user(req: LocalUserCreateRequest, admin: Dict[str, Any] =
                 req.email.strip(),
                 hash_user_password(req.password),
                 role_code,
+                mfa_mode,
+                fs_name,
+                fs_oid,
                 1 if req.enabled else 0,
                 now,
                 now,
@@ -1361,7 +1582,7 @@ def admin_create_local_user(req: LocalUserCreateRequest, admin: Dict[str, Any] =
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="iam_user_create",
-            action_summary=f"创建平台本地账号 [{uname}] 并绑定角色 [{role_code}]",
+            action_summary=f"创建平台本地账号 [{uname}] 并绑定角色 [{role_code}] (MFA: {mfa_mode})",
             risk_level="L2",
             decision="allowed",
             status_code=201,
@@ -1402,17 +1623,36 @@ def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any
         if req.password and target["auth_source"] == "local":
             pw_hash = hash_user_password(req.password)
 
+        new_disp = req.display_name.strip() if req.display_name is not None else target["display_name"]
+        new_email = req.email.strip() if req.email is not None else target["email"]
+        new_mfa_mode = req.mfa_mode.strip().lower() if req.mfa_mode is not None else (target.get("mfa_mode") or "none")
+        new_fs_name = req.feishu_target_name.strip() if req.feishu_target_name is not None else (target.get("feishu_target_name") or "")
+        if req.feishu_open_id is not None:
+            new_fs_oid = req.feishu_open_id.strip()
+        elif req.feishu_target_name is not None and new_fs_name != (target.get("feishu_target_name") or ""):
+            new_fs_oid = ""
+        else:
+            new_fs_oid = target.get("feishu_open_id") or ""
+
+        if new_mfa_mode == "feishu_bot" and not (new_fs_name or new_email or new_fs_oid):
+            raise HTTPException(status_code=400, detail="开启飞书机器人登录 MFA 时，请填写该管理员关联的飞书真实姓名或企业邮箱")
+
         conn.execute(
             """
             UPDATE users SET
-                display_name = ?, email = ?, password_hash = ?, role = ?, enabled = ?, updated_at = ?
+                display_name = ?, email = ?, password_hash = ?, role = ?,
+                mfa_mode = ?, feishu_target_name = ?, feishu_open_id = ?,
+                enabled = ?, updated_at = ?
             WHERE id = ?
             """,
             (
-                req.display_name.strip() if req.display_name is not None else target["display_name"],
-                req.email.strip() if req.email is not None else target["email"],
+                new_disp,
+                new_email,
                 pw_hash,
                 new_role,
+                new_mfa_mode,
+                new_fs_name,
+                new_fs_oid,
                 new_enabled,
                 utc_now_iso(),
                 user_id,
@@ -1425,7 +1665,7 @@ def admin_update_user(user_id: int, req: UserUpdateRequest, admin: Dict[str, Any
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="iam_user_update",
-            action_summary=f"更新用户 [{target['username']}] (角色: {new_role}, 状态: {'启用' if new_enabled else '禁用'})",
+            action_summary=f"更新用户 [{target['username']}] (角色: {new_role}, MFA: {new_mfa_mode}, 状态: {'启用' if new_enabled else '禁用'})",
             risk_level="L2",
             decision="allowed",
             status_code=200,
@@ -1443,7 +1683,7 @@ def admin_reset_user_totp(user_id: int, admin: Dict[str, Any] = Depends(require_
         if not row:
             raise HTTPException(status_code=404, detail="用户不存在")
         conn.execute(
-            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', updated_at = ? WHERE id = ?",
+            "UPDATE users SET totp_enabled = 0, totp_secret_enc = '', mfa_mode = 'none', feishu_open_id = '', updated_at = ? WHERE id = ?",
             (utc_now_iso(), user_id),
         )
         conn.commit()
@@ -1452,7 +1692,7 @@ def admin_reset_user_totp(user_id: int, admin: Dict[str, Any] = Depends(require_
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="iam_user_reset_totp",
-            action_summary=f"管理员重置账号 [{row['username']}] 的 TOTP 双因子绑定",
+            action_summary=f"管理员重置账号 [{row['username']}] 的双因子 MFA 绑定（飞书令牌 / TOTP）",
             risk_level="L2",
             decision="allowed",
             status_code=200,

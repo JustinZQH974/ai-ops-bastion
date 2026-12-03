@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 from unittest.mock import MagicMock, patch
 
@@ -102,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.4.0"
+        assert h.json()["version"] == "1.5.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -654,33 +655,64 @@ def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
         ).json()["result"]
         assert "authorized_assets" in direct_call["content"][0]["text"]
 
-        # 2. Admin enables Feishu Bot Dynamic MFA
+        # 2. Admin enables Feishu App Bot 1-on-1 Dynamic MFA (with fallback owner name)
         client.put(
             "/api/iam/providers/mcp_mfa",
             headers=admin_hdr,
             json={
                 "enabled": True,
-                "config": {"trigger_scope": "all_tools", "verified_ttl_minutes": 30, "bot_mode": "webhook"},
+                "config": {
+                    "trigger_scope": "all_tools",
+                    "verified_ttl_minutes": 30,
+                    "app_id": "cli_mock_mfa_app_01",
+                    "default_recipient": "运维负责人测试",
+                },
                 "secrets": {
-                    "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/mock_hook_001",
-                    "webhook_sign_secret": "mock_sign_secret_key",
+                    "app_secret": "mock_feishu_app_secret_01",
                 },
             },
         )
 
-        captured_cards = []
+        captured_msgs = []
+
+        def fake_feishu_get(url, params=None, headers=None, **kwargs):
+            m = MagicMock()
+            if "/departments/" in url:
+                m.json.return_value = {"code": 0, "data": {"items": [], "has_more": False}}
+            else:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "open_id": "ou_mfa_owner_001",
+                                "user_id": "owner01",
+                                "name": "运维负责人测试",
+                                "email": "owner01@example.com",
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                }
+            return m
 
         def fake_feishu_post(url, json=None, **kwargs):
-            captured_cards.append(json)
             m = MagicMock()
-            m.json.return_value = {"code": 0, "msg": "success"}
+            if "tenant_access_token" in url:
+                m.json.return_value = {"code": 0, "tenant_access_token": "t-mock_tok_001", "expire": 7200}
+            elif "/im/v1/messages" in url:
+                captured_msgs.append(json)
+                m.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": "om_001"}}
+            else:
+                m.json.return_value = {"code": 0, "data": {"user_list": []}}
             return m
 
         mock_http = MagicMock()
         mock_http.__enter__.return_value = mock_http
+        mock_http.get.side_effect = fake_feishu_get
         mock_http.post.side_effect = fake_feishu_post
 
-        # 3. Agent calls MCP tool -> intercepted with MFA_REQUIRED and Feishu Bot pushes 6-digit OTP
+        # 3. Agent calls MCP tool -> intercepted with MFA_REQUIRED and Feishu App Bot pushes 6-digit OTP via open_id
         with patch("app.mfa.httpx.Client", return_value=mock_http):
             chal_res = client.post(
                 "/mcp",
@@ -691,11 +723,11 @@ def test_mcp_dynamic_feishu_mfa_default_off_and_challenge_flow():
         chal_payload = json.loads(chal_res["content"][0]["text"])
         assert chal_payload["status"] == "MFA_REQUIRED"
         cid = chal_payload["challenge_id"]
-        assert len(captured_cards) == 1
-        assert "sign" in captured_cards[0]  # Webhook signature calculated
+        assert len(captured_msgs) == 1
+        assert captured_msgs[0]["receive_id"] == "ou_mfa_owner_001"
 
         # Extract the 6-digit OTP sent to Feishu card
-        card_str = json.dumps(captured_cards[0], ensure_ascii=False)
+        card_str = captured_msgs[0]["content"]
         otp_match = re.search(r"\*\*`(\d{6})`\*\*", card_str)
         assert otp_match is not None
         real_otp = otp_match.group(1)
@@ -854,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.4.0"
+        assert data["version"] == "v1.5.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1426,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.4.0"
-        assert len(about_json["release_notes"]) >= 10
-        assert about_json["release_notes"][0]["version"] == "v1.4.0"
+        assert about_json["tag"] == "v1.5.0"
+        assert len(about_json["release_notes"]) >= 11
+        assert about_json["release_notes"][0]["version"] == "v1.5.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1973,31 +2005,58 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
             portal_jwt = portal_login.json()["access_token"]
             portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
 
-        # Also test Feishu Bot 6-digit OTP login flow for ordinary employees
+        # Also test Feishu App Bot 1-on-1 6-digit OTP login flow for ordinary employees
         client.put(
             "/api/iam/providers/mcp_mfa",
             headers=admin_hdr,
             json={
                 "enabled": False,
-                "config": {"bot_mode": "webhook"},
-                "secrets": {"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/portal_otp_hook"},
+                "config": {"app_id": "cli_portal_otp_app"},
+                "secrets": {"app_secret": "portal_otp_secret_key"},
             },
         )
-        otp_cards = []
+        otp_msgs = []
+
+        def _portal_fs_get(url, params=None, headers=None, **kwargs):
+            m = MagicMock()
+            if "/departments/" in url:
+                m.json.return_value = {"code": 0, "data": {"items": [], "has_more": False}}
+            else:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "open_id": "ou_portal_zhang_01",
+                                "name": "张员工",
+                                "email": "zhang.emp@example.com",
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                }
+            return m
 
         def _capture_portal_otp(url, json=None, **kwargs):
-            otp_cards.append(json)
             m = MagicMock()
-            m.json.return_value = {"code": 0, "msg": "success"}
+            if "tenant_access_token" in url:
+                m.json.return_value = {"code": 0, "tenant_access_token": "t-portal-tok", "expire": 7200}
+            elif "/im/v1/messages" in url:
+                otp_msgs.append(json)
+                m.json.return_value = {"code": 0, "msg": "success"}
+            else:
+                m.json.return_value = {"code": 0, "data": {"user_list": [{"user_id": "ou_portal_zhang_01"}]}}
             return m
 
         mock_http = MagicMock()
         mock_http.__enter__.return_value = mock_http
+        mock_http.get.side_effect = _portal_fs_get
         mock_http.post.side_effect = _capture_portal_otp
         with patch("app.mfa.httpx.Client", return_value=mock_http):
             send_res = client.post("/api/portal/auth/feishu-send-code", json={"identifier": "zhang.emp@example.com"})
             assert send_res.status_code == 200
-        card_str = json.dumps(otp_cards[-1], ensure_ascii=False)
+        assert otp_msgs[-1]["receive_id"] == "ou_portal_zhang_01"
+        card_str = otp_msgs[-1]["content"]
         otp_match = re.search(r"\b(\d{6})\b", card_str)
         assert otp_match is not None
         otp_login = client.post(
@@ -2535,6 +2594,312 @@ for line in sys.stdin:
         assert exec_json["operator"] == "it_helpdesk_zhao"
 
         # 7. Verify MLPS 2.0 Cryptographic Hash Chain remains 100% intact
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v150_feishu_app_bot_name_resolution_disambiguation_and_unified_mfa():
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        # 1. Verify legacy group Webhook UI is completely removed and replaced by App Bot Name Index UI
+        assert 'id="mfa-webhook-url"' not in html_doc
+        assert 'id="mfa-index-stats-bar"' in html_doc
+        assert 'id="mfa-test-recipient"' in html_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Configure Feishu Enterprise Self-Built App Bot (no default_recipient so shared agents ask for user name!)
+        save_mfa = client.put(
+            "/api/iam/providers/mcp_mfa",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "trigger_scope": "all_tools",
+                    "verified_ttl_minutes": 30,
+                    "bot_mode": "webhook",  # Even if caller passes legacy 'webhook', backend enforces 'app_bot'
+                    "app_id": "cli_ent_mfa_v150",
+                    "default_recipient": "",
+                },
+                "secrets": {"app_secret": "SecretV150FeishuBotKey"},
+            },
+        )
+        assert save_mfa.status_code == 200
+        assert save_mfa.json()["config"]["bot_mode"] == "app_bot"
+
+        # Prepare mock Feishu Enterprise Contact Directory (includes exact name, homonyms, and English/email users)
+        feishu_depts = [
+            {"open_department_id": "od_rd", "name": "研发中心", "parent_department_id": "0"},
+            {"open_department_id": "od_fin", "name": "财务中心", "parent_department_id": "0"},
+        ]
+        feishu_users_by_dept = {
+            "0": [
+                {
+                    "open_id": "ou_linzhou_001",
+                    "user_id": "lin.zhou",
+                    "name": "周林",
+                    "en_name": "Lin Zhou",
+                    "enterprise_email": "lin.zhou@example.com",
+                    "department_ids": ["od_rd"],
+                },
+                {
+                    "open_id": "ou_sunlei_001",
+                    "user_id": "lei.sun",
+                    "name": "孙磊",
+                    "en_name": "Lei Sun",
+                    "enterprise_email": "lei.sun@example.com",
+                    "department_ids": ["od_rd"],
+                },
+            ],
+            "od_rd": [
+                # Homonym #1: 陈浩 in 研发中心 (email: hao.chen@example.com)
+                {
+                    "open_id": "ou_chenhao_rd",
+                    "user_id": "hao.chen",
+                    "name": "陈浩",
+                    "enterprise_email": "hao.chen@example.com",
+                    "department_ids": ["od_rd"],
+                },
+                # Unresolvable Homonym #1: 刘洋 in 研发中心 (no email on AD user test below)
+                {
+                    "open_id": "ou_liuyang_rd",
+                    "user_id": "yang.liu1",
+                    "name": "刘洋",
+                    "enterprise_email": "yang.liu1@example.com",
+                    "department_ids": ["od_rd"],
+                },
+            ],
+            "od_fin": [
+                # Homonym #2: 陈浩 in 财务中心 (email: hao.chen.fin@example.com)
+                {
+                    "open_id": "ou_chenhao_fin",
+                    "user_id": "hao.chen.fin",
+                    "name": "陈浩",
+                    "enterprise_email": "hao.chen.fin@example.com",
+                    "department_ids": ["od_fin"],
+                },
+                # Unresolvable Homonym #2: 刘洋 in 财务中心
+                {
+                    "open_id": "ou_liuyang_fin",
+                    "user_id": "yang.liu2",
+                    "name": "刘洋",
+                    "enterprise_email": "yang.liu2@example.com",
+                    "department_ids": ["od_fin"],
+                },
+            ],
+        }
+
+        sent_im_messages = []
+
+        def _mock_fs_get(url, params=None, headers=None, **kwargs):
+            m = MagicMock()
+            if "/departments/" in url:
+                m.json.return_value = {"code": 0, "data": {"items": feishu_depts, "has_more": False}}
+            else:
+                did = (params or {}).get("department_id", "0")
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {"items": feishu_users_by_dept.get(did, []), "has_more": False},
+                }
+            return m
+
+        def _mock_fs_post(url, params=None, json=None, headers=None, **kwargs):
+            m = MagicMock()
+            if "tenant_access_token" in url:
+                m.json.return_value = {"code": 0, "tenant_access_token": "t-v150-token", "expire": 7200}
+            elif "/im/v1/messages" in url:
+                assert (params or {}).get("receive_id_type") == "open_id"
+                sent_im_messages.append(json)
+                m.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": f"om_{len(sent_im_messages)}"}}
+            else:
+                m.json.return_value = {"code": 0, "data": {"user_list": []}}
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.get.side_effect = _mock_fs_get
+        mock_http.post.side_effect = _mock_fs_post
+
+        # 2. Sync Feishu Contact Index & verify AD `directory_users` count is NOT polluted!
+        ad_count_before = client.get("/api/directory/users?page=1&page_size=20", headers=admin_hdr).json()["total"]
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            sync_idx = client.post(
+                "/api/iam/providers/mcp_mfa/sync-contacts",
+                headers=admin_hdr,
+                json={"config": {}, "secrets": {}},
+            )
+            assert sync_idx.status_code == 200
+            assert sync_idx.json()["synced_contacts"] == 6
+        ad_count_after = client.get("/api/directory/users?page=1&page_size=20", headers=admin_hdr).json()["total"]
+        assert ad_count_after == ad_count_before
+
+        # 3. Create AD employees covering:
+        #    - Suffix-annotated display_name ('孙磊1（运维组）' -> matches Feishu '孙磊' -> ou_sunlei_001)
+        #    - Homonym with matching AD firstname.lastname email ('hao.chen' / 'hao.chen@example.com' -> disambiguates to ou_chenhao_rd)
+        #    - Ambiguous homonym with no email/dept match ('刘洋' -> MUST safely block, zero blind OTP push!)
+        u_sun = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "lei.sun",
+                "display_name": "孙磊1（运维组）",
+                "identity_source": "ad",
+                "email": "lei.sun@example.com",
+                "allowed_mcp_tools": ["*"],
+            },
+        ).json()
+        u_chen = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "hao.chen",
+                "display_name": "陈浩",
+                "identity_source": "ad",
+                "email": "hao.chen@example.com",
+                "allowed_mcp_tools": ["*"],
+            },
+        ).json()
+        u_liu_amb = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "unknown_liu_id",
+                "display_name": "刘洋",
+                "identity_source": "ad",
+                "department": "外部协作组",
+                "email": "",
+                "allowed_mcp_tools": ["*"],
+            },
+        ).json()
+
+        # 4. Test Batch Pre-Match AD Users -> binds `lei.sun` and `hao.chen`, flags `unknown_liu_id` (`刘洋`) as ambiguous!
+        batch_res = client.post("/api/iam/providers/mcp_mfa/batch-match-ad", headers=admin_hdr)
+        assert batch_res.status_code == 200
+        b_data = batch_res.json()
+        assert b_data["matched_count"] >= 2
+        assert b_data["ambiguous_count"] >= 1
+
+        # Verify Safe Zero-Blind-Push Block when ambiguous homonym `unknown_liu_id` requests Portal Feishu OTP!
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            amb_try = client.post("/api/portal/auth/feishu-send-code", json={"identifier": "unknown_liu_id"})
+            assert amb_try.status_code == 400
+            assert "同名" in amb_try.json()["detail"]
+
+        # 5. Test Employee Portal Feishu OTP Login by Chinese Name (`孙磊1（运维组）` -> DM pushed to `ou_sunlei_001`!)
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            sun_send = client.post("/api/portal/auth/feishu-send-code", json={"identifier": "孙磊1（运维组）"})
+            assert sun_send.status_code == 200
+            assert sent_im_messages[-1]["receive_id"] == "ou_sunlei_001"
+            sun_otp = re.search(r"\*\*`(\d{6})`\*\*", sent_im_messages[-1]["content"]).group(1)
+            sun_login = client.post(
+                "/api/portal/auth/login",
+                json={"login_mode": "feishu_otp", "username": "孙磊1（运维组）", "otp_code": sun_otp},
+            )
+            assert sun_login.status_code == 200
+            assert sun_login.json()["user"]["username"] == u_sun["username"]
+
+        # 6. Test Shared Agent Token MCP Dynamic MFA:
+        #    - Without user identity -> returns `MFA_USER_IDENT_REQUIRED` asking agent to collect user's name
+        #    - Agent binds user by Chinese name `bastion_authenticate_user(username="陈浩")` (homonym resolved via `hao.chen@example.com` -> `ou_chenhao_rd`) -> pushes OTP -> verifies!
+        shared_ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={"name": "shared-v150-agent", "max_risk_level": "L1", "mfa_policy": "inherit"},
+        ).json()
+        ag_hdr = {"Authorization": f"Bearer {shared_ag['plain_token']}"}
+        sid = client.post("/mcp", headers=ag_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}).headers["Mcp-Session-Id"]
+        sess_hdr = {**ag_hdr, "Mcp-Session-Id": sid}
+
+        no_user_call = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert json.loads(no_user_call["content"][0]["text"])["status"] == "MFA_USER_IDENT_REQUIRED"
+
+        # Bind employee by Chinese name '陈浩' (unique in AD directory_users, homonym in Feishu disambiguated by email -> ou_chenhao_rd)
+        bind_res = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "bastion_authenticate_user", "arguments": {"username": "陈浩"}},
+            },
+        ).json()["result"]
+        assert bind_res["isError"] is False
+        assert json.loads(bind_res["content"][0]["text"])["username"] == u_chen["username"]
+
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            mfa_chal = client.post(
+                "/mcp",
+                headers=sess_hdr,
+                json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+            ).json()["result"]
+        chal_doc = json.loads(mfa_chal["content"][0]["text"])
+        assert chal_doc["status"] == "MFA_REQUIRED"
+        assert sent_im_messages[-1]["receive_id"] == "ou_chenhao_rd"
+        mcp_otp = re.search(r"\*\*`(\d{6})`\*\*", sent_im_messages[-1]["content"]).group(1)
+
+        ver_mcp = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "bastion_verify_mfa", "arguments": {"challenge_id": chal_doc["challenge_id"], "otp_code": mcp_otp}},
+            },
+        ).json()["result"]
+        assert ver_mcp["isError"] is False
+
+        ok_after_mfa = client.post(
+            "/mcp",
+            headers=sess_hdr,
+            json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        assert ok_after_mfa["isError"] is False
+
+        # 7. Test Platform Console Local Admin 2FA Login via Feishu App Bot by Name (`周林` -> `ou_linzhou_001`)!
+        fs_admin = client.post(
+            "/api/iam/users",
+            headers=admin_hdr,
+            json={
+                "username": "sec_admin_zhou",
+                "display_name": "周林管理员",
+                "password": "ZhouAdminPass123!",
+                "role": "admin",
+                "mfa_mode": "feishu_bot",
+                "feishu_target_name": "周林",
+            },
+        )
+        assert fs_admin.status_code == 201
+        assert fs_admin.json()["mfa_mode"] == "feishu_bot"
+
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            step1_login = client.post(
+                "/api/auth/login",
+                json={"username": "sec_admin_zhou", "password": "ZhouAdminPass123!"},
+            )
+            assert step1_login.status_code == 200
+            s1_body = step1_login.json()
+            assert s1_body["mfa_required"] is True
+            assert s1_body["mfa_type"] == "feishu_bot"
+            assert sent_im_messages[-1]["receive_id"] == "ou_linzhou_001"
+            adm_otp = re.search(r"\*\*`(\d{6})`\*\*", sent_im_messages[-1]["content"]).group(1)
+
+        step2_login = client.post(
+            "/api/auth/login/verify-totp",
+            json={"preauth_token": s1_body["preauth_token"], "totp_code": adm_otp},
+        )
+        assert step2_login.status_code == 200
+        assert "access_token" in step2_login.json()
+
+        # Turn global MCP MFA back off to leave clean state & verify MLPS 2.0 audit hash chain
+        client.put("/api/iam/providers/mcp_mfa", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0

@@ -114,12 +114,38 @@ def ensure_default_admin_and_providers() -> None:
         conn.close()
 
 
+def normalize_person_name(raw_name: str) -> str:
+    """
+    Normalize a person's display name for smart cross-directory matching:
+    - Strip parenthetical remarks: '张三（研发中心）' / '张三(0123)' -> '张三'
+    - Strip trailing employee/homonym digits on Chinese names: '张三1' / '张三02' -> '张三'
+    - Collapse whitespace
+    """
+    s = (raw_name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"[\(（\[【][^\)）\]】]*[\)）\]】]", "", s).strip()
+    s = re.sub(r"^([\u4e00-\u9fa5·]{2,8})[-_\s]*\d+$", r"\1", s).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
 def serialize_user(row: Any) -> Dict[str, Any]:
     d = dict(row)
     d.pop("password_hash", None)
     has_totp_secret = bool(d.pop("totp_secret_enc", ""))
     d["enabled"] = bool(d.get("enabled"))
     d["totp_enabled"] = bool(d.get("totp_enabled")) and has_totp_secret
+    raw_mode = (d.get("mfa_mode") or "none").strip().lower()
+    if raw_mode not in ("none", "feishu_bot", "totp"):
+        raw_mode = "none"
+    if raw_mode == "none" and d["totp_enabled"]:
+        raw_mode = "totp"
+    elif raw_mode == "totp" and not d["totp_enabled"]:
+        raw_mode = "none"
+    d["mfa_mode"] = raw_mode
+    d["feishu_target_name"] = d.get("feishu_target_name") or ""
+    d["feishu_open_id"] = d.get("feishu_open_id") or ""
     d["permissions"] = get_role_permissions(d.get("role") or "auditor")
     return d
 
@@ -1112,11 +1138,14 @@ def get_directory_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-def resolve_directory_user(identifier: str) -> Optional[Dict[str, Any]]:
-    """Match an active directory_user by username, email, feishu_open_id, or external_id."""
+def resolve_directory_user_with_reason(identifier: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Match an active directory_user by username, email, feishu_open_id, external_id, or display_name.
+    If matched by display_name and multiple homonym employees exist, block safely and return a disambiguation prompt.
+    """
     ident = (identifier or "").strip()
     if not ident:
-        return None
+        return None, "人员标识不能为空"
     short = ident.split("\\")[-1].strip()
     conn = get_conn()
     try:
@@ -1137,10 +1166,46 @@ def resolve_directory_user(identifier: str) -> Optional[Dict[str, Any]]:
         if row:
             conn.execute("UPDATE directory_users SET last_active_at = ? WHERE id = ?", (utc_now_iso(), row["id"]))
             conn.commit()
-            return serialize_directory_user(row)
-        return None
+            return serialize_directory_user(row), ""
+
+        # Fallback: match by exact or normalized display_name
+        exact_name_rows = conn.execute(
+            "SELECT * FROM directory_users WHERE enabled = 1 AND LOWER(display_name) = LOWER(?) ORDER BY id ASC",
+            (ident,),
+        ).fetchall()
+        candidates = list(exact_name_rows)
+        if not candidates:
+            clean_ident = normalize_person_name(ident)
+            if clean_ident:
+                all_active = conn.execute(
+                    "SELECT * FROM directory_users WHERE enabled = 1 AND display_name != '' ORDER BY id ASC"
+                ).fetchall()
+                candidates = [
+                    r for r in all_active if normalize_person_name(r["display_name"]).lower() == clean_ident.lower()
+                ]
+
+        if len(candidates) == 1:
+            chosen = candidates[0]
+            conn.execute("UPDATE directory_users SET last_active_at = ? WHERE id = ?", (utc_now_iso(), chosen["id"]))
+            conn.commit()
+            return serialize_directory_user(chosen), ""
+        if len(candidates) > 1:
+            dept_hints = "、".join(
+                sorted({(r["department"] or r["username"]) for r in candidates})[:4]
+            )
+            return None, (
+                f"企业授权目录存在 {len(candidates)} 名同名员工「{ident}」（涉及：{dept_hints}），"
+                "为防止动态令牌误发，请改用精准的 AD 域账号（如 firstname.lastname）或企业邮箱"
+            )
+        return None, f"在企业授权人员目录中未找到已启用的员工 [{ident}]"
     finally:
         conn.close()
+
+
+def resolve_directory_user(identifier: str) -> Optional[Dict[str, Any]]:
+    """Match an active directory_user by username, email, feishu_open_id, external_id, or unique display_name."""
+    u, _ = resolve_directory_user_with_reason(identifier)
+    return u
 
 
 def _parse_json_list(raw: Any) -> List[Any]:

@@ -45,6 +45,7 @@ from app.iam import (
     compute_effective_user_grants,
     get_directory_user_by_id,
     resolve_directory_user,
+    resolve_directory_user_with_reason,
     user_can_access_asset,
     user_can_use_mcp_tool,
     verify_ad_employee_credentials,
@@ -622,9 +623,9 @@ async def execute_mcp_tool(
         uname = (arguments.get("username") or "").strip()
         ad_pw = arguments.get("ad_password") or ""
 
-        target_person = resolve_directory_user(uname)
+        target_person, match_err = resolve_directory_user_with_reason(uname)
         if not target_person:
-            msg = f"人员匹配失败：在堡垒机企业授权目录（AD/飞书）中未找到已启用的员工 [{uname}]"
+            msg = f"人员匹配失败：{match_err}"
             record_audit_log(
                 session_id=session_id,
                 agent_id=agent["id"],
@@ -770,9 +771,12 @@ async def execute_mcp_tool(
         return _mcp_text_result("拒绝访问：该智能体绑定的企业人员账号已被禁用或移除", is_error=True)
 
     if (agent.get("require_user_match") or effective_hint) and not dir_user:
+        hint_reason = ""
+        if effective_hint:
+            _, hint_reason = resolve_directory_user_with_reason(effective_hint)
         deny_msg = (
             (
-                f"人员匹配失败：在企业授权目录（AD/飞书）中未找到已启用的员工 [{effective_hint}]，拒绝访问任何 MCP 工具与资产。"
+                f"人员匹配失败：{hint_reason}，拒绝访问任何 MCP 工具与资产。"
                 if effective_hint
                 else f"需要人员身份匹配：智能体 [{agent['name']}] 已开启【按人员授权匹配（AD/飞书）】策略，当前请求未携带操作人员身份。"
             )
@@ -918,14 +922,10 @@ async def execute_mcp_tool(
             if not s_pre["enabled"] or not t_pre["enabled"] or validate_imported_tool_params(t_pre, arguments):
                 est_level = "BLOCKED"
 
-    # Build effective agent context for MFA (if matched user requires feishu_otp, route OTP to that user's Feishu open_id / email!)
+    # Build effective agent context for MFA (route 1-on-1 Feishu App Bot OTP by matched person's Name/Email/OpenID)
     mfa_agent_ctx = dict(agent)
-    if dir_user:
-        user_feishu_target = dir_user.get("feishu_open_id") or dir_user.get("email") or ""
-        if user_feishu_target and not mfa_agent_ctx.get("mfa_recipient"):
-            mfa_agent_ctx["mfa_recipient"] = user_feishu_target
-        if dir_user.get("verify_mode") == "feishu_otp":
-            mfa_agent_ctx["mfa_policy"] = "always"
+    if dir_user and dir_user.get("verify_mode") == "feishu_otp":
+        mfa_agent_ctx["mfa_policy"] = "always"
 
     if est_level != "BLOCKED":
         mfa_ok, mfa_challenge = await asyncio.to_thread(
@@ -936,6 +936,7 @@ async def execute_mcp_tool(
             tool_name=tool_name,
             action_summary=call_summary,
             estimated_risk_level=est_level,
+            dir_user=dir_user,
         )
         if not mfa_ok and mfa_challenge:
             append_session_event(

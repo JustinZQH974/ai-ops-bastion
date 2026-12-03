@@ -9,7 +9,12 @@ import httpx
 
 from app.database import get_conn, utc_now_iso
 from app.iam import get_provider_settings, update_provider_settings
-from app.mfa import _feishu_webhook_sign, get_mfa_settings
+from app.mfa import (
+    _get_feishu_tenant_token,
+    _resolve_feishu_bot_credentials,
+    get_mfa_settings,
+    resolve_feishu_open_id_for_person,
+)
 
 
 DEFAULT_DANGER_GUARD_CONFIG: Dict[str, Any] = {
@@ -347,9 +352,9 @@ def send_feishu_danger_alert(
     if not guard["enabled"] or not guard["config"].get("notify_feishu_on_block"):
         return
 
-    mfa_sec = (get_mfa_settings(decrypt_secret=True).get("secrets") or {})
-    webhook_url = (mfa_sec.get("webhook_url") or "").strip()
-    if not webhook_url:
+    mfa_cfg = get_mfa_settings(decrypt_secret=False).get("config") or {}
+    target_rec = (mfa_cfg.get("default_recipient") or "").strip()
+    if not target_rec:
         return
 
     card = {
@@ -374,15 +379,33 @@ def send_feishu_danger_alert(
             }
         ],
     }
-    body: Dict[str, Any] = {"msg_type": "interactive", "card": card}
-    sign_secret = (mfa_sec.get("webhook_sign_secret") or "").strip()
-    if sign_secret:
-        ts = str(int(time.time()))
-        body["timestamp"] = ts
-        body["sign"] = _feishu_webhook_sign(ts, sign_secret)
 
     try:
-        with httpx.Client(timeout=6) as client:
-            client.post(webhook_url, json=body)
+        feishu_base, app_id, app_secret, root_dept, auto_sync = _resolve_feishu_bot_credentials()
+        if not app_id or not app_secret:
+            return
+        with httpx.Client(timeout=8) as client:
+            tok, _ = _get_feishu_tenant_token(client, feishu_base, app_id, app_secret)
+            if not tok:
+                return
+            ok_r, info_r, _ = resolve_feishu_open_id_for_person(
+                client=client,
+                feishu_base=feishu_base,
+                tenant_token=tok,
+                root_dept_id=root_dept,
+                auto_sync_on_miss=auto_sync,
+                raw_query=target_rec,
+            )
+            if ok_r and info_r and info_r.get("open_id"):
+                client.post(
+                    f"{feishu_base}/open-apis/im/v1/messages",
+                    params={"receive_id_type": "open_id"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                    json={
+                        "receive_id": info_r["open_id"],
+                        "msg_type": "interactive",
+                        "content": json.dumps(card, ensure_ascii=False),
+                    },
+                )
     except Exception:
         pass

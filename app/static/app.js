@@ -126,8 +126,33 @@ window.cancelTotpLogin = function () {
   pendingPreauthToken = "";
   document.getElementById("totp-login-form")?.classList.add("hidden");
   document.getElementById("login-form")?.classList.remove("hidden");
+  document.getElementById("console-mfa-resend-btn")?.classList.add("hidden");
   const codeEl = document.getElementById("login-totp-code");
   if (codeEl) codeEl.value = "";
+};
+
+window.resendConsoleFeishuMfa = async function () {
+  if (!pendingPreauthToken) return;
+  const errEl = document.getElementById("totp-login-error");
+  errEl?.classList.add("hidden");
+  const btn = document.getElementById("console-mfa-resend-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/auth/login/resend-feishu-mfa", {
+      method: "POST",
+      body: JSON.stringify({ preauth_token: pendingPreauthToken }),
+    });
+    const hintBox = document.getElementById("console-mfa-hint-box");
+    if (hintBox && res.message) hintBox.textContent = res.message;
+    showToast(res.message || "已重新推送飞书 6 位动态令牌");
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 };
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {
@@ -146,6 +171,18 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
       document.getElementById("login-pass").value = "";
       document.getElementById("login-form").classList.add("hidden");
       document.getElementById("totp-login-form").classList.remove("hidden");
+      const hintBox = document.getElementById("console-mfa-hint-box");
+      const lbl = document.getElementById("console-mfa-label");
+      const resendBtn = document.getElementById("console-mfa-resend-btn");
+      if (res.mfa_type === "feishu_bot") {
+        if (hintBox) hintBox.textContent = res.message || "第一阶段密码核验通过，已通过飞书机器人向您私聊推送 6 位动态令牌。";
+        if (lbl) lbl.textContent = "飞书 6 位一对一动态令牌";
+        resendBtn?.classList.remove("hidden");
+      } else {
+        if (hintBox) hintBox.innerHTML = "第一阶段密码核验已通过。请输入身份验证器 App 上的 <strong>6 位动态口令</strong>：";
+        if (lbl) lbl.textContent = "6 位 TOTP 双因子动态口令";
+        resendBtn?.classList.add("hidden");
+      }
       document.getElementById("login-totp-code").focus();
       return;
     }
@@ -241,8 +278,17 @@ async function enterApp() {
   document.getElementById("cu-role").textContent = currentUser.role;
   const totpEl = document.getElementById("cu-totp-badge");
   if (totpEl) {
-    totpEl.textContent = currentUser.totp_enabled ? "TOTP:已开启" : "TOTP:未绑定";
-    totpEl.style.color = currentUser.totp_enabled ? "var(--emerald)" : "var(--text-muted)";
+    const mMode = currentUser.mfa_mode || (currentUser.totp_enabled ? "totp" : "none");
+    if (mMode === "feishu_bot") {
+      totpEl.textContent = "飞书MFA:开启";
+      totpEl.style.color = "var(--emerald)";
+    } else if (mMode === "totp") {
+      totpEl.textContent = "TOTP:已开启";
+      totpEl.style.color = "var(--emerald)";
+    } else {
+      totpEl.textContent = "MFA:未开启";
+      totpEl.style.color = "var(--text-muted)";
+    }
   }
   document.getElementById("nav-iam-item").classList.toggle("hidden", !userHasPerm("iam:manage"));
 
@@ -1178,8 +1224,8 @@ window.openAgentModal = async function (editId = null) {
         </select>
       </div>
       <div class="form-group">
-        <label>专属飞书接收人（可选覆盖匹配员工邮箱 / OpenID）</label>
-        <input type="text" id="ag-mfa-rec" value="${escapeHtml(ag?.mfa_recipient || "")}" placeholder="留空则优先推送给当前匹配的飞书/AD员工" />
+        <label>固定 MFA 接收人姓名（可选；留空则按当前操作员工姓名一对一推送，公共 Token 留空会先询问对话人姓名）</label>
+        <input type="text" id="ag-mfa-rec" value="${escapeHtml(ag?.mfa_recipient || "")}" placeholder="建议留空按实际员工姓名发码，或填负责人真实姓名如 张三" />
       </div>
     </div>
     <div class="form-row">
@@ -2260,19 +2306,38 @@ function populateIdentityProviderForms(prov) {
     mfaEn.checked = !!mfa.enabled;
     document.getElementById("mfa-scope").value = mfaCfg.trigger_scope || "all_tools";
     document.getElementById("mfa-ttl").value = mfaCfg.verified_ttl_minutes ?? 30;
-    document.getElementById("mfa-bot-mode").value = mfaCfg.bot_mode || "webhook";
     document.getElementById("mfa-exp").value = mfaCfg.otp_expire_seconds || 300;
-    document.getElementById("mfa-webhook-url").value = "";
-    document.getElementById("mfa-webhook-secret").value = "";
-    document.getElementById("mfa-wh-hint").textContent = mfa.secret_summary?.has_webhook_url ? "(已加密配置)" : "";
-    document.getElementById("mfa-sign-hint").textContent = mfa.secret_summary?.has_webhook_sign_secret ? "(已加密配置)" : "";
     document.getElementById("mfa-appid").value = mfaCfg.app_id || "";
     document.getElementById("mfa-appsecret").value = "";
-    document.getElementById("mfa-appsec-hint").textContent = mfa.secret_summary?.has_app_secret ? "(已加密配置)" : "";
-    document.getElementById("mfa-rec-type").value = mfaCfg.receive_id_type || "email";
+    const baseEl = document.getElementById("mfa-baseurl");
+    if (baseEl) baseEl.value = mfaCfg.feishu_base_url || "https://open.feishu.cn";
+    const appIdHintEl = document.getElementById("mfa-appid-hint");
+    if (appIdHintEl) {
+      appIdHintEl.textContent =
+        !mfaCfg.app_id && mfa.effective_app_id ? `(当前自动复用飞书应用 ${mfa.effective_app_id})` : "";
+    }
+    const secHintEl = document.getElementById("mfa-appsec-hint");
+    if (secHintEl) {
+      secHintEl.textContent = mfa.secret_summary?.has_app_secret
+        ? "(已加密配置)"
+        : mfa.has_effective_app_secret
+          ? "(自动复用飞书应用密钥)"
+          : "";
+    }
     document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
-    onMfaBotModeChange();
+    renderMfaContactIndexStats(mfa.contact_index);
   }
+}
+
+function renderMfaContactIndexStats(idx) {
+  const sumEl = document.getElementById("mfa-idx-summary");
+  if (!sumEl) return;
+  if (!idx) {
+    sumEl.textContent = "尚未同步飞书姓名索引库";
+    return;
+  }
+  const syncTime = idx.last_synced_at ? idx.last_synced_at : "尚未同步（首次发码未命中时会自动同步）";
+  sumEl.innerHTML = `已缓存飞书成员 <strong style="color:var(--emerald);">${idx.cached_contacts ?? 0}</strong> 人 · 最近同步: <span class="mono">${escapeHtml(syncTime)}</span> · AD 员工已自动绑定飞书 OpenID: <strong style="color:var(--primary);">${idx.ad_bound_open_id_users ?? 0} / ${idx.ad_total_users ?? 0}</strong> 人`;
 }
 
 window.resetDirPageAndLoad = function () {
@@ -2788,17 +2853,42 @@ window.submitVerifyAdEmployee = async function () {
 
 /* -------------------- Custom RBAC Roles, TOTP 2FA & Local Console Users -------------------- */
 window.openManageTotpModal = async function () {
-  if (currentUser?.totp_enabled) {
+  const mMode = currentUser?.mfa_mode || (currentUser?.totp_enabled ? "totp" : "none");
+  if (mMode === "feishu_bot") {
+    openModal(
+      "管理当前账号飞书机器人动态令牌 MFA（已启用）",
+      `
+      <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+        当前账号 <strong>${escapeHtml(currentUser.username)}</strong> 已启用<strong>飞书应用机器人一对一动态令牌</strong>保护（关联飞书姓名/邮箱：<code>${escapeHtml(currentUser.feishu_target_name || currentUser.email || "-")}</code>）。
+      </div>
+      <div class="form-group">
+        <label>更新关联的飞书真实姓名 / 企业邮箱</label>
+        <input type="text" id="own-fs-target-name" value="${escapeHtml(currentUser.feishu_target_name || "")}" placeholder="如 张三" />
+      </div>
+      <div class="form-group">
+        <label>当前账号登录密码（停用 MFA 时必填）</label>
+        <input type="password" id="totp-dis-pass" placeholder="关闭 MFA 时需核验当前登录密码" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-danger" onclick="submitDisableOwnTotp()">关闭双因子认证</button>
+        <button class="btn btn-primary" onclick="submitBindOwnFeishuMfa()">更新飞书姓名</button>
+      </div>
+      `
+    );
+    return;
+  }
+
+  if (mMode === "totp") {
     openModal(
       "管理当前账号 TOTP 多因素认证（已启用）",
       `
       <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
-        当前账号 <strong>${escapeHtml(currentUser.username)}</strong> 已绑定 RFC 6238 TOTP 动态口令保护。如需解绑或重新绑定，请验证当前登录密码：
+        当前账号 <strong>${escapeHtml(currentUser.username)}</strong> 已绑定 RFC 6238 TOTP 动态口令保护。如需解绑或改用飞书机器人动态令牌，请验证当前登录密码：
       </div>
       <div class="form-group"><label>当前账号登录密码</label><input type="password" id="totp-dis-pass" /></div>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-        <button class="btn btn-danger" onclick="submitDisableOwnTotp()">确认解绑 TOTP</button>
+        <button class="btn btn-danger" onclick="submitDisableOwnTotp()">确认解绑双因子</button>
       </div>
       `
     );
@@ -2808,29 +2898,57 @@ window.openManageTotpModal = async function () {
   try {
     const setup = await apiFetch("/api/auth/totp/setup", { method: "POST" });
     openModal(
-      "绑定控制台 TOTP 双因子身份验证器（RFC 6238）",
+      "配置当前管控台账号登录双因子认证（飞书机器人动态令牌 / TOTP）",
       `
-      <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
-        请打开手机或桌面端身份验证器（Google Authenticator / Microsoft Authenticator / 飞书验证器 / 1Password），选择「手动输入设置密钥」或导入下方 URI：
-      </p>
-      <div class="form-group">
-        <label>Base32 密钥（点击全选复制）</label>
-        <input type="text" readonly value="${escapeHtml(setup.secret)}" onclick="this.select()" class="mono" style="color:var(--emerald);font-weight:700;letter-spacing:1.5px;" />
+      <div class="panel-box" style="margin-bottom:14px;">
+        <div class="panel-title"><span>方式一（推荐）：飞书机器人按姓名一对一私聊动态令牌</span></div>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+          填写您在飞书中的真实姓名（或企业邮箱），下次登录输入密码后，堡垒机将自动在飞书中找到您并一对一私聊推送 6 位动态登录令牌。
+        </p>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="own-fs-target-name" value="${escapeHtml(currentUser?.feishu_target_name || "")}" placeholder="请输入您的飞书真实姓名，如 张三" style="flex:1;" />
+          <button type="button" class="btn btn-primary" onclick="submitBindOwnFeishuMfa()" style="white-space:nowrap;">启用飞书动态令牌</button>
+        </div>
       </div>
-      <div class="form-group">
-        <label>标准 otpauth URI</label>
-        <input type="text" readonly value="${escapeHtml(setup.otpauth_uri)}" onclick="this.select()" class="mono" style="font-size:11.5px;" />
+
+      <div class="panel-box" style="margin-bottom:0;">
+        <div class="panel-title"><span>方式二：离线 TOTP 手机身份验证器（RFC 6238）</span></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Base32 密钥（点击复制）</label>
+            <input type="text" readonly value="${escapeHtml(setup.secret)}" onclick="this.select()" class="mono" style="color:var(--emerald);font-weight:700;" />
+          </div>
+          <div class="form-group">
+            <label>输入验证器 6 位动态码激活</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="totp-en-code" maxlength="6" placeholder="000000" class="mono" style="flex:1;text-align:center;letter-spacing:3px;" />
+              <button type="button" class="btn btn-secondary" onclick="submitEnableOwnTotp()" style="white-space:nowrap;">启用 TOTP</button>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="form-group">
-        <label>输入验证器生成的 6 位数字动态码完成激活</label>
-        <input type="text" id="totp-en-code" maxlength="6" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-        <button class="btn btn-primary" onclick="submitEnableOwnTotp()">验证并启用双因子认证</button>
-      </div>
-      `
+      `,
+      true
     );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.submitBindOwnFeishuMfa = async function () {
+  const nameVal = document.getElementById("own-fs-target-name")?.value.trim() || "";
+  if (!nameVal) {
+    showToast("请填写您在飞书中的真实姓名或企业邮箱");
+    return;
+  }
+  try {
+    await apiFetch("/api/auth/mfa/feishu-bind", {
+      method: "PUT",
+      body: JSON.stringify({ enabled: true, feishu_target_name: nameVal }),
+    });
+    closeModal();
+    showToast(`已开启飞书机器人登录 MFA（关联姓名：${nameVal}）`);
+    enterApp();
   } catch (err) {
     showToast(err.message);
   }
@@ -2931,54 +3049,52 @@ async function loadIamCenter() {
 
     const tbody = document.getElementById("iam-users-tbody");
     tbody.innerHTML = users
-      .map(
-        (u) => `<tr>
+      .map((u) => {
+        const mMode = u.mfa_mode || (u.totp_enabled ? "totp" : "none");
+        let mfaBadge = '<span class="pill pill-l2">未开启</span>';
+        if (mMode === "feishu_bot") {
+          mfaBadge = `<span class="pill pill-l1">飞书动态令牌</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">姓名: ${escapeHtml(u.feishu_target_name || u.email || "-")}</div>`;
+        } else if (mMode === "totp") {
+          mfaBadge = '<span class="pill pill-l1">TOTP 已绑定</span>';
+        }
+        const hasMfa = mMode === "feishu_bot" || mMode === "totp";
+        return `<tr>
           <td class="mono">#${u.id}</td>
           <td><code>${escapeHtml(u.username)}</code></td>
           <td><strong>${escapeHtml(u.display_name || "-")}</strong></td>
           <td style="font-size:12px;color:var(--text-muted);">${escapeHtml(u.email || "-")}</td>
           <td><span class="pill pill-proto">${escapeHtml(u.role)}</span></td>
-          <td>${u.totp_enabled ? '<span class="pill pill-l1">TOTP 已绑定</span>' : '<span class="pill pill-l2">未绑定</span>'}</td>
+          <td>${mfaBadge}</td>
           <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
           <td class="mono" style="font-size:12px;">${escapeHtml(u.last_login_at || "从未登录")}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="openEditUserModal(${u.id})">编辑/角色</button>
-            ${u.totp_enabled ? `<button class="btn btn-secondary btn-sm" onclick="resetUserTotp(${u.id}, '${escapeHtml(u.username)}')">重置TOTP</button>` : ""}
+            <button class="btn btn-secondary btn-sm" onclick="openEditUserModal(${u.id})">编辑/MFA</button>
+            ${hasMfa ? `<button class="btn btn-secondary btn-sm" onclick="resetUserTotp(${u.id}, '${escapeHtml(u.username)}')">重置MFA</button>` : ""}
             <button class="btn btn-danger btn-sm" onclick="removeIamUser(${u.id})">删除</button>
           </td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join("");
   } catch (err) {
     showToast(err.message);
   }
 }
 
-window.onMfaBotModeChange = function () {
-  const mode = document.getElementById("mfa-bot-mode")?.value || "webhook";
-  document.getElementById("mfa-webhook-fields")?.classList.toggle("hidden", mode !== "webhook");
-  document.getElementById("mfa-appbot-fields")?.classList.toggle("hidden", mode !== "app_bot");
-};
-
 function collectMfaForm() {
   const secrets = {};
-  const whUrl = document.getElementById("mfa-webhook-url").value.trim();
-  const whSec = document.getElementById("mfa-webhook-secret").value.trim();
-  const appSec = document.getElementById("mfa-appsecret").value.trim();
-  if (whUrl) secrets.webhook_url = whUrl;
-  if (whSec) secrets.webhook_sign_secret = whSec;
+  const appSec = document.getElementById("mfa-appsecret")?.value.trim() || "";
   if (appSec) secrets.app_secret = appSec;
 
   return {
-    enabled: document.getElementById("mfa-enabled").checked,
+    enabled: !!document.getElementById("mfa-enabled")?.checked,
     config: {
-      trigger_scope: document.getElementById("mfa-scope").value,
-      verified_ttl_minutes: Number(document.getElementById("mfa-ttl").value || 0),
-      bot_mode: document.getElementById("mfa-bot-mode").value,
-      otp_expire_seconds: Number(document.getElementById("mfa-exp").value || 300),
-      app_id: document.getElementById("mfa-appid").value.trim(),
-      receive_id_type: document.getElementById("mfa-rec-type").value,
-      default_recipient: document.getElementById("mfa-default-rec").value.trim(),
+      trigger_scope: document.getElementById("mfa-scope")?.value || "all_tools",
+      verified_ttl_minutes: Number(document.getElementById("mfa-ttl")?.value || 0),
+      bot_mode: "app_bot",
+      feishu_base_url: document.getElementById("mfa-baseurl")?.value.trim() || "https://open.feishu.cn",
+      otp_expire_seconds: Number(document.getElementById("mfa-exp")?.value || 300),
+      app_id: document.getElementById("mfa-appid")?.value.trim() || "",
+      default_recipient: document.getElementById("mfa-default-rec")?.value.trim() || "",
     },
     secrets,
   };
@@ -2991,8 +3107,51 @@ window.saveMfaSettingsForm = async function () {
       method: "PUT",
       body: JSON.stringify(f),
     });
-    showToast(`MCP 飞书动态 MFA 已保存（当前状态：${f.enabled ? "已开启" : "已关闭"}）`);
+    showToast(`飞书应用机器人一对一 MFA 已保存（当前状态：${f.enabled ? "已开启" : "已关闭"}）`);
     loadSettingsCenter();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.syncFeishuMfaContactsNow = async function () {
+  const f = collectMfaForm();
+  showToast("正在从飞书同步全企业通讯录姓名索引库...");
+  try {
+    const res = await apiFetch("/api/iam/providers/mcp_mfa/sync-contacts", {
+      method: "POST",
+      body: JSON.stringify({ config: f.config, secrets: f.secrets, recipient: "" }),
+    });
+    renderMfaContactIndexStats(res.stats);
+    showToast(`飞书姓名索引同步完成：共缓存 ${res.synced_contacts} 名飞书成员（扫描 ${res.departments_scanned} 个部门）`);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.batchMatchAdFeishuUsers = async function () {
+  showToast("正在按姓名与邮箱批量为 AD 人员预匹配飞书 OpenID...");
+  try {
+    const res = await apiFetch("/api/iam/providers/mcp_mfa/batch-match-ad", { method: "POST" });
+    renderMfaContactIndexStats(res.stats);
+    const ambHtml = (res.ambiguous_samples || []).length
+      ? `<div style="margin-top:8px;font-size:12px;color:var(--amber);">重名待核实示例：${escapeHtml(res.ambiguous_samples.join("、"))}</div>`
+      : "";
+    openModal(
+      "AD 人员批量预匹配飞书 OpenID 完成",
+      `
+      <div style="line-height:1.8;font-size:13.5px;">
+        <div>扫描未绑定飞书的员工数：<strong>${res.scanned_unbound}</strong> 人</div>
+        <div>成功唯一匹配并自动绑定飞书 OpenID：<strong style="color:var(--emerald);">${res.matched_count}</strong> 人</div>
+        <div>同名无法区分（已开启安全阻断保护）：<strong style="color:var(--amber);">${res.ambiguous_count}</strong> 人</div>
+        <div>飞书中暂未找到对应用户：<strong>${res.unmatched_count}</strong> 人</div>
+        ${ambHtml}
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" onclick="closeModal()">确定</button>
+      </div>
+      `
+    );
   } catch (err) {
     showToast(err.message);
   }
@@ -3000,20 +3159,29 @@ window.saveMfaSettingsForm = async function () {
 
 window.testMfaBotPush = async function () {
   const f = collectMfaForm();
-  showToast("正在向飞书机器人推送测试动态验证码...");
+  const testTarget =
+    document.getElementById("mfa-test-recipient")?.value.trim() || f.config.default_recipient || "";
+  if (!testTarget) {
+    showToast("请先在「测试查人并推送动态码」输入框填写要查找的员工真实姓名（如 张三）");
+    document.getElementById("mfa-test-recipient")?.focus();
+    return;
+  }
+  showToast(`正在飞书中查找用户「${testTarget}」并一对一私聊推送测试动态码...`);
   try {
     const res = await apiFetch("/api/iam/providers/mcp_mfa/test", {
       method: "POST",
       body: JSON.stringify({
         config: f.config,
         secrets: f.secrets,
-        recipient: f.config.default_recipient,
+        recipient: testTarget,
       }),
     });
+    if (res.contact_index) renderMfaContactIndexStats(res.contact_index);
     openModal(
-      "飞书机器人动态验证码推送测试结果",
-      `<p style="margin-bottom:10px;">状态：${res.success ? '<span class="pill pill-l1">推送成功</span>' : '<span class="pill pill-blocked">推送失败</span>'}</p>
-       <pre class="code-block">${escapeHtml(res.message)}</pre>`
+      "飞书应用机器人按姓名一对一推码测试结果",
+      `<p style="margin-bottom:10px;">测试目标：<code>${escapeHtml(testTarget)}</code> &nbsp; 状态：${res.success ? '<span class="pill pill-l1">一对一私聊推送成功</span>' : '<span class="pill pill-blocked">查人或推送失败</span>'}</p>
+       <pre class="code-block">${escapeHtml(res.message)}</pre>
+       <div class="modal-footer"><button class="btn btn-primary" onclick="closeModal()">确定</button></div>`
     );
   } catch (err) {
     showToast(err.message);
@@ -3115,10 +3283,10 @@ window.removeRbacRole = async function (code) {
 };
 
 window.resetUserTotp = async function (id, uname) {
-  if (!confirm(`确定重置账号 [${uname}] 的 TOTP 双因子认证绑定吗？`)) return;
+  if (!confirm(`确定重置账号 [${uname}] 的双因子 MFA（飞书动态令牌 / TOTP）绑定吗？`)) return;
   try {
     await apiFetch(`/api/iam/users/${id}/reset-totp`, { method: "POST" });
-    showToast(`已重置 [${uname}] 的 TOTP 绑定`);
+    showToast(`已重置 [${uname}] 的双因子 MFA 绑定`);
     loadIamCenter();
   } catch (err) {
     showToast(err.message);
@@ -3144,17 +3312,30 @@ function _renderRoleOptionsHtml(selectedRole = "operator") {
 
 window.openCreateUserModal = function () {
   openModal(
-    "新建平台本地账号（绑定 RBAC 角色）",
+    "新建平台本地账号（绑定 RBAC 角色与飞书 MFA）",
     `
     <div class="form-row">
       <div class="form-group"><label>登录用户名</label><input type="text" id="u-name" placeholder="如 reviewer_li / ops_wang" /></div>
-      <div class="form-group"><label>显示姓名</label><input type="text" id="u-disp" placeholder="如 李工 (四眼终审专员)" /></div>
+      <div class="form-group"><label>显示姓名</label><input type="text" id="u-disp" placeholder="如 李四" /></div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>邮箱（可选）</label><input type="text" id="u-mail" /></div>
+      <div class="form-group"><label>企业邮箱（可选，辅助飞书重名消歧）</label><input type="text" id="u-mail" placeholder="如 si.li@example.com" /></div>
       <div class="form-group">
         <label>绑定 RBAC 角色（含自定义角色）</label>
         <select id="u-role">${_renderRoleOptionsHtml("operator")}</select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>登录二次认证 (MFA) 方式</label>
+        <select id="u-mfa-mode">
+          <option value="none">不强制开启（登录后可自行绑定）</option>
+          <option value="feishu_bot">飞书机器人按姓名一对一动态令牌（推荐）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>关联飞书真实姓名（开启飞书 MFA 时必填）</label>
+        <input type="text" id="u-fs-name" placeholder="如 李四" />
       </div>
     </div>
     <div class="form-group"><label>初始登录密码（不少于 6 位）</label><input type="password" id="u-pass" /></div>
@@ -3175,6 +3356,8 @@ window.submitCreateUser = async function () {
         display_name: document.getElementById("u-disp").value.trim(),
         email: document.getElementById("u-mail").value.trim(),
         role: document.getElementById("u-role").value,
+        mfa_mode: document.getElementById("u-mfa-mode").value,
+        feishu_target_name: document.getElementById("u-fs-name").value.trim(),
         password: document.getElementById("u-pass").value,
         enabled: true,
       }),
@@ -3190,12 +3373,13 @@ window.submitCreateUser = async function () {
 window.openEditUserModal = function (id) {
   const u = cachedUsers.find((x) => x.id === id);
   if (!u) return;
+  const curMfa = u.mfa_mode || (u.totp_enabled ? "totp" : "none");
   openModal(
-    `编辑账号与 RBAC 角色: ${u.username}`,
+    `编辑账号、RBAC 角色与飞书 MFA: ${u.username}`,
     `
     <div class="form-row">
       <div class="form-group"><label>显示姓名</label><input type="text" id="eu-disp" value="${escapeHtml(u.display_name)}" /></div>
-      <div class="form-group"><label>邮箱</label><input type="text" id="eu-mail" value="${escapeHtml(u.email)}" /></div>
+      <div class="form-group"><label>企业邮箱（可选，辅助飞书消歧）</label><input type="text" id="eu-mail" value="${escapeHtml(u.email)}" /></div>
     </div>
     <div class="form-row">
       <div class="form-group">
@@ -3208,6 +3392,20 @@ window.openEditUserModal = function (id) {
           <option value="true" ${u.enabled ? "selected" : ""}>启用 (允许登录)</option>
           <option value="false" ${!u.enabled ? "selected" : ""}>禁用 (立即吊销会话)</option>
         </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>登录双因子 (MFA) 模式</label>
+        <select id="eu-mfa-mode">
+          <option value="none" ${curMfa === "none" ? "selected" : ""}>关闭双因子</option>
+          <option value="feishu_bot" ${curMfa === "feishu_bot" ? "selected" : ""}>飞书机器人按姓名一对一动态令牌</option>
+          ${u.totp_enabled ? `<option value="totp" ${curMfa === "totp" ? "selected" : ""}>离线 TOTP 验证器（已绑定）</option>` : ""}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>关联飞书真实姓名（按此姓名去飞书查找推送动态码）</label>
+        <input type="text" id="eu-fs-name" value="${escapeHtml(u.feishu_target_name || "")}" placeholder="如 张三" />
       </div>
     </div>
     ${
@@ -3228,6 +3426,8 @@ window.submitEditUser = async function (id, source) {
     display_name: document.getElementById("eu-disp").value.trim(),
     email: document.getElementById("eu-mail").value.trim(),
     role: document.getElementById("eu-role").value,
+    mfa_mode: document.getElementById("eu-mfa-mode").value,
+    feishu_target_name: document.getElementById("eu-fs-name").value.trim(),
     enabled: document.getElementById("eu-enabled").value === "true",
   };
   if (source === "local") {
@@ -3237,8 +3437,11 @@ window.submitEditUser = async function (id, source) {
   try {
     await apiFetch(`/api/iam/users/${id}`, { method: "PUT", body: JSON.stringify(body) });
     closeModal();
-    showToast("用户设置已更新");
+    showToast("用户角色与 MFA 配置已更新");
     loadIamCenter();
+    if (currentUser && currentUser.id === id) {
+      enterApp();
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -4026,7 +4229,7 @@ window.sendPortalFeishuOtp = async function () {
   errEl?.classList.add("hidden");
   if (!ident) {
     if (errEl) {
-      errEl.textContent = "请先输入您的员工账号或企业邮箱";
+      errEl.textContent = "请先输入您的员工真实姓名、AD 域账号或企业邮箱";
       errEl.classList.remove("hidden");
     }
     return;

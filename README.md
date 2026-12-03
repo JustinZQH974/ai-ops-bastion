@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.5.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -96,6 +96,11 @@
 - **子工具级（Tool-Level）独立定级与双人四眼复核**：自动调用上游 `tools/list` 发现全部子工具与 JSON Schema，支持对单个子工具独立启停、配置 `L1 / L2 / L3 / BLOCKED` 风险定级及绑定双人四眼复核（二审通过后由堡垒机自动回调上游自定义 MCP 执行）。
 - **工具入参级（Parameter-Level ABAC）边界约束**：支持对任意子工具参数配置正则白名单（`regex_allow`）、枚举值白名单（`enum_allow`）、高危禁用正则（`regex_deny`）与必填检查（如限制新建 AD 用户的 `ou_path` 仅允许匹配指定部门 OU）。
 - **组织架构「部门级批量继承授权」**：支持在 AD / 飞书多级部门树节点上直接分配可用 MCP 工具、设备资产与部门风险等级，旗下所有子孙部门与员工自动递归继承并在个人自助工作台实时生效。
+
+### 16. 飞书企业应用机器人按姓名一对一动态令牌 MFA 全场景升级 (`v1.5.0+`)
+- **彻底移除群 Webhook 广播模式，统一一对一私聊送达**：动态令牌仅通过飞书企业自建应用机器人（`App ID` + `App Secret`，`receive_id_type=open_id`）向目标本人私聊推送，杜绝群聊泄漏风险。
+- **独立飞书姓名映射索引库与智能多维查人（零污染现有 AD 组织树）**：支持一键同步与缓存未命中自动刷新，按 **「姓名/英文名精确匹配 → 智能清洗括号与工号数字后缀 → 企业邮箱/账号前缀兜底与飞书 `batch_get_id` 实时反查」** 定位用户，首次唯一命中自动回写绑定 `feishu_open_id`。
+- **重名安全消歧与三大认证场景全覆盖**：同名员工自动结合企业邮箱、账号前缀与所属部门二次消歧，无法唯一区分时严格阻断绝不盲推；全面覆盖 **智能体 MCP 动态 MFA**（公共 Token 未传入人员时自动引导智能体先询问对话人姓名）、**员工个人自助门户飞书登录** 与 **后台管控台管理员登录二次认证**。
 
 ---
 

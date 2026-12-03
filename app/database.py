@@ -495,6 +495,38 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 UNIQUE(server_id, orig_name)
             );
+
+            CREATE TABLE IF NOT EXISTS feishu_bot_contacts (
+                open_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                name_clean TEXT NOT NULL DEFAULT '',
+                en_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                enterprise_email TEXT NOT NULL DEFAULT '',
+                email_prefix TEXT NOT NULL DEFAULT '',
+                mobile TEXT NOT NULL DEFAULT '',
+                department_name TEXT NOT NULL DEFAULT '',
+                department_path TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fs_bot_name ON feishu_bot_contacts(name);
+            CREATE INDEX IF NOT EXISTS idx_fs_bot_name_clean ON feishu_bot_contacts(name_clean);
+            CREATE INDEX IF NOT EXISTS idx_fs_bot_email ON feishu_bot_contacts(email);
+            CREATE INDEX IF NOT EXISTS idx_fs_bot_ent_email ON feishu_bot_contacts(enterprise_email);
+            CREATE INDEX IF NOT EXISTS idx_fs_bot_prefix ON feishu_bot_contacts(email_prefix);
+
+            CREATE TABLE IF NOT EXISTS admin_mfa_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                expires_epoch INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                recipient_desc TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -537,9 +569,16 @@ def init_db() -> None:
         for col_name, col_def in [
             ("totp_secret_enc", "TEXT NOT NULL DEFAULT ''"),
             ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("mfa_mode", "TEXT NOT NULL DEFAULT 'none'"),
+            ("feishu_target_name", "TEXT NOT NULL DEFAULT ''"),
+            ("feishu_open_id", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in user_cols:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+        mfa_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mfa_challenges)").fetchall()}
+        if "matched_username" not in mfa_cols:
+            conn.execute("ALTER TABLE mfa_challenges ADD COLUMN matched_username TEXT NOT NULL DEFAULT ''")
 
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mcp_sessions)").fetchall()}
         for col_name, col_def in [

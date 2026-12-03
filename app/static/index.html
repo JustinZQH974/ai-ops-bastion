@@ -58,8 +58,8 @@
             </select>
           </div>
           <div class="form-group">
-            <label for="portal-login-user">AD 域账号 / 企业邮箱</label>
-            <input type="text" id="portal-login-user" placeholder="如 wangwei 或 wangwei@company.com" required autocomplete="username" />
+            <label for="portal-login-user" id="portal-login-user-label">员工姓名 / AD 域账号 / 企业邮箱</label>
+            <input type="text" id="portal-login-user" placeholder="如 张三、san.zhang 或 san.zhang@company.com" required autocomplete="username" />
           </div>
           <div id="portal-pass-group" class="form-group">
             <label for="portal-login-pass">AD 域密码（与企业域控实时校验）</label>
@@ -96,12 +96,15 @@
         </form>
 
         <form id="totp-login-form" class="hidden">
-          <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--primary);">
-            第一阶段密码核验已通过。请输入您身份验证器 App（Google / Microsoft / 飞书验证器）上的 <strong>6 位动态口令</strong>：
+          <div id="console-mfa-hint-box" class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--primary);">
+            第一阶段密码核验已通过。请输入您收到的 <strong>6 位动态安全令牌</strong>：
           </div>
           <div class="form-group">
-            <label for="login-totp-code">6 位 TOTP 双因子动态口令</label>
-            <input type="text" id="login-totp-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
+            <label for="login-totp-code" id="console-mfa-label">6 位双因子动态令牌</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="login-totp-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" class="mono" style="flex:1;font-size:18px;letter-spacing:4px;text-align:center;" />
+              <button type="button" id="console-mfa-resend-btn" class="btn btn-secondary hidden" onclick="resendConsoleFeishuMfa()" style="white-space:nowrap;">重发飞书令牌</button>
+            </div>
           </div>
           <div id="totp-login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
           <div style="display:flex;gap:8px;">
@@ -111,7 +114,7 @@
         </form>
 
         <div class="login-arch-note">
-          等保 2.0 架构说明：平台管控台采用「自建 RBAC 角色 + TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份专用于「人员与资产/MCP 授权匹配」及员工自助门户。
+          等保 2.0 架构说明：平台管控台采用「自建 RBAC 角色 + 飞书机器人一对一动态令牌 / TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份支持按员工姓名自动匹配推送动态令牌。
         </div>
       </div>
     </div>
@@ -127,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.4.0</span>
+            <span id="sidebar-version" class="version-pill">v1.5.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -1411,14 +1414,26 @@
 
             <div class="panel-box">
               <div class="panel-title">
-                <span>智能体调用 MCP 飞书动态码 MFA 二次认证通道（默认关闭，管理员可随时开关）</span>
+                <span>飞书企业自建应用机器人一对一动态令牌 MFA（按用户姓名智能查找并私聊推送）</span>
                 <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--primary);font-weight:700;">
-                  <input type="checkbox" id="mfa-enabled" /> 启用 MCP 飞书动态 MFA 二次认证
+                  <input type="checkbox" id="mfa-enabled" /> 启用智能体 MCP 飞书动态 MFA 二次认证
                 </label>
               </div>
+
+              <div id="mfa-index-stats-bar" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:11px 14px;margin-bottom:14px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-sm);">
+                <div style="font-size:12.5px;line-height:1.6;">
+                  <strong>飞书人员姓名映射索引库（独立存储，不污染 AD 组织架构）：</strong>
+                  <span id="mfa-idx-summary" style="color:var(--text-muted);">加载中...</span>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="syncFeishuMfaContactsNow()">同步飞书姓名索引库</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="batchMatchAdFeishuUsers()">一键预匹配 AD 员工飞书 OpenID</button>
+                </div>
+              </div>
+
               <div class="form-row">
                 <div class="form-group">
-                  <label>MFA 拦截触发范围</label>
+                  <label>MCP 调用 MFA 拦截触发范围</label>
                   <select id="mfa-scope">
                     <option value="all_tools">全部 MCP 工具调用前触发（验证通过后解锁当前会话）</option>
                     <option value="l2_l3_only">仅 L2 探测与 L3 变更类工具调用时触发</option>
@@ -1429,64 +1444,54 @@
                   <input type="number" id="mfa-ttl" value="30" min="0" max="1440" />
                 </div>
               </div>
+
               <div class="form-row">
                 <div class="form-group">
-                  <label>飞书机器人验证码推送方式</label>
-                  <select id="mfa-bot-mode" onchange="onMfaBotModeChange()">
-                    <option value="webhook">飞书群自定义机器人 Webhook（推荐，开箱即用）</option>
-                    <option value="app_bot">飞书企业自建应用机器人私聊推送（自动按匹配人员的飞书 OpenID / 邮箱推送）</option>
-                  </select>
+                  <label>飞书自建应用机器人 App ID（若上方飞书卡片已填可留空自动复用） <span id="mfa-appid-hint" style="color:var(--emerald);"></span></label>
+                  <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
                 </div>
                 <div class="form-group">
-                  <label>6 位动态验证码有效时间（秒）</label>
+                  <label>飞书自建应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="mfa-appsecret" placeholder="留空保持已加密密钥不变（或自动复用上方飞书应用密钥）" />
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label>飞书开放平台接口地址</label>
+                  <input type="text" id="mfa-baseurl" value="https://open.feishu.cn" placeholder="https://open.feishu.cn" />
+                </div>
+                <div class="form-group">
+                  <label>6 位动态令牌有效时间（秒）</label>
                   <input type="number" id="mfa-exp" value="300" min="60" max="1800" />
                 </div>
               </div>
 
-              <div id="mfa-webhook-fields" class="form-row">
+              <div class="form-row">
                 <div class="form-group">
-                  <label>飞书自定义机器人 Webhook URL <span id="mfa-wh-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="mfa-webhook-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx（留空保持已加密地址不变）" />
+                  <label>公共 Token 兜底负责人姓名（可选；留空则未传入人员时引导智能体先询问对话用户姓名）</label>
+                  <input type="text" id="mfa-default-rec" placeholder="建议留空（按实际对话用户姓名发码），或填负责人姓名如 张三" />
                 </div>
                 <div class="form-group">
-                  <label>Webhook 签名校验密钥 Sign Secret（可选） <span id="mfa-sign-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="mfa-webhook-secret" placeholder="若机器人开启了签名校验请填写（留空保持不变）" />
+                  <label>测试查人并推送动态码（输入员工真实姓名 / 英文名 / 邮箱验证一对一私聊送达）</label>
+                  <div style="display:flex;gap:8px;">
+                    <input type="text" id="mfa-test-recipient" placeholder="输入员工姓名，如 张三" style="flex:1;" />
+                    <button type="button" class="btn btn-secondary" onclick="testMfaBotPush()" style="white-space:nowrap;">按姓名查找并推送测试码</button>
+                  </div>
                 </div>
               </div>
 
-              <div id="mfa-appbot-fields" class="hidden">
-                <div class="form-row">
-                  <div class="form-group">
-                    <label>飞书应用机器人 App ID（留空可自动复用上方飞书通讯录应用的 App ID）</label>
-                    <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
-                  </div>
-                  <div class="form-group">
-                    <label>飞书应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
-                    <input type="password" id="mfa-appsecret" placeholder="留空保持不变或复用飞书通讯录应用密钥" />
-                  </div>
-                </div>
-                <div class="form-row">
-                  <div class="form-group">
-                    <label>默认接收人 ID 类型</label>
-                    <select id="mfa-rec-type">
-                      <option value="email">email（企业邮箱）</option>
-                      <option value="open_id">open_id</option>
-                      <option value="user_id">user_id</option>
-                      <option value="chat_id">chat_id（群聊 ID）</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label>兜底验证码接收人（当未匹配具体飞书员工时使用）</label>
-                    <input type="text" id="mfa-default-rec" placeholder="如 ops_owner@example.com" />
-                  </div>
-                </div>
+              <div class="login-arch-note" style="margin-top:4px;margin-bottom:12px;">
+                <strong>飞书开放平台自建应用配置清单：</strong>
+                ① 在「应用能力」中添加<strong>机器人</strong>能力；
+                ② 在「权限管理」中开通 <code>im:message:send_as_bot</code>（以应用身份发消息）、<code>contact:contact.base:readonly</code>（读取通讯录姓名与部门用于按名查人）、<code>contact:user.id:readonly</code>（通过邮箱辅助消歧）；
+                ③ 发布应用版本并确保目标员工在应用可用范围内。系统将自动执行<strong>「姓名精确匹配 → 清洗括号/数字后缀匹配 → 企业邮箱/账号前缀重名消歧 → 自动绑定 OpenID」</strong>，重名无法区分时安全阻断绝不盲推。
               </div>
 
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;">
                 <button class="btn btn-danger btn-sm" onclick="revokeAllMfaSessions()">清空所有已认证 MFA 会话</button>
                 <div style="display:flex;gap:10px;">
-                  <button class="btn btn-secondary" onclick="testMfaBotPush()">发送测试验证码到飞书</button>
-                  <button class="btn btn-primary" onclick="saveMfaSettingsForm()">保存 MCP MFA 配置</button>
+                  <button class="btn btn-primary" onclick="saveMfaSettingsForm()">保存飞书应用机器人 MFA 配置</button>
                 </div>
               </div>
             </div>
