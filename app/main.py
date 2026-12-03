@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -321,6 +321,14 @@ class AssetUpdateRequest(BaseModel):
     description: Optional[str] = None
     is_honeypot: Optional[bool] = None
     enabled: Optional[bool] = None
+
+
+class AssetBatchImportRequest(BaseModel):
+    content: str = ""
+    items: Optional[List[Dict[str, Any]]] = None
+    format: str = Field(default="auto", pattern="^(auto|csv|json)$")
+    conflict_mode: str = Field(default="skip", pattern="^(skip|update|error)$")
+    dry_run: bool = False
 
 
 class AgentCreateRequest(BaseModel):
@@ -2005,6 +2013,373 @@ def create_asset(req: AssetCreateRequest, actor: Dict[str, Any] = Depends(requir
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
         conn.close()
+
+
+_ASSET_DEFAULT_PORTS = {
+    "ssh": 22,
+    "winrm": 5985,
+    "telnet": 23,
+    "api": 443,
+    "sql": 3306,
+}
+_SQL_ENGINE_DEFAULT_PORTS = {
+    "mysql": 3306,
+    "postgresql": 5432,
+    "postgres": 5432,
+    "mssql": 1433,
+    "sqlserver": 1433,
+    "oracle": 1521,
+}
+_PROTO_DEFAULT_CATEGORY = {
+    "ssh": "linux",
+    "winrm": "windows",
+    "sql": "database",
+    "api": "cloud",
+    "telnet": "network",
+}
+
+
+def _parse_bool_cell(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val or "").strip().lower()
+    if s in ("1", "true", "yes", "y", "是", "启用", "on"):
+        return True
+    if s in ("0", "false", "no", "n", "否", "禁用", "off"):
+        return False
+    return default
+
+
+def _parse_import_rows(content: str, items: Optional[List[Dict[str, Any]]], fmt: str) -> List[Dict[str, Any]]:
+    if items is not None:
+        return [dict(x) for x in items if isinstance(x, dict)]
+    raw = (content or "").lstrip("\ufeff").strip()
+    if not raw:
+        raise ValueError("导入内容不能为空，请粘贴 CSV/JSON 数据或上传模板文件")
+
+    detected = fmt.lower().strip()
+    if detected == "auto":
+        detected = "json" if raw.startswith("[") or raw.startswith("{") else "csv"
+
+    if detected == "json":
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"JSON 格式解析失败: {exc}")
+        if isinstance(parsed, dict) and isinstance(parsed.get("assets"), list):
+            parsed = parsed["assets"]
+        if not isinstance(parsed, list):
+            raise ValueError("JSON 批量导入格式应为资产对象数组 [...] 或 {\"assets\": [...]}")
+        return [dict(x) for x in parsed if isinstance(x, dict)]
+
+    # CSV parsing
+    reader = csv.DictReader(io.StringIO(raw))
+    if not reader.fieldnames:
+        raise ValueError("CSV 缺少表头行，请先下载标准导入模板")
+    rows: List[Dict[str, Any]] = []
+    for row in reader:
+        clean_row = {(k or "").strip(): (v or "").strip() for k, v in row.items() if k is not None}
+        if not any(clean_row.values()):
+            continue
+        rows.append(clean_row)
+    if not rows:
+        raise ValueError("CSV 中未包含有效数据行")
+    return rows
+
+
+def _execute_batch_asset_import(
+    *,
+    raw_rows: List[Dict[str, Any]],
+    conflict_mode: str,
+    dry_run: bool,
+    actor: Dict[str, Any],
+) -> Dict[str, Any]:
+    if len(raw_rows) > 1000:
+        raise HTTPException(status_code=400, detail="单次批量导入最多支持 1000 条资产记录")
+
+    created_cnt = 0
+    updated_cnt = 0
+    skipped_cnt = 0
+    failed_cnt = 0
+    errors: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
+    now = utc_now_iso()
+
+    conn = get_conn()
+    try:
+        existing_by_name = {
+            r["name"].lower(): dict(r)
+            for r in conn.execute("SELECT * FROM assets").fetchall()
+        }
+
+        for idx, raw in enumerate(raw_rows, start=1):
+            name = str(raw.get("name") or raw.get("资产名称") or "").strip()
+            host = str(raw.get("host") or raw.get("主机地址") or raw.get("ip") or "").strip()
+            proto = str(raw.get("protocol") or raw.get("协议") or "ssh").strip().lower()
+
+            if not name or not host:
+                failed_cnt += 1
+                errors.append({"row": idx, "name": name or "-", "reason": "缺少必填字段 name(资产名称) 或 host(连接地址)"})
+                continue
+            if proto not in CONNECTORS:
+                failed_cnt += 1
+                errors.append({"row": idx, "name": name, "reason": f"不支持的协议 [{proto}]，仅支持 ssh/winrm/sql/api/telnet"})
+                continue
+
+            db_engine = str(raw.get("db_engine") or "").strip().lower()
+            raw_port = raw.get("port") or raw.get("端口")
+            try:
+                if raw_port not in (None, ""):
+                    port = int(str(raw_port).strip())
+                elif proto == "sql" and db_engine in _SQL_ENGINE_DEFAULT_PORTS:
+                    port = _SQL_ENGINE_DEFAULT_PORTS[db_engine]
+                else:
+                    port = _ASSET_DEFAULT_PORTS.get(proto, 22)
+                if port < 1 or port > 65535:
+                    raise ValueError("port out of range")
+            except Exception:
+                failed_cnt += 1
+                errors.append({"row": idx, "name": name, "reason": f"端口号非法: {raw_port}"})
+                continue
+
+            category = str(raw.get("category") or raw.get("类别") or _PROTO_DEFAULT_CATEGORY.get(proto, "linux")).strip().lower()
+            zone = str(raw.get("zone") or raw.get("安全域") or "default").strip() or "default"
+            tags = str(raw.get("tags") or raw.get("标签") or "").strip()
+            description = str(raw.get("description") or raw.get("描述") or "").strip()
+            is_honeypot = _parse_bool_cell(raw.get("is_honeypot"), False)
+            enabled = _parse_bool_cell(raw.get("enabled"), True)
+
+            # Build credentials dict (support flat CSV columns OR nested JSON `credentials`)
+            creds: Dict[str, Any] = {}
+            if isinstance(raw.get("credentials"), dict):
+                for ck, cv in raw["credentials"].items():
+                    if cv not in (None, ""):
+                        creds[ck] = cv
+            for ck in ("username", "password", "private_key", "enable_password", "auth_type", "token", "api_key", "header_name"):
+                cv = raw.get(ck)
+                if cv not in (None, ""):
+                    creds[ck] = str(cv)
+
+            # Build extra_config dict (support flat CSV columns OR nested JSON `extra_config`)
+            extra_cfg: Dict[str, Any] = {}
+            if isinstance(raw.get("extra_config"), dict):
+                extra_cfg.update(raw["extra_config"])
+            if proto == "sql":
+                if db_engine:
+                    extra_cfg["db_engine"] = "postgresql" if db_engine == "postgres" else ("mssql" if db_engine == "sqlserver" else db_engine)
+                elif "db_engine" not in extra_cfg:
+                    extra_cfg["db_engine"] = "mysql"
+                if raw.get("database"):
+                    extra_cfg["database"] = str(raw["database"]).strip()
+                if raw.get("service_name"):
+                    extra_cfg["service_name"] = str(raw["service_name"]).strip()
+            elif proto == "api":
+                if raw.get("base_url"):
+                    extra_cfg["base_url"] = str(raw["base_url"]).strip()
+                elif "base_url" not in extra_cfg:
+                    scheme = "http" if port in (80, 8080, 8000, 8688) else "https"
+                    extra_cfg["base_url"] = f"{scheme}://{host}:{port}"
+                if raw.get("verify_ssl") not in (None, ""):
+                    extra_cfg["verify_ssl"] = _parse_bool_cell(raw.get("verify_ssl"), False)
+            elif proto in ("ssh", "telnet") and raw.get("device_vendor"):
+                extra_cfg["device_vendor"] = str(raw["device_vendor"]).strip()
+            elif proto == "winrm":
+                extra_cfg.setdefault("use_ssl", port == 5986)
+
+            existing = existing_by_name.get(name.lower())
+            if existing:
+                if conflict_mode == "skip":
+                    skipped_cnt += 1
+                    results.append({"row": idx, "name": name, "protocol": proto, "host": host, "port": port, "action": "skipped"})
+                    continue
+                if conflict_mode == "error":
+                    failed_cnt += 1
+                    errors.append({"row": idx, "name": name, "reason": f"资产名称 [{name}] 已存在"})
+                    continue
+
+                # conflict_mode == "update"
+                merged_creds = decrypt_credentials(existing["encrypted_credentials"])
+                merged_creds.update(creds)
+                if not dry_run:
+                    conn.execute(
+                        """
+                        UPDATE assets SET
+                            category = ?, protocol = ?, host = ?, port = ?, zone = ?,
+                            encrypted_credentials = ?, extra_config = ?, tags = ?, description = ?,
+                            is_honeypot = ?, enabled = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            category,
+                            proto,
+                            host,
+                            port,
+                            zone,
+                            encrypt_credentials(merged_creds),
+                            json.dumps(extra_cfg, ensure_ascii=False),
+                            tags,
+                            description,
+                            1 if is_honeypot else 0,
+                            1 if enabled else 0,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                updated_cnt += 1
+                results.append({"row": idx, "name": name, "protocol": proto, "host": host, "port": port, "action": "updated"})
+                continue
+
+            # Insert new asset
+            if not dry_run:
+                cur = conn.execute(
+                    """
+                    INSERT INTO assets (
+                        name, category, protocol, host, port, zone,
+                        encrypted_credentials, extra_config, tags, description,
+                        is_honeypot, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        name,
+                        category,
+                        proto,
+                        host,
+                        port,
+                        zone,
+                        encrypt_credentials(creds),
+                        json.dumps(extra_cfg, ensure_ascii=False),
+                        tags,
+                        description,
+                        1 if is_honeypot else 0,
+                        1 if enabled else 0,
+                        now,
+                        now,
+                    ),
+                )
+                existing_by_name[name.lower()] = {"id": cur.lastrowid, "name": name, "encrypted_credentials": ""}
+            else:
+                existing_by_name[name.lower()] = {"id": 0, "name": name, "encrypted_credentials": ""}
+            created_cnt += 1
+            results.append({"row": idx, "name": name, "protocol": proto, "host": host, "port": port, "action": "created"})
+
+        if not dry_run:
+            conn.commit()
+    finally:
+        conn.close()
+
+    if not dry_run:
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="asset_batch_import",
+            action_summary=(
+                f"批量导入纳管资产 (模式={conflict_mode})：新增 {created_cnt} 台，更新 {updated_cnt} 台，"
+                f"跳过 {skipped_cnt} 台，失败 {failed_cnt} 条"
+            ),
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+
+    return {
+        "dry_run": dry_run,
+        "total_rows": len(raw_rows),
+        "created_count": created_cnt,
+        "updated_count": updated_cnt,
+        "skipped_count": skipped_cnt,
+        "failed_count": failed_cnt,
+        "errors": errors,
+        "results": results[:100],
+    }
+
+
+@app.get("/api/assets/import/template")
+def download_asset_import_template(_user: Dict[str, Any] = Depends(require_perm("assets:view", "assets:write", "iam:manage"))):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "name", "category", "protocol", "host", "port", "zone",
+        "username", "password", "db_engine", "database", "base_url",
+        "device_vendor", "tags", "description", "is_honeypot", "enabled",
+    ])
+    writer.writerow([
+        "prod-web-01", "linux", "ssh", "198.51.100.10", "22", "prod-dmz",
+        "ops_readonly", "ReplaceWithRealPass!", "", "", "", "", "web,nginx", "生产Web服务器示例", "false", "true",
+    ])
+    writer.writerow([
+        "prod-win-ad01", "windows", "winrm", "198.51.100.20", "5985", "corp-ad",
+        "svc_winrm", "ReplaceWithWinPass!", "", "", "", "", "windows,ad", "Windows服务器示例", "false", "true",
+    ])
+    writer.writerow([
+        "prod-pg-order", "database", "sql", "198.51.100.30", "5432", "prod-db",
+        "dba_ro", "ReplaceWithDbPass!", "postgresql", "order_db", "", "", "postgres,core", "PostgreSQL数据库示例", "false", "true",
+    ])
+    writer.writerow([
+        "core-sw-01", "network", "telnet", "198.51.100.40", "23", "net-core",
+        "netops", "ReplaceWithNetPass!", "", "", "", "huawei", "switch,vrp", "华为核心交换机示例", "false", "true",
+    ])
+    writer.writerow([
+        "cloud-waf-api", "security", "api", "waf.example.com", "443", "sec-gw",
+        "", "", "", "", "https://waf.example.com", "", "waf,api", "安全网关API示例(可在JSON中填token)", "false", "true",
+    ])
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="ai_ops_bastion_assets_template.csv"'},
+    )
+
+
+@app.post("/api/assets/import")
+def batch_import_assets(
+    req: AssetBatchImportRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    try:
+        raw_rows = _parse_import_rows(req.content, req.items, req.format)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _execute_batch_asset_import(
+        raw_rows=raw_rows,
+        conflict_mode=req.conflict_mode,
+        dry_run=req.dry_run,
+        actor=actor,
+    )
+
+
+@app.post("/api/assets/import-file")
+async def batch_import_assets_file(
+    file: UploadFile = File(...),
+    conflict_mode: str = Form(default="skip"),
+    dry_run: bool = Form(default=False),
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    if conflict_mode not in ("skip", "update", "error"):
+        raise HTTPException(status_code=400, detail="conflict_mode 仅支持 skip / update / error")
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="导入文件大小不能超过 5MB")
+    text = ""
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except Exception:
+            continue
+    if not text:
+        raise HTTPException(status_code=400, detail="无法识别文件编码，请使用 UTF-8 或 GBK 编码保存 CSV/JSON")
+    fmt = "json" if (file.filename or "").lower().endswith(".json") else "auto"
+    try:
+        raw_rows = _parse_import_rows(text, None, fmt)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _execute_batch_asset_import(
+        raw_rows=raw_rows,
+        conflict_mode=conflict_mode,
+        dry_run=dry_run,
+        actor=actor,
+    )
 
 
 @app.put("/api/assets/{asset_id}")

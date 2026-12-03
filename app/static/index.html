@@ -130,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.5.4</span>
+            <span id="sidebar-version" class="version-pill">v1.6.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -524,7 +524,10 @@
               <h2>多协议基础设施与数据库资产纳管</h2>
               <p>支持 Linux (SSH)、Windows (WinRM)、数据库 (MySQL/PG/SQL Server/Oracle)、网络交换路由 (SSH/Telnet)、云与安全设备 (API)</p>
             </div>
-            <button class="btn btn-primary" onclick="openAssetModal()">+ 纳管新资产</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-batch-import-assets" class="btn btn-secondary" onclick="openBatchImportAssetsModal()">批量导入资产 (CSV/JSON)</button>
+              <button class="btn btn-primary" onclick="openAssetModal()">+ 纳管新资产</button>
+            </div>
           </div>
           <div class="panel-box">
             <div class="table-wrap">

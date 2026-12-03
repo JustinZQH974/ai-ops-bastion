@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.5.4"
+        assert h.json()["version"] == "1.6.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.5.4"
+        assert data["version"] == "v1.6.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.5.4"
-        assert len(about_json["release_notes"]) >= 15
-        assert about_json["release_notes"][0]["version"] == "v1.5.4"
+        assert about_json["tag"] == "v1.6.0"
+        assert len(about_json["release_notes"]) >= 16
+        assert about_json["release_notes"][0]["version"] == "v1.6.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3214,3 +3214,103 @@ def test_v154_feishu_top_level_root_is_highest_readable_dept():
         tree2 = client.get("/api/directory/org-tree?source=feishu", headers=admin_hdr).json()
         assert tree2["trees"][0]["name"] == "基础架构组"
         assert tree2["trees"][0]["member_count"] == 1
+
+
+def test_v160_batch_asset_import_csv_json_file_dry_run_and_conflict_modes():
+    from app.database import get_asset_with_decrypted_creds
+
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        assert 'id="btn-batch-import-assets"' in html_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Download CSV template
+        tpl = client.get("/api/assets/import/template", headers=admin_hdr)
+        assert tpl.status_code == 200
+        assert "name,category,protocol,host,port,zone" in tpl.text
+
+        # 2. Dry-Run preview via CSV paste (1 valid SSH, 1 valid SQL with auto-port 5432, 1 invalid protocol row)
+        csv_payload = "\n".join([
+            "name,category,protocol,host,port,zone,username,password,db_engine,database",
+            "batch-ssh-01,linux,ssh,198.51.100.61,22,dmz,ops_batch,BatchSecret01!,,",
+            "batch-pg-01,database,sql,198.51.100.62,,db-zone,dba_ro,BatchDb02!,postgresql,analytics",
+            "batch-bad-01,linux,rdp,198.51.100.63,3389,dmz,u,p,,",
+        ])
+        dry = client.post(
+            "/api/assets/import",
+            headers=admin_hdr,
+            json={"content": csv_payload, "format": "csv", "conflict_mode": "skip", "dry_run": True},
+        )
+        assert dry.status_code == 200
+        dry_j = dry.json()
+        assert dry_j["dry_run"] is True
+        assert dry_j["created_count"] == 2
+        assert dry_j["failed_count"] == 1
+        # Dry-run MUST NOT persist to DB!
+        assert all(a["name"] != "batch-ssh-01" for a in client.get("/api/assets", headers=admin_hdr).json())
+
+        # 3. Actual CSV import (persists 2 valid assets, encrypts credentials, auto-sets SQL port 5432)
+        imp = client.post(
+            "/api/assets/import",
+            headers=admin_hdr,
+            json={"content": csv_payload, "format": "csv", "conflict_mode": "skip", "dry_run": False},
+        )
+        assert imp.status_code == 200
+        assert imp.json()["created_count"] == 2
+        assert imp.json()["failed_count"] == 1
+
+        assets_after = {a["name"]: a for a in client.get("/api/assets", headers=admin_hdr).json()}
+        assert "batch-ssh-01" in assets_after
+        assert "batch-pg-01" in assets_after
+        assert assets_after["batch-pg-01"]["port"] == 5432
+        assert assets_after["batch-pg-01"]["extra_config"]["db_engine"] == "postgresql"
+        assert "BatchSecret01!" not in json.dumps(assets_after["batch-ssh-01"])
+
+        _, dec_creds = get_asset_with_decrypted_creds(assets_after["batch-ssh-01"]["id"])
+        assert dec_creds["password"] == "BatchSecret01!"
+
+        # 4. Conflict mode = `skip` vs `update` via JSON import
+        skip_res = client.post(
+            "/api/assets/import",
+            headers=admin_hdr,
+            json={
+                "items": [{"name": "batch-ssh-01", "protocol": "ssh", "host": "198.51.100.99", "port": 2222}],
+                "conflict_mode": "skip",
+            },
+        ).json()
+        assert skip_res["skipped_count"] == 1
+        assert skip_res["updated_count"] == 0
+
+        upd_res = client.post(
+            "/api/assets/import",
+            headers=admin_hdr,
+            json={
+                "items": [{"name": "batch-ssh-01", "protocol": "ssh", "host": "198.51.100.99", "port": 2222, "zone": "prod-updated"}],
+                "conflict_mode": "update",
+            },
+        ).json()
+        assert upd_res["updated_count"] == 1
+        refreshed = {a["name"]: a for a in client.get("/api/assets", headers=admin_hdr).json()}["batch-ssh-01"]
+        assert refreshed["host"] == "198.51.100.99"
+        assert refreshed["port"] == 2222
+        # Existing encrypted password preserved when update didn't pass a new password!
+        _, dec_after_upd = get_asset_with_decrypted_creds(refreshed["id"])
+        assert dec_after_upd["password"] == "BatchSecret01!"
+
+        # 5. Multipart GBK CSV file upload (`/api/assets/import-file`)
+        gbk_csv = "name,category,protocol,host,port,zone,username,password,description\nbatch-gbk-01,network,telnet,198.51.100.70,23,net,netops,NetPass!,核心交换机GBK编码测试\n".encode("gbk")
+        f_res = client.post(
+            "/api/assets/import-file",
+            headers=admin_hdr,
+            files={"file": ("assets_gbk.csv", gbk_csv, "text/csv")},
+            data={"conflict_mode": "skip", "dry_run": "false"},
+        )
+        assert f_res.status_code == 200
+        assert f_res.json()["created_count"] == 1
+
+        # 6. Verify MLPS 2.0 audit hash chain intact
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0

@@ -1057,6 +1057,151 @@ window.submitAsset = async function (editId = null) {
   }
 };
 
+window.downloadAssetImportTemplate = async function () {
+  try {
+    const resp = await fetch("/api/assets/import/template", {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!resp.ok) throw new Error("下载导入模板失败");
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ai_ops_bastion_assets_template.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("CSV 资产批量导入模板已下载");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.fillBatchAssetDemoCsv = function () {
+  const ta = document.getElementById("bi-content");
+  if (!ta) return;
+  ta.value = [
+    "name,category,protocol,host,port,zone,username,password,db_engine,database,device_vendor,tags,description",
+    "demo-web-01,linux,ssh,198.51.100.11,22,prod-dmz,ops_ro,DemoPass123!,,,\"\",\"web,nginx\",批量导入Linux示例",
+    "demo-win-01,windows,winrm,198.51.100.21,5985,corp-ad,svc_winrm,WinPass123!,,,\"\",\"windows\",批量导入Windows示例",
+    "demo-pg-01,database,sql,198.51.100.31,5432,prod-db,dba_ro,DbPass123!,postgresql,orders,,\"postgres\",批量导入PG示例",
+  ].join("\n");
+};
+
+window.openBatchImportAssetsModal = function () {
+  openModal(
+    "批量导入纳管基础设施资产（CSV / Excel / JSON）",
+    `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+      <div style="font-size:12.5px;color:var(--text-muted);">
+        支持上传 Excel 导出的 <code>.csv</code>（自动兼容 UTF-8 / GBK）或 <code>.json</code> 文件，也支持直接粘贴表格数据。所有凭据入库前自动 Fernet 加密。
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="downloadAssetImportTemplate()">下载标准 CSV 模板</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="fillBatchAssetDemoCsv()">填充示例数据</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
+        <label>选择本地 CSV / JSON 文件（可选，优先于下方文本框）</label>
+        <input type="file" id="bi-file" accept=".csv,.json,.txt" />
+      </div>
+      <div class="form-group">
+        <label>同名资产冲突处理策略</label>
+        <select id="bi-conflict">
+          <option value="skip">跳过已存在的同名资产（推荐默认）</option>
+          <option value="update">覆盖更新已有资产配置与非空凭据</option>
+          <option value="error">同名视为错误并阻断该行</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>或直接粘贴 CSV / JSON 批量数据（支持表头：<code>name,category,protocol,host,port,zone,username,password,db_engine,database,base_url,device_vendor,tags,description</code>）</label>
+      <textarea id="bi-content" rows="7" class="mono" style="font-size:12px;" placeholder="name,category,protocol,host,port,zone,username,password&#10;prod-linux-01,linux,ssh,198.51.100.10,22,prod,ops_ro,YourPass123!"></textarea>
+    </div>
+
+    <div id="bi-result-box" class="hidden" style="margin-bottom:12px;"></div>
+
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary" onclick="closeModal()">关闭</button>
+      <button type="button" class="btn btn-secondary" onclick="submitBatchImportAssets(true)">校验预览 (Dry-Run)</button>
+      <button type="button" class="btn btn-primary" onclick="submitBatchImportAssets(false)">确认批量导入</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitBatchImportAssets = async function (dryRun = false) {
+  const fileEl = document.getElementById("bi-file");
+  const file = fileEl?.files?.[0] || null;
+  const conflictMode = document.getElementById("bi-conflict")?.value || "skip";
+  const content = document.getElementById("bi-content")?.value || "";
+  const resBox = document.getElementById("bi-result-box");
+
+  try {
+    let res;
+    if (file) {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("conflict_mode", conflictMode);
+      fd.append("dry_run", dryRun ? "true" : "false");
+      const resp = await fetch("/api/assets/import-file", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${authToken}` },
+        body: fd,
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "文件导入失败");
+      res = data;
+    } else {
+      res = await apiFetch("/api/assets/import", {
+        method: "POST",
+        body: JSON.stringify({
+          content,
+          format: "auto",
+          conflict_mode: conflictMode,
+          dry_run: dryRun,
+        }),
+      });
+    }
+
+    const errHtml = (res.errors || []).length
+      ? `<div style="margin-top:8px;color:var(--danger);font-size:12px;">
+          <strong>异常行明细：</strong>
+          <ul style="margin:4px 0 0 18px;">${res.errors.map((e) => `<li>第 ${e.row} 行 [${escapeHtml(e.name)}]: ${escapeHtml(e.reason)}</li>`).join("")}</ul>
+        </div>`
+      : "";
+
+    if (resBox) {
+      resBox.innerHTML = `
+        <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-elevated);font-size:13px;">
+          <div><strong>${res.dry_run ? "校验预览结果（未写入数据库）" : "批量导入完成"}</strong>：
+            共解析 <strong>${res.total_rows}</strong> 条 ·
+            新增 <strong style="color:var(--emerald);">${res.created_count}</strong> ·
+            更新 <strong style="color:var(--primary);">${res.updated_count}</strong> ·
+            跳过 <strong>${res.skipped_count}</strong> ·
+            失败 <strong style="color:var(--danger);">${res.failed_count}</strong>
+          </div>
+          ${errHtml}
+        </div>`;
+      resBox.classList.remove("hidden");
+    }
+
+    if (!dryRun) {
+      showToast(`批量导入完成：新增 ${res.created_count} 台，更新 ${res.updated_count} 台，跳过 ${res.skipped_count} 台`);
+      loadAssets();
+    } else {
+      showToast("校验预览完成，请核对下方统计结果");
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
 window.testAsset = async function (id) {
   showToast("正在发起连通性探测...");
   try {

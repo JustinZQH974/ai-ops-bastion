@@ -5,11 +5,22 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.6.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、批量资产导入、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.6.0",
+        "date": "2026-12-03",
+        "type": "Asset Management Upgrade",
+        "title": "新增多协议基础设施资产批量导入功能（支持 CSV 模板下载、Excel GBK/UTF-8 文件上传、JSON 导入与 Dry-Run 校验预览）",
+        "highlights": [
+            "新增标准 CSV 导入模板下载（`GET /api/assets/import/template`），覆盖 SSH、WinRM、SQL（MySQL/PG/MSSQL/Oracle）、REST API 与 Telnet 五大协议示例。",
+            "支持在线粘贴 CSV/JSON 或直接上传本地 `.csv` / `.json` 文件（自动兼容 Windows Excel 的 GBK/GB18030 与 UTF-8 BOM 编码），单次最多批量纳管 1,000 台资产。",
+            "支持「校验预览 (Dry-Run)」、同名冲突策略（跳过 / 覆盖更新 / 报错）以及按协议自动补全默认端口，所有批量导入的凭据均经 Fernet 加密落盘并写入等保 2.0 哈希链审计日志。",
+        ],
+    },
     {
         "version": "v1.5.4",
         "date": "2026-12-03",
