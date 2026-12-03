@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户查阅个人业务系统并自助签发子集化 MCP 接入令牌的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.0.1",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "修复浏览器刷新页面时总是回退到 Dashboard 首页的 Bug",
+        "highlights": [
+            "持久化记录管理控制台当前一级菜单（`bastion_console_tab`）、资产中心四大分类页签（`bastion_asset_group`）、系统配置子页签（`bastion_settings_subtab`）及个人门户页签（`bastion_portal_tab`）。",
+            "页面刷新或重新进入时自动校验权限与 DOM 节点有效性并无缝恢复到刷新前所在的页面与子页签，不再强制回退至 Dashboard。",
+        ],
+    },
     {
         "version": "v2.0.0",
         "date": "2026-12-03",

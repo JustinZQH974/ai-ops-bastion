@@ -239,6 +239,11 @@ window.switchTabProgrammatically = function (tab) {
     switchAssetGroupTab("mcp");
     return;
   }
+  const targetSec = document.getElementById(`tab-${tab}`);
+  if (!targetSec) {
+    tab = "dashboard";
+  }
+  localStorage.setItem("bastion_console_tab", tab);
   if (tab === "dashboard") loadDashboard();
   if (tab === "overview") loadOverview();
   if (tab === "assets") loadAssetCenter();
@@ -296,7 +301,18 @@ async function enterApp() {
   }
   document.getElementById("nav-iam-item").classList.toggle("hidden", !userHasPerm("iam:manage"));
 
-  await loadDashboard();
+  let savedTab = localStorage.getItem("bastion_console_tab") || "dashboard";
+  if (savedTab === "iam" && !userHasPerm("iam:manage")) {
+    savedTab = "dashboard";
+  }
+  if (!document.getElementById(`tab-${savedTab}`)) {
+    savedTab = "dashboard";
+  }
+  if (savedTab !== "dashboard") {
+    switchTabProgrammatically(savedTab);
+  } else {
+    await loadDashboard();
+  }
   toggleDashboardAutoRefresh();
 }
 
@@ -692,11 +708,14 @@ async function runPolicySim() {
 /* -------------------- Multi-Protocol & SQL Assets (Create + Full Edit) -------------------- */
 let editingAssetSnapshot = null;
 
-let activeAssetGroup = "device";
+let activeAssetGroup = ["device", "database", "system", "mcp"].includes(localStorage.getItem("bastion_asset_group"))
+  ? localStorage.getItem("bastion_asset_group")
+  : "device";
 let cachedAssetCatalog = null;
 
 window.switchAssetGroupTab = function (grp) {
   activeAssetGroup = ["device", "database", "system", "mcp"].includes(grp) ? grp : "device";
+  localStorage.setItem("bastion_asset_group", activeAssetGroup);
   document.querySelectorAll(".asset-group-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.agroup === activeAssetGroup);
   });
@@ -4313,10 +4332,13 @@ window.inspectSnapshotDiff = function (id) {
 };
 
 /* -------------------- Unified System Configuration Center (系统配置中心) -------------------- */
-let currentSettingsSubtab = "general";
+let currentSettingsSubtab = ["general", "identity", "theme", "about"].includes(localStorage.getItem("bastion_settings_subtab"))
+  ? localStorage.getItem("bastion_settings_subtab")
+  : "general";
 
 window.openSettingsSubtab = function (subtab) {
   currentSettingsSubtab = subtab || "general";
+  localStorage.setItem("bastion_settings_subtab", currentSettingsSubtab);
   if (document.getElementById("tab-settings")?.classList.contains("hidden")) {
     switchTabProgrammatically("settings");
   }
@@ -4625,12 +4647,14 @@ window.logoutPortal = function (notifyServer = false) {
 };
 
 window.switchPortalTab = function (ptab) {
+  const validPtab = ["systems", "tokens", "caps", "logs"].includes(ptab) ? ptab : "systems";
+  localStorage.setItem("bastion_portal_tab", validPtab);
   document.querySelectorAll(".portal-subtab-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.ptab === ptab);
+    b.classList.toggle("active", b.dataset.ptab === validPtab);
   });
   document.querySelectorAll(".portal-pane").forEach((p) => p.classList.add("hidden"));
-  document.getElementById(`pt-pane-${ptab}`)?.classList.remove("hidden");
-  if (ptab === "logs") {
+  document.getElementById(`pt-pane-${validPtab}`)?.classList.remove("hidden");
+  if (validPtab === "logs") {
     loadPortalMyLogs();
   }
 };
@@ -4645,6 +4669,10 @@ async function enterPortal() {
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("portal-view").classList.remove("hidden");
   await loadPortalDashboard();
+  const savedPortalTab = localStorage.getItem("bastion_portal_tab") || "systems";
+  if (savedPortalTab && savedPortalTab !== "systems") {
+    switchPortalTab(savedPortalTab);
+  }
 }
 
 window.loadPortalDashboard = async function () {

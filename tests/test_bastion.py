@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.0.0"
+        assert h.json()["version"] == "2.0.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -989,7 +989,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.0.0"
+        assert data["version"] == "v2.0.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1567,9 +1567,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.0.0"
-        assert len(about_json["release_notes"]) >= 19
-        assert about_json["release_notes"][0]["version"] == "v2.0.0"
+        assert about_json["tag"] == "v2.0.1"
+        assert len(about_json["release_notes"]) >= 20
+        assert about_json["release_notes"][0]["version"] == "v2.0.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3554,11 +3554,14 @@ def test_v200_unified_asset_center_business_systems_admin_no_mint_and_portal_sub
 
     with TestClient(app) as client:
         html_doc = client.get("/").text
+        js_doc = client.get("/static/app.js").text
         assert 'id="pt-systems-grid"' in html_doc
         assert 'id="pt-mcp-servers-grid"' in html_doc
         assert 'data-agroup="system"' in html_doc
         assert 'data-agroup="mcp"' in html_doc
         assert "+ 签发智能体授权" not in html_doc
+        for persist_key in ("bastion_console_tab", "bastion_asset_group", "bastion_settings_subtab", "bastion_portal_tab"):
+            assert persist_key in js_doc
 
         admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
         admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
