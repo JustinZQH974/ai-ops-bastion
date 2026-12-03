@@ -598,6 +598,14 @@ def _collect_ad_dn_hierarchy_in_memory(
     rdns = re.findall(r"(OU|CN|DC)\s*=\s*([^,]+)", dn or "", re.I)
     ous_top_down = [val.strip() for kind, val in reversed(rdns) if kind.upper() == "OU" and val.strip()]
 
+    # Strip ancestor OUs strictly above the configured BaseDN so the org tree starts cleanly at BaseDN
+    base_rdns = re.findall(r"(OU|CN|DC)\s*=\s*([^,]+)", base_dn or "", re.I)
+    base_ous = [val.strip() for kind, val in reversed(base_rdns) if kind.upper() == "OU" and val.strip()]
+    if len(base_ous) >= 2:
+        above_prefix = [x.lower() for x in base_ous[:-1]]
+        if len(ous_top_down) >= len(above_prefix) and [x.lower() for x in ous_top_down[: len(above_prefix)]] == above_prefix:
+            ous_top_down = ous_top_down[len(above_prefix) :]
+
     parent_k = root_key
     path_labels = [root_name]
     ou_acc: List[str] = []
@@ -855,6 +863,17 @@ def sync_ad_directory_users() -> Dict[str, Any]:
                 """,
                 to_insert,
             )
+
+        # Purge stale/out-of-scope AD users no longer present under the configured BaseDN / sync_filter
+        stale_user_ids = [
+            ex["id"] for ukey, ex in existing_map.items() if ukey not in parsed_users
+        ]
+        removed_cnt = len(stale_user_ids)
+        for idx in range(0, len(stale_user_ids), 400):
+            chunk = stale_user_ids[idx : idx + 400]
+            ph = ",".join("?" for _ in chunk)
+            db_conn.execute(f"DELETE FROM directory_users WHERE id IN ({ph})", chunk)
+
         db_conn.commit()
     finally:
         db_conn.close()
@@ -865,6 +884,7 @@ def sync_ad_directory_users() -> Dict[str, Any]:
         "synced_total": created_cnt + updated_cnt,
         "created": created_cnt,
         "updated": updated_cnt,
+        "removed": removed_cnt,
         "departments_synced": len(seen_ad_keys),
         "ldap_pages_fetched": user_pages + ou_pages,
     }
@@ -1119,10 +1139,30 @@ def sync_feishu_directory_users() -> Dict[str, Any]:
                 page_token = data.get("page_token") or ""
 
         _purge_stale_departments("feishu", seen_fs_keys)
+        removed_cnt = 0
+        if seen_users:
+            c_fs = get_conn()
+            try:
+                existing_fs = c_fs.execute(
+                    "SELECT id, username FROM directory_users WHERE identity_source = 'feishu'"
+                ).fetchall()
+                seen_lower = {u.lower() for u in seen_users}
+                stale_fs_ids = [r["id"] for r in existing_fs if r["username"].lower() not in seen_lower]
+                removed_cnt = len(stale_fs_ids)
+                for idx in range(0, len(stale_fs_ids), 400):
+                    chunk = stale_fs_ids[idx : idx + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    c_fs.execute(f"DELETE FROM directory_users WHERE id IN ({ph})", chunk)
+                if stale_fs_ids:
+                    c_fs.commit()
+            finally:
+                c_fs.close()
+
         return {
             "synced_total": created_cnt + updated_cnt,
             "created": created_cnt,
             "updated": updated_cnt,
+            "removed": removed_cnt,
             "departments_synced": len(seen_fs_keys),
         }
 

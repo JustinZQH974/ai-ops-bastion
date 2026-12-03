@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.5.0"
+        assert h.json()["version"] == "1.5.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.5.0"
+        assert data["version"] == "v1.5.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.5.0"
-        assert len(about_json["release_notes"]) >= 11
-        assert about_json["release_notes"][0]["version"] == "v1.5.0"
+        assert about_json["tag"] == "v1.5.1"
+        assert len(about_json["release_notes"]) >= 12
+        assert about_json["release_notes"][0]["version"] == "v1.5.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -2903,3 +2903,105 @@ def test_v150_feishu_app_bot_name_resolution_disambiguation_and_unified_mfa():
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0
+
+
+def test_v151_ad_base_dn_narrowing_purges_out_of_scope_users_and_ancestor_ous():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Initial broad BaseDN sync (`DC=example,DC=com`) containing both `Finance` (unauthorized) and `ITDept` (authorized)
+        client.put(
+            "/api/iam/providers/ad",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "server_url": "ldap://ad.example.com:389",
+                    "auth_mode": "search_bind",
+                    "base_dn": "DC=example,DC=com",
+                    "bind_dn": "CN=svc_bastion,DC=example,DC=com",
+                    "sync_filter": "(&(objectClass=person)(objectClass=user))",
+                },
+                "secrets": {"bind_password": "MockBindPassword"},
+            },
+        )
+
+        def _mk_entry(sam, disp, dn, dept):
+            e = MagicMock()
+            e.entry_dn = dn
+            e.sAMAccountName = sam
+            e.userPrincipalName = f"{sam}@example.com"
+            e.displayName = disp
+            e.mail = f"{sam}@example.com"
+            e.department = dept
+            return e
+
+        e_fin = _mk_entry("fin_alice", "财务Alice", "CN=Alice,OU=Finance,OU=GroupHQ,DC=example,DC=com", "Finance")
+        e_it = _mk_entry("it_bob", "运维Bob", "CN=Bob,OU=OpsTeam,OU=ITDept,OU=GroupHQ,DC=example,DC=com", "OpsTeam")
+
+        mock_conn = MagicMock()
+
+        def _search_side_effect(*args, **kwargs):
+            sb = kwargs.get("search_base", "")
+            flt = kwargs.get("search_filter", "")
+            if "organizationalUnit" in flt:
+                mock_conn.entries = []
+            elif "OU=ITDept" in sb:
+                mock_conn.entries = [e_it]
+            else:
+                mock_conn.entries = [e_fin, e_it]
+            mock_conn.result = {"controls": {"1.2.840.113556.1.4.319": {"value": {"cookie": b""}}}}
+            return True
+
+        mock_conn.search.side_effect = _search_side_effect
+
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", return_value=mock_conn
+        ):
+            r_broad = client.post("/api/directory/sync/ad", headers=admin_hdr)
+            assert r_broad.status_code == 200
+            assert r_broad.json()["synced_total"] == 2
+
+        broad_users = {
+            u["username"]
+            for u in client.get("/api/directory/users?source=ad&page=1&page_size=50", headers=admin_hdr).json()["items"]
+        }
+        assert {"fin_alice", "it_bob"}.issubset(broad_users)
+
+        # 2. Narrow BaseDN to `OU=ITDept,OU=GroupHQ,DC=example,DC=com` and re-sync!
+        client.put(
+            "/api/iam/providers/ad",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {
+                    "server_url": "ldap://ad.example.com:389",
+                    "auth_mode": "search_bind",
+                    "base_dn": "OU=ITDept,OU=GroupHQ,DC=example,DC=com",
+                    "bind_dn": "CN=svc_bastion,DC=example,DC=com",
+                },
+                "secrets": {},
+            },
+        )
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", return_value=mock_conn
+        ):
+            r_narrow = client.post("/api/directory/sync/ad", headers=admin_hdr)
+            assert r_narrow.status_code == 200
+            narrow_data = r_narrow.json()
+            assert narrow_data["synced_total"] == 1
+            assert narrow_data["removed"] >= 1
+
+        # Verify out-of-scope `fin_alice` and `Finance` / `GroupHQ` ancestor OUs are completely gone!
+        narrow_users_res = client.get("/api/directory/users?source=ad&page=1&page_size=50", headers=admin_hdr).json()
+        narrow_usernames = {u["username"] for u in narrow_users_res["items"]}
+        assert "it_bob" in narrow_usernames
+        assert "fin_alice" not in narrow_usernames
+
+        tree = client.get("/api/directory/org-tree?source=ad", headers=admin_hdr).json()
+        assert tree["total_users"] == 1
+        root_children_names = [ch["name"] for ch in tree["trees"][0]["children"]]
+        assert "ITDept" in root_children_names
+        assert "Finance" not in root_children_names
+        assert "GroupHQ" not in root_children_names

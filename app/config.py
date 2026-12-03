@@ -5,11 +5,22 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.5.1",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "修复修改 AD BaseDN 后同步仍残留范围外非授权组织架构与人员信息的 Bug",
+        "highlights": [
+            "同步引擎修复：Active Directory 与飞书通讯录同步时，除清理过期部门节点外，自动精准清理已不在当前 BaseDN / 根部门范围及过滤条件内的历史残留人员，确保人员目录与组织树严格收敛于管理员设定的授权范围。",
+            "AD 组织树父级修剪：自动裁剪严格位于 BaseDN 之上的祖先 OU 节点，使组织架构树直接从目标 BaseDN 起点清晰展开。",
+            "控制台防呆优化：在系统配置中心点击「同步 AD 组织架构与人员」或「同步飞书组织架构与人员」时，自动先保存当前表单中修改过的 BaseDN / 部门范围配置再立即触发同步。",
+        ],
+    },
     {
         "version": "v1.5.0",
         "date": "2026-12-03",

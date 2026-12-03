@@ -2765,11 +2765,24 @@ window.saveAdSettings = async function () {
 };
 
 window.syncAdDirectoryNow = async function () {
-  showToast("正在从 AD 域同步组织架构 (OU) 与企业人员...");
+  showToast("正在保存最新 AD BaseDN 配置并同步组织架构 (OU) 与人员...");
   try {
+    // Auto-save current form values (e.g. modified BaseDN / filter) before syncing
+    if (document.getElementById("ad-basedn")) {
+      const f = collectAdForm();
+      await apiFetch("/api/iam/providers/ad", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: f.enabled,
+          config: f.config,
+          secrets: f.bindPassword ? { bind_password: f.bindPassword } : {},
+        }),
+      });
+    }
     const res = await apiFetch("/api/directory/sync/ad", { method: "POST" });
+    const remPart = res.removed ? `，清理越界/移除 ${res.removed} 人` : "";
     showToast(
-      `AD 同步成功：组织节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`
+      `AD 同步成功：组织节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}${remPart}）`
     );
     if (!document.getElementById("tab-directory").classList.contains("hidden")) {
       loadDirectoryCenter();
@@ -2803,11 +2816,28 @@ window.saveFeishuSettings = async function () {
 };
 
 window.syncFeishuDirectoryNow = async function () {
-  showToast("正在从飞书企业通讯录同步多级部门架构与成员...");
+  showToast("正在保存飞书配置并同步多级部门架构与成员...");
   try {
+    if (document.getElementById("fs-appid")) {
+      const secretVal = document.getElementById("fs-secret").value;
+      await apiFetch("/api/iam/providers/feishu", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: document.getElementById("fs-enabled").checked,
+          config: {
+            app_id: document.getElementById("fs-appid").value.trim(),
+            department_id: document.getElementById("fs-dept").value.trim() || "0",
+            feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
+            default_max_risk_level: document.getElementById("fs-default-risk").value,
+          },
+          secrets: secretVal ? { app_secret: secretVal } : {},
+        }),
+      });
+    }
     const res = await apiFetch("/api/directory/sync/feishu", { method: "POST" });
+    const remPart = res.removed ? `，清理范围外 ${res.removed} 人` : "";
     showToast(
-      `飞书同步成功：部门节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`
+      `飞书同步成功：部门节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}${remPart}）`
     );
     if (!document.getElementById("tab-directory").classList.contains("hidden")) {
       loadDirectoryCenter();
