@@ -1,4 +1,4 @@
-/* Frontend Control Plane, AI-Native Defense, JIT Grants, MLPS 2.0 Audit & Custom RBAC for AI Ops Bastion v1.0.0 */
+/* Frontend Control Plane, System Config Center, Org Tree Sync, Asset Editor & AI Defense for AI Ops Bastion v1.1.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
 let pendingPreauthToken = "";
@@ -24,6 +24,11 @@ window.applyTheme = function (themeId) {
   localStorage.setItem("bastion_ui_theme", chosen);
   document.querySelectorAll(".theme-chip").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.setTheme === chosen);
+  });
+  document.querySelectorAll(".theme-preview-card").forEach((card) => {
+    const isAct = card.dataset.themeCard === chosen;
+    card.classList.toggle("active", isAct);
+    card.querySelector(".theme-active-badge")?.classList.toggle("hidden", !isAct);
   });
   if (cachedAnalytics && !document.getElementById("tab-dashboard").classList.contains("hidden")) {
     renderDashboardCharts(cachedAnalytics);
@@ -171,9 +176,20 @@ document.getElementById("totp-login-form").addEventListener("submit", async (e) 
 });
 
 window.switchTabProgrammatically = function (tab) {
+  let activeGroup = "平台管理";
+  let activeTitle = "系统配置中心";
   document.querySelectorAll(".nav-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tab);
+    const match = b.dataset.tab === tab;
+    b.classList.toggle("active", match);
+    if (match) {
+      activeGroup = b.dataset.group || "监控与资产";
+      activeTitle = b.querySelector(".nav-btn-inner span:last-child")?.textContent || tab;
+    }
   });
+  const crumbEl = document.getElementById("topbar-breadcrumb");
+  if (crumbEl) {
+    crumbEl.innerHTML = `<span class="crumb-group">${escapeHtml(activeGroup)}</span><span style="color:var(--border-strong);">/</span><span>${escapeHtml(activeTitle)}</span>`;
+  }
   document.querySelectorAll(".tab-section").forEach((sec) => sec.classList.add("hidden"));
   document.getElementById(`tab-${tab}`)?.classList.remove("hidden");
   if (tab === "dashboard") loadDashboard();
@@ -188,6 +204,7 @@ window.switchTabProgrammatically = function (tab) {
   if (tab === "replays") loadSessions();
   if (tab === "audits") loadAudits();
   if (tab === "iam") loadIamCenter();
+  if (tab === "settings") loadSettingsCenter();
 };
 
 document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -609,10 +626,13 @@ async function runPolicySim() {
   }
 }
 
-/* -------------------- Multi-Protocol & SQL Assets -------------------- */
+/* -------------------- Multi-Protocol & SQL Assets (Create + Full Edit) -------------------- */
+let editingAssetSnapshot = null;
+
 async function loadAssets() {
   try {
     cachedAssets = await apiFetch("/api/assets");
+    const canEdit = userHasPerm("assets:write") || userHasPerm("iam:manage");
     const tbody = document.getElementById("assets-tbody");
     if (!cachedAssets.length) {
       tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">尚未纳管任何基础设施资产，请点击右上角按钮添加</td></tr>`;
@@ -635,17 +655,21 @@ async function loadAssets() {
         const hpBadge = a.is_honeypot
           ? ` <span class="pill pill-blocked" title="高交互欺骗诱捕资产：任何智能体触碰将立即冻结 Token">蜜罐诱捕</span>`
           : "";
+        const stBadge = a.enabled === false ? ` <span class="pill pill-l2">已停用</span>` : "";
         return `<tr>
           <td class="mono">#${a.id}</td>
-          <td><strong>${escapeHtml(a.name)}</strong>${hpBadge}<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
+          <td><strong>${escapeHtml(a.name)}</strong>${hpBadge}${stBadge}<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description)}</div></td>
           <td>${escapeHtml(a.category)}</td>
           <td><span class="pill pill-proto">${escapeHtml(protoBadge)}</span></td>
           <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
           <td><code>${escapeHtml(a.zone)}</code></td>
           <td style="color:#34d399;font-size:12px;">${credDesc}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="testAsset(${a.id})">连通探测</button>
-            <button class="btn btn-danger btn-sm" onclick="removeAsset(${a.id})">移除</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${canEdit ? `<button class="btn btn-primary btn-sm" onclick="openAssetModal(${a.id})">编辑</button>` : ""}
+              <button class="btn btn-secondary btn-sm" onclick="testAsset(${a.id})">连通探测</button>
+              ${canEdit ? `<button class="btn btn-danger btn-sm" onclick="removeAsset(${a.id})">移除</button>` : ""}
+            </div>
           </td>
         </tr>`;
       })
@@ -655,46 +679,62 @@ async function loadAssets() {
   }
 }
 
-function renderProtoFields(proto) {
+function renderProtoFields(proto, assetObj = null) {
+  const isSameProto = assetObj && assetObj.protocol === proto;
+  const cs = isSameProto ? assetObj.credential_summary || {} : {};
+  const ext = isSameProto ? assetObj.extra_config || {} : {};
+  const pwHint = cs.has_password
+    ? `<span style="color:var(--emerald);font-size:11.5px;">（已加密保存，留空保持不变）</span>`
+    : "";
+  const pkeyHint = cs.has_private_key
+    ? `<span style="color:var(--emerald);font-size:11.5px;">（私钥已加密，留空保持不变）</span>`
+    : "";
+  const tokHint = cs.has_token || cs.has_api_key
+    ? `<span style="color:var(--emerald);font-size:11.5px;">（凭据已加密，留空保持不变）</span>`
+    : "";
+
   if (proto === "ssh") {
     return `
       <div class="form-row">
-        <div class="form-group"><label>SSH 用户名</label><input type="text" id="f-user" value="root" /></div>
-        <div class="form-group"><label>SSH 密码（或留空改用私钥）</label><input type="password" id="f-pass" /></div>
+        <div class="form-group"><label>SSH 用户名</label><input type="text" id="f-user" value="${escapeHtml(cs.username || "root")}" /></div>
+        <div class="form-group"><label>SSH 密码 ${pwHint}</label><input type="password" id="f-pass" placeholder="${cs.has_password ? "留空保持原加密密码不变，输入新值则覆盖" : "输入密码或留空改用私钥"}" /></div>
       </div>
       <div class="form-row">
         <div class="form-group">
           <label>通道模式</label>
           <select id="f-ssh-mode">
-            <option value="exec">Linux 标准 Exec 模式</option>
-            <option value="shell">网络/安全设备交互式 Shell 模式</option>
+            <option value="exec" ${ext.ssh_mode !== "shell" ? "selected" : ""}>Linux 标准 Exec 模式</option>
+            <option value="shell" ${ext.ssh_mode === "shell" ? "selected" : ""}>网络/安全设备交互式 Shell 模式</option>
           </select>
         </div>
         <div class="form-group">
           <label>设备去分页指令（仅交互 Shell 可选）</label>
-          <input type="text" id="f-paging" placeholder="如 screen-length 0 temporary 或 terminal length 0" />
+          <input type="text" id="f-paging" value="${escapeHtml(ext.disable_paging_cmd || "")}" placeholder="如 screen-length 0 temporary 或 terminal length 0" />
         </div>
       </div>
-      <div class="form-group"><label>SSH 私钥 PEM（可选）</label><textarea id="f-pkey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></div>
+      <div class="form-group"><label>SSH 私钥 PEM（可选） ${pkeyHint}</label><textarea id="f-pkey" rows="3" placeholder="${cs.has_private_key ? "留空保持原私钥不变；粘贴新私钥则覆盖" : "-----BEGIN OPENSSH PRIVATE KEY-----"}"></textarea></div>
     `;
   }
   if (proto === "winrm") {
     return `
       <div class="form-row">
-        <div class="form-group"><label>Windows 管理员用户名</label><input type="text" id="f-user" value="Administrator" /></div>
-        <div class="form-group"><label>密码</label><input type="password" id="f-pass" /></div>
+        <div class="form-group"><label>Windows 管理员用户名</label><input type="text" id="f-user" value="${escapeHtml(cs.username || "Administrator")}" /></div>
+        <div class="form-group"><label>密码 ${pwHint}</label><input type="password" id="f-pass" placeholder="${cs.has_password ? "留空保持原密码不变" : ""}" /></div>
       </div>
       <div class="form-row">
         <div class="form-group">
           <label>WinRM 认证协议</label>
           <select id="f-transport">
-            <option value="ntlm">NTLM（推荐）</option>
-            <option value="basic">Basic</option>
+            <option value="ntlm" ${ext.transport !== "basic" ? "selected" : ""}>NTLM（推荐）</option>
+            <option value="basic" ${ext.transport === "basic" ? "selected" : ""}>Basic</option>
           </select>
         </div>
         <div class="form-group">
           <label>HTTPS 加密通道</label>
-          <select id="f-ssl"><option value="false">HTTP (5985)</option><option value="true">HTTPS (5986)</option></select>
+          <select id="f-ssl">
+            <option value="false" ${!ext.use_ssl ? "selected" : ""}>HTTP (5985)</option>
+            <option value="true" ${ext.use_ssl ? "selected" : ""}>HTTPS (5986)</option>
+          </select>
         </div>
       </div>
     `;
@@ -702,84 +742,97 @@ function renderProtoFields(proto) {
   if (proto === "telnet") {
     return `
       <div class="form-row">
-        <div class="form-group"><label>登录用户名（可选）</label><input type="text" id="f-user" /></div>
-        <div class="form-group"><label>登录密码</label><input type="password" id="f-pass" /></div>
+        <div class="form-group"><label>登录用户名（可选）</label><input type="text" id="f-user" value="${escapeHtml(cs.username || "")}" /></div>
+        <div class="form-group"><label>登录密码 ${pwHint}</label><input type="password" id="f-pass" placeholder="${cs.has_password ? "留空保持原密码不变" : ""}" /></div>
       </div>
       <div class="form-group">
         <label>去分页指令（可选）</label>
-        <input type="text" id="f-paging" placeholder="如 terminal length 0" />
+        <input type="text" id="f-paging" value="${escapeHtml(ext.disable_paging_cmd || "")}" placeholder="如 terminal length 0" />
       </div>
     `;
   }
   if (proto === "sql") {
+    const curEng = ext.db_engine || "postgresql";
+    const curDb = ext.database || ext.service_name || "";
     return `
       <div class="form-row">
         <div class="form-group">
           <label>数据库引擎类型</label>
           <select id="f-db-engine" onchange="onSqlEngineChange()">
-            <option value="postgresql">PostgreSQL (5432)</option>
-            <option value="mysql">MySQL / MariaDB (3306)</option>
-            <option value="sqlserver">SQL Server (1433)</option>
-            <option value="oracle">Oracle Database (1521)</option>
+            <option value="postgresql" ${curEng === "postgresql" ? "selected" : ""}>PostgreSQL (5432)</option>
+            <option value="mysql" ${curEng === "mysql" ? "selected" : ""}>MySQL / MariaDB (3306)</option>
+            <option value="sqlserver" ${curEng === "sqlserver" ? "selected" : ""}>SQL Server (1433)</option>
+            <option value="oracle" ${curEng === "oracle" ? "selected" : ""}>Oracle Database (1521)</option>
           </select>
         </div>
         <div class="form-group">
           <label>默认数据库名 / Oracle Service Name</label>
-          <input type="text" id="f-dbname" placeholder="如 postgres / mydb / ORCL" />
+          <input type="text" id="f-dbname" value="${escapeHtml(curDb)}" placeholder="如 postgres / mydb / ORCL" />
         </div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>数据库账号</label><input type="text" id="f-user" placeholder="建议配置最小权限只读或运维账号" /></div>
-        <div class="form-group"><label>数据库密码</label><input type="password" id="f-pass" /></div>
+        <div class="form-group"><label>数据库账号</label><input type="text" id="f-user" value="${escapeHtml(cs.username || "")}" placeholder="建议配置最小权限只读或运维账号" /></div>
+        <div class="form-group"><label>数据库密码 ${pwHint}</label><input type="password" id="f-pass" placeholder="${cs.has_password ? "留空保持原数据库密码不变" : ""}" /></div>
       </div>
       <div class="form-group">
         <label>Oracle SID（仅老版本 Oracle 按 SID 连接时选填，Service Name 留空即可）</label>
-        <input type="text" id="f-ora-sid" placeholder="可选，默认留空使用 Service Name" />
+        <input type="text" id="f-ora-sid" value="${escapeHtml(ext.sid || "")}" placeholder="可选，默认留空使用 Service Name" />
       </div>
     `;
   }
+  const curAuth = cs.auth_type || "bearer";
+  const curHeaderOrUser = curAuth === "basic" ? cs.username || "" : cs.header_name || "";
   return `
     <div class="form-row">
       <div class="form-group">
         <label>协议头 (Scheme)</label>
-        <select id="f-scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select>
+        <select id="f-scheme">
+          <option value="https" ${ext.scheme !== "http" ? "selected" : ""}>HTTPS</option>
+          <option value="http" ${ext.scheme === "http" ? "selected" : ""}>HTTP</option>
+        </select>
       </div>
       <div class="form-group">
         <label>认证注入类型</label>
         <select id="f-auth-type">
-          <option value="bearer">Bearer Token</option>
-          <option value="api_key_header">自定义 Header API-Key</option>
-          <option value="basic">HTTP Basic Auth</option>
+          <option value="bearer" ${curAuth === "bearer" ? "selected" : ""}>Bearer Token</option>
+          <option value="api_key_header" ${curAuth === "api_key_header" ? "selected" : ""}>自定义 Header API-Key</option>
+          <option value="basic" ${curAuth === "basic" ? "selected" : ""}>HTTP Basic Auth</option>
         </select>
       </div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>Token / API Key / Basic密码</label><input type="password" id="f-token" /></div>
-      <div class="form-group"><label>Header 名称 或 Basic 用户名</label><input type="text" id="f-header-user" placeholder="如 X-API-Key 或 admin" /></div>
+      <div class="form-group"><label>Token / API Key / Basic密码 ${tokHint}${pwHint}</label><input type="password" id="f-token" placeholder="${cs.has_token || cs.has_api_key || cs.has_password ? "留空保持原加密凭据不变" : ""}" /></div>
+      <div class="form-group"><label>Header 名称 或 Basic 用户名</label><input type="text" id="f-header-user" value="${escapeHtml(curHeaderOrUser)}" placeholder="如 X-API-Key 或 admin" /></div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>基础路径前缀 (可选)</label><input type="text" id="f-basepath" placeholder="如 /api/v1" /></div>
-      <div class="form-group"><label>连通探测路径</label><input type="text" id="f-healthpath" value="/" /></div>
+      <div class="form-group"><label>基础路径前缀 (可选)</label><input type="text" id="f-basepath" value="${escapeHtml(ext.base_path || "")}" placeholder="如 /api/v1" /></div>
+      <div class="form-group"><label>连通探测路径</label><input type="text" id="f-healthpath" value="${escapeHtml(ext.health_path || "/")}" /></div>
     </div>
   `;
 }
 
-function openAssetModal() {
+window.openAssetModal = function (editId = null) {
+  const a = editId ? cachedAssets.find((x) => x.id === editId) : null;
+  editingAssetSnapshot = a || null;
+  const isEdit = !!a;
+  const initProto = a ? a.protocol : "ssh";
+  const initCat = a ? a.category : "linux";
+
   openModal(
-    "纳管基础设施设备 / 数据库 / 云平台资产",
+    isEdit ? `编辑修改资产 #${a.id} — ${a.name}` : "纳管基础设施设备 / 数据库 / 云平台资产",
     `
     <div class="form-row">
-      <div class="form-group"><label>资产名称</label><input type="text" id="a-name" placeholder="如 prod-linux-01 / prod-pg-db01" /></div>
+      <div class="form-group"><label>资产名称</label><input type="text" id="a-name" value="${escapeHtml(a?.name || "")}" placeholder="如 prod-linux-01 / prod-pg-db01" /></div>
       <div class="form-group">
         <label>设备/系统类别</label>
         <select id="a-cat">
-          <option value="linux">Linux 服务器</option>
-          <option value="windows">Windows 服务器</option>
-          <option value="database">数据库系统 (MySQL/PG/SQL Server/Oracle)</option>
-          <option value="network">网络设备 (交换机/路由器)</option>
-          <option value="security">安全设备 (防火墙/WAF/态势)</option>
-          <option value="cloud">云平台 API 网关</option>
-          <option value="virtualization">虚拟化平台 (vCenter/PVE/KVM)</option>
+          <option value="linux" ${initCat === "linux" ? "selected" : ""}>Linux 服务器</option>
+          <option value="windows" ${initCat === "windows" ? "selected" : ""}>Windows 服务器</option>
+          <option value="database" ${initCat === "database" ? "selected" : ""}>数据库系统 (MySQL/PG/SQL Server/Oracle)</option>
+          <option value="network" ${initCat === "network" ? "selected" : ""}>网络设备 (交换机/路由器)</option>
+          <option value="security" ${initCat === "security" ? "selected" : ""}>安全设备 (防火墙/WAF/态势)</option>
+          <option value="cloud" ${initCat === "cloud" ? "selected" : ""}>云平台 API 网关</option>
+          <option value="virtualization" ${initCat === "virtualization" ? "selected" : ""}>虚拟化平台 (vCenter/PVE/KVM)</option>
         </select>
       </div>
     </div>
@@ -787,40 +840,53 @@ function openAssetModal() {
       <div class="form-group">
         <label>对接协议</label>
         <select id="a-proto" onchange="onProtoChange()">
-          <option value="ssh">SSH (Linux / 网络安全 CLI)</option>
-          <option value="winrm">WinRM (Windows PowerShell)</option>
-          <option value="sql">SQL 数据库直连 (MySQL / PG / MSSQL / Oracle)</option>
-          <option value="api">REST API (云平台 / 安全设备)</option>
-          <option value="telnet">Telnet (传统网络终端)</option>
+          <option value="ssh" ${initProto === "ssh" ? "selected" : ""}>SSH (Linux / 网络安全 CLI)</option>
+          <option value="winrm" ${initProto === "winrm" ? "selected" : ""}>WinRM (Windows PowerShell)</option>
+          <option value="sql" ${initProto === "sql" ? "selected" : ""}>SQL 数据库直连 (MySQL / PG / MSSQL / Oracle)</option>
+          <option value="api" ${initProto === "api" ? "selected" : ""}>REST API (云平台 / 安全设备)</option>
+          <option value="telnet" ${initProto === "telnet" ? "selected" : ""}>Telnet (传统网络终端)</option>
         </select>
       </div>
-      <div class="form-group"><label>所属安全域 (Zone)</label><input type="text" id="a-zone" value="prod-core" /></div>
+      <div class="form-group"><label>所属安全域 (Zone)</label><input type="text" id="a-zone" value="${escapeHtml(a?.zone || "prod-core")}" /></div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>主机 IP 或域名</label><input type="text" id="a-host" placeholder="example.internal 或 IP" /></div>
-      <div class="form-group"><label>端口</label><input type="number" id="a-port" value="22" /></div>
+      <div class="form-group"><label>主机 IP 或域名</label><input type="text" id="a-host" value="${escapeHtml(a?.host || "")}" placeholder="example.internal 或 IP" /></div>
+      <div class="form-group"><label>端口</label><input type="number" id="a-port" value="${a ? a.port : 22}" /></div>
     </div>
-    <div id="proto-dynamic-fields">${renderProtoFields("ssh")}</div>
-    <div class="form-group"><label>用途备注</label><input type="text" id="a-desc" placeholder="承载核心业务说明" /></div>
+    <div id="proto-dynamic-fields">${renderProtoFields(initProto, a)}</div>
+    <div class="form-row">
+      <div class="form-group"><label>用途备注</label><input type="text" id="a-desc" value="${escapeHtml(a?.description || "")}" placeholder="承载核心业务说明" /></div>
+      <div class="form-group">
+        <label>资产启用状态</label>
+        <select id="a-enabled">
+          <option value="true" ${a?.enabled !== false ? "selected" : ""}>启用（允许按授权策略访问）</option>
+          <option value="false" ${a?.enabled === false ? "selected" : ""}>停用隔离（临时关闭所有智能体连接）</option>
+        </select>
+      </div>
+    </div>
     <div class="form-group" style="background:var(--bg-hover);padding:10px 12px;border-radius:var(--radius-sm);border:1px dashed var(--danger);">
       <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--danger);font-weight:600;">
-        <input type="checkbox" id="a-honeypot" /> 设为高交互蜜罐诱捕资产（Canary Honeypot：一旦有智能体试图连接操作，立即阻断并自动冻结其 Token）
+        <input type="checkbox" id="a-honeypot" ${a?.is_honeypot ? "checked" : ""} /> 设为高交互蜜罐诱捕资产（Canary Honeypot：一旦有智能体试图连接操作，立即阻断并自动冻结其 Token）
       </label>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-      <button class="btn btn-primary" onclick="submitAsset()">加密保存资产</button>
+      <button class="btn btn-primary" onclick="submitAsset(${isEdit ? a.id : "null"})">${isEdit ? "保存修改" : "加密保存资产"}</button>
     </div>
   `
   );
-}
+};
 
 window.onProtoChange = function () {
   const proto = document.getElementById("a-proto").value;
   const portMap = { ssh: 22, winrm: 5985, sql: 5432, api: 443, telnet: 23 };
-  document.getElementById("a-port").value = portMap[proto] || 22;
+  if (editingAssetSnapshot && editingAssetSnapshot.protocol === proto) {
+    document.getElementById("a-port").value = editingAssetSnapshot.port;
+  } else {
+    document.getElementById("a-port").value = portMap[proto] || 22;
+  }
   if (proto === "sql") document.getElementById("a-cat").value = "database";
-  document.getElementById("proto-dynamic-fields").innerHTML = renderProtoFields(proto);
+  document.getElementById("proto-dynamic-fields").innerHTML = renderProtoFields(proto, editingAssetSnapshot);
 };
 
 window.onSqlEngineChange = function () {
@@ -829,7 +895,7 @@ window.onSqlEngineChange = function () {
   if (eng && dbPorts[eng]) document.getElementById("a-port").value = dbPorts[eng];
 };
 
-window.submitAsset = async function () {
+window.submitAsset = async function (editId = null) {
   const proto = document.getElementById("a-proto").value;
   let credentials = {};
   let extra_config = {};
@@ -897,24 +963,35 @@ window.submitAsset = async function () {
     };
   }
 
+  const bodyObj = {
+    name: document.getElementById("a-name").value.trim(),
+    category: document.getElementById("a-cat").value,
+    protocol: proto,
+    host: document.getElementById("a-host").value.trim(),
+    port: Number(document.getElementById("a-port").value),
+    zone: document.getElementById("a-zone").value.trim() || "default",
+    description: document.getElementById("a-desc").value.trim(),
+    enabled: document.getElementById("a-enabled")?.value !== "false",
+    is_honeypot: !!document.getElementById("a-honeypot")?.checked,
+    credentials,
+    extra_config,
+  };
+
   try {
-    await apiFetch("/api/assets", {
-      method: "POST",
-      body: JSON.stringify({
-        name: document.getElementById("a-name").value.trim(),
-        category: document.getElementById("a-cat").value,
-        protocol: proto,
-        host: document.getElementById("a-host").value.trim(),
-        port: Number(document.getElementById("a-port").value),
-        zone: document.getElementById("a-zone").value.trim() || "default",
-        description: document.getElementById("a-desc").value.trim(),
-        is_honeypot: !!document.getElementById("a-honeypot")?.checked,
-        credentials,
-        extra_config,
-      }),
-    });
+    if (editId) {
+      await apiFetch(`/api/assets/${editId}`, {
+        method: "PUT",
+        body: JSON.stringify(bodyObj),
+      });
+      showToast(`资产 #${editId} 配置已修改生效`);
+    } else {
+      await apiFetch("/api/assets", {
+        method: "POST",
+        body: JSON.stringify(bodyObj),
+      });
+      showToast("资产已加密纳管");
+    }
     closeModal();
-    showToast("资产已加密纳管");
     loadAssets();
   } catch (err) {
     showToast(err.message);
@@ -1861,32 +1938,170 @@ window.exportAuditsCsv = async function () {
   }
 };
 
-/* -------------------- Enterprise Personnel Directory (AD / Feishu) & Asset/MCP Matching -------------------- */
-async function loadDirectoryCenter() {
+/* -------------------- Enterprise Org Tree & Personnel Directory (AD / Feishu) -------------------- */
+let selectedOrgSource = "";
+let selectedOrgDeptKey = "";
+let selectedOrgDeptLabel = "全部组织架构节点";
+let cachedOrgTreeData = null;
+
+window.selectOrgSourceFilter = function (src) {
+  selectedOrgSource = src || "";
+  selectedOrgDeptKey = "";
+  selectedOrgDeptLabel = src ? `全部 ${src.toUpperCase()} 组织节点` : "全部组织架构节点";
+  const hiddenSel = document.getElementById("dir-source-filter");
+  if (hiddenSel) hiddenSel.value = selectedOrgSource;
+  document.querySelectorAll(".org-src-btn").forEach((b) => {
+    b.classList.toggle("active", (b.dataset.orgSrc || "") === selectedOrgSource);
+  });
+  loadDirectoryCenter();
+};
+
+window.selectOrgDeptNode = function (deptKey, fullLabel, nodeSource = "") {
+  selectedOrgDeptKey = deptKey || "";
+  selectedOrgDeptLabel = fullLabel || "全部组织架构节点";
+  renderOrgTreeView();
+  loadDirectoryUsersOnly(nodeSource || selectedOrgSource);
+};
+
+function renderOrgTreeNodesHtml(nodes) {
+  if (!nodes || !nodes.length) return "";
+  return nodes
+    .map((n) => {
+      const isAct = selectedOrgDeptKey === n.dept_key;
+      const srcTag = !selectedOrgSource
+        ? `<span style="font-size:10px;opacity:0.7;font-family:var(--font-mono);">[${escapeHtml(String(n.identity_source).toUpperCase())}]</span> `
+        : "";
+      const childrenHtml =
+        n.children && n.children.length
+          ? `<div class="org-children">${renderOrgTreeNodesHtml(n.children)}</div>`
+          : "";
+      const safeKey = escapeHtml(n.dept_key).replace(/'/g, "\\'");
+      const safeFull = escapeHtml(n.full_path || n.name).replace(/'/g, "\\'");
+      const safeSrc = escapeHtml(n.identity_source || "").replace(/'/g, "\\'");
+      return `
+        <div>
+          <button type="button" class="org-node-btn ${isAct ? "active" : ""}" onclick="selectOrgDeptNode('${safeKey}', '${safeFull}', '${safeSrc}')">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(n.full_path || n.name)}">
+              ${srcTag}${escapeHtml(n.name)}
+            </span>
+            <span class="org-count-pill">${n.member_count ?? 0}</span>
+          </button>
+          ${childrenHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderOrgTreeView() {
+  const box = document.getElementById("org-tree-container");
+  const deptBadge = document.getElementById("org-dept-total-badge");
+  const banner = document.getElementById("dir-active-dept-banner");
+  if (banner) {
+    banner.textContent = `当前范围：${selectedOrgDeptLabel}`;
+  }
+  if (!box || !cachedOrgTreeData) return;
+
+  if (deptBadge) {
+    deptBadge.textContent = `${cachedOrgTreeData.total_departments || 0} 个部门`;
+  }
+
+  const allActive = !selectedOrgDeptKey;
+  const allLabel = selectedOrgSource ? `全部 ${selectedOrgSource.toUpperCase()} 组织节点` : "全部组织架构节点";
+  const trees = cachedOrgTreeData.trees || [];
+
+  box.innerHTML = `
+    <button type="button" class="org-node-btn ${allActive ? "active" : ""}" onclick="selectOrgDeptNode('', '${escapeHtml(allLabel)}')">
+      <span><strong>${escapeHtml(allLabel)}</strong></span>
+      <span class="org-count-pill">${cachedOrgTreeData.total_users ?? 0}</span>
+    </button>
+    ${
+      trees.length
+        ? `<div style="margin-top:4px;">${renderOrgTreeNodesHtml(trees)}</div>`
+        : `<div style="font-size:12px;color:var(--text-muted);padding:14px 6px;text-align:center;">暂无已同步组织节点，可在「系统配置 -> 对接身份源」配置后同步 AD 或飞书架构</div>`
+    }
+  `;
+}
+
+function populateIdentityProviderForms(prov) {
+  if (!prov) return;
+  const ad = prov.ad || {};
+  const adCfg = ad.config || {};
+  const adEn = document.getElementById("ad-enabled");
+  if (adEn) {
+    adEn.checked = !!ad.enabled;
+    document.getElementById("ad-server").value = adCfg.server_url || "";
+    document.getElementById("ad-mode").value = adCfg.auth_mode || "search_bind";
+    document.getElementById("ad-basedn").value = adCfg.base_dn || "";
+    document.getElementById("ad-sync-filter").value =
+      adCfg.sync_filter || "(&(objectClass=person)(objectClass=user))";
+    document.getElementById("ad-domain-hint").value =
+      adCfg.auth_mode === "ntlm_direct" ? adCfg.ntlm_domain || "" : adCfg.upn_suffix || "";
+    document.getElementById("ad-binddn").value = adCfg.bind_dn || "";
+    document.getElementById("ad-bindpw").value = "";
+    document.getElementById("ad-secret-hint").textContent = ad.secret_summary?.has_bind_password ? "(已加密配置)" : "";
+    document.getElementById("ad-filter").value =
+      adCfg.user_filter || "(|(sAMAccountName={username})(userPrincipalName={username}))";
+    document.getElementById("ad-default-risk").value = adCfg.default_max_risk_level || "L1";
+  }
+
+  const fs = prov.feishu || {};
+  const fsCfg = fs.config || {};
+  const fsEn = document.getElementById("fs-enabled");
+  if (fsEn) {
+    fsEn.checked = !!fs.enabled;
+    document.getElementById("fs-appid").value = fsCfg.app_id || "";
+    document.getElementById("fs-secret").value = "";
+    document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
+    document.getElementById("fs-dept").value = fsCfg.department_id || "0";
+    document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
+    document.getElementById("fs-default-risk").value = fsCfg.default_max_risk_level || "L1";
+  }
+
+  const mfa = prov.mcp_mfa || {};
+  const mfaCfg = mfa.config || {};
+  const mfaEn = document.getElementById("mfa-enabled");
+  if (mfaEn) {
+    mfaEn.checked = !!mfa.enabled;
+    document.getElementById("mfa-scope").value = mfaCfg.trigger_scope || "all_tools";
+    document.getElementById("mfa-ttl").value = mfaCfg.verified_ttl_minutes ?? 30;
+    document.getElementById("mfa-bot-mode").value = mfaCfg.bot_mode || "webhook";
+    document.getElementById("mfa-exp").value = mfaCfg.otp_expire_seconds || 300;
+    document.getElementById("mfa-webhook-url").value = "";
+    document.getElementById("mfa-webhook-secret").value = "";
+    document.getElementById("mfa-wh-hint").textContent = mfa.secret_summary?.has_webhook_url ? "(已加密配置)" : "";
+    document.getElementById("mfa-sign-hint").textContent = mfa.secret_summary?.has_webhook_sign_secret ? "(已加密配置)" : "";
+    document.getElementById("mfa-appid").value = mfaCfg.app_id || "";
+    document.getElementById("mfa-appsecret").value = "";
+    document.getElementById("mfa-appsec-hint").textContent = mfa.secret_summary?.has_app_secret ? "(已加密配置)" : "";
+    document.getElementById("mfa-rec-type").value = mfaCfg.receive_id_type || "email";
+    document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
+    onMfaBotModeChange();
+  }
+}
+
+window.loadDirectoryUsersOnly = async function (overrideSource = null) {
   try {
-    const src = document.getElementById("dir-source-filter")?.value || "";
+    const src = overrideSource !== null ? overrideSource : selectedOrgSource;
     const kw = document.getElementById("dir-kw-filter")?.value.trim() || "";
     const qs = new URLSearchParams();
     if (src) qs.set("source", src);
+    if (selectedOrgDeptKey) qs.set("dept_key", selectedOrgDeptKey);
     if (kw) qs.set("keyword", kw);
 
-    const isAdmin = currentUser?.role === "admin";
-    document.getElementById("btn-add-dir-user")?.classList.toggle("hidden", !isAdmin);
-    document.getElementById("dir-sync-panels")?.classList.toggle("hidden", !isAdmin);
+    const canWriteDir = userHasPerm("directory:write") || userHasPerm("iam:manage");
+    document.getElementById("btn-add-dir-user")?.classList.toggle("hidden", !canWriteDir);
 
-    const promises = [
+    const [dirUsers, assets, tools] = await Promise.all([
       apiFetch(`/api/directory/users?${qs.toString()}`),
-      apiFetch("/api/assets"),
-      apiFetch("/api/directory/mcp-tools"),
-    ];
-    if (isAdmin) promises.push(apiFetch("/api/iam/providers"));
-
-    const [dirUsers, assets, tools, prov] = await Promise.all(promises);
+      cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets"),
+      cachedGrantableTools.length ? Promise.resolve(cachedGrantableTools) : apiFetch("/api/directory/mcp-tools"),
+    ]);
     cachedDirectoryUsers = dirUsers;
     cachedAssets = assets;
     cachedGrantableTools = tools;
 
-    document.getElementById("dir-count-badge").textContent = `共 ${dirUsers.length} 名授权人员`;
+    document.getElementById("dir-count-badge").textContent = `共 ${dirUsers.length} 名人员`;
 
     const assetNameMap = {};
     assets.forEach((a) => {
@@ -1901,7 +2116,7 @@ async function loadDirectoryCenter() {
 
     const tbody = document.getElementById("dir-users-tbody");
     if (!dirUsers.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">尚未同步或录入企业授权人员，可通过下方 AD / 飞书目录一键同步，或点击右上角手动新增人员授权</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);">当前组织架构节点下暂无人员，可通过顶部按钮一键同步 AD / 飞书架构，或点击右上角新增人员授权</td></tr>`;
     } else {
       tbody.innerHTML = dirUsers
         .map((u) => {
@@ -1931,6 +2146,8 @@ async function loadDirectoryCenter() {
             ? assetSummaryParts.join(" · ")
             : '<span style="color:var(--text-muted);font-size:12px;">零信任待分配</span>';
 
+          const deptPath = u.dept_full_path || u.department || "-";
+
           return `<tr>
             <td class="mono">#${u.id}</td>
             <td>
@@ -1938,7 +2155,10 @@ async function loadDirectoryCenter() {
               <div class="mono" style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(u.username)}${u.feishu_open_id ? ` · ${escapeHtml(u.feishu_open_id.slice(0, 12))}...` : ""}</div>
             </td>
             <td><span class="pill pill-proto">${escapeHtml(String(u.identity_source).toUpperCase())}</span></td>
-            <td style="font-size:12px;">${escapeHtml(u.department || "-")} <div style="color:var(--text-muted);">${escapeHtml(u.email || "")}</div></td>
+            <td style="font-size:12px;">
+              <span title="${escapeHtml(deptPath)}">${escapeHtml(deptPath)}</span>
+              <div style="color:var(--text-muted);">${escapeHtml(u.email || "")}</div>
+            </td>
             <td>${riskPill(u.max_risk_level)}</td>
             <td style="max-width:240px;">${toolsSummary}</td>
             <td style="max-width:260px;">${assetSummary}</td>
@@ -1946,7 +2166,7 @@ async function loadDirectoryCenter() {
             <td>${u.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">禁用</span>'}</td>
             <td>
               ${
-                isAdmin
+                canWriteDir
                   ? `<button class="btn btn-primary btn-sm" onclick="openDirectoryUserModal(${u.id})">授权配置</button>
                      <button class="btn btn-danger btn-sm" onclick="removeDirectoryUser(${u.id})">移除</button>`
                   : "-"
@@ -1956,35 +2176,20 @@ async function loadDirectoryCenter() {
         })
         .join("");
     }
+  } catch (err) {
+    showToast(err.message);
+  }
+};
 
-    if (isAdmin && prov) {
-      const ad = prov.ad || {};
-      const adCfg = ad.config || {};
-      document.getElementById("ad-enabled").checked = !!ad.enabled;
-      document.getElementById("ad-server").value = adCfg.server_url || "";
-      document.getElementById("ad-mode").value = adCfg.auth_mode || "search_bind";
-      document.getElementById("ad-basedn").value = adCfg.base_dn || "";
-      document.getElementById("ad-sync-filter").value =
-        adCfg.sync_filter || "(&(objectClass=person)(objectClass=user))";
-      document.getElementById("ad-domain-hint").value =
-        adCfg.auth_mode === "ntlm_direct" ? adCfg.ntlm_domain || "" : adCfg.upn_suffix || "";
-      document.getElementById("ad-binddn").value = adCfg.bind_dn || "";
-      document.getElementById("ad-bindpw").value = "";
-      document.getElementById("ad-secret-hint").textContent = ad.secret_summary?.has_bind_password ? "(已加密配置)" : "";
-      document.getElementById("ad-filter").value =
-        adCfg.user_filter || "(|(sAMAccountName={username})(userPrincipalName={username}))";
-      document.getElementById("ad-default-risk").value = adCfg.default_max_risk_level || "L1";
-
-      const fs = prov.feishu || {};
-      const fsCfg = fs.config || {};
-      document.getElementById("fs-enabled").checked = !!fs.enabled;
-      document.getElementById("fs-appid").value = fsCfg.app_id || "";
-      document.getElementById("fs-secret").value = "";
-      document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
-      document.getElementById("fs-dept").value = fsCfg.department_id || "0";
-      document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
-      document.getElementById("fs-default-risk").value = fsCfg.default_max_risk_level || "L1";
-    }
+async function loadDirectoryCenter() {
+  try {
+    const treeQs = selectedOrgSource ? `?source=${encodeURIComponent(selectedOrgSource)}` : "";
+    const [treeData] = await Promise.all([
+      apiFetch(`/api/directory/org-tree${treeQs}`),
+      loadDirectoryUsersOnly(),
+    ]);
+    cachedOrgTreeData = treeData;
+    renderOrgTreeView();
   } catch (err) {
     showToast(err.message);
   }
@@ -2222,19 +2427,23 @@ window.saveAdSettings = async function () {
         secrets: f.bindPassword ? { bind_password: f.bindPassword } : {},
       }),
     });
-    showToast("Active Directory 人员目录配置已保存");
-    loadDirectoryCenter();
+    showToast("Active Directory 身份源配置已保存");
+    loadSettingsCenter();
   } catch (err) {
     showToast(err.message);
   }
 };
 
 window.syncAdDirectoryNow = async function () {
-  showToast("正在从 AD 域同步企业人员目录...");
+  showToast("正在从 AD 域同步组织架构 (OU) 与企业人员...");
   try {
     const res = await apiFetch("/api/directory/sync/ad", { method: "POST" });
-    showToast(`AD 同步成功：共处理 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`);
-    loadDirectoryCenter();
+    showToast(
+      `AD 同步成功：组织节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`
+    );
+    if (!document.getElementById("tab-directory").classList.contains("hidden")) {
+      loadDirectoryCenter();
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -2256,19 +2465,23 @@ window.saveFeishuSettings = async function () {
         secrets: secretVal ? { app_secret: secretVal } : {},
       }),
     });
-    showToast("飞书通讯录人员目录配置已保存");
-    loadDirectoryCenter();
+    showToast("飞书通讯录身份源配置已保存");
+    loadSettingsCenter();
   } catch (err) {
     showToast(err.message);
   }
 };
 
 window.syncFeishuDirectoryNow = async function () {
-  showToast("正在从飞书企业通讯录同步成员...");
+  showToast("正在从飞书企业通讯录同步多级部门架构与成员...");
   try {
     const res = await apiFetch("/api/directory/sync/feishu", { method: "POST" });
-    showToast(`飞书同步成功：共处理 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`);
-    loadDirectoryCenter();
+    showToast(
+      `飞书同步成功：部门节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}）`
+    );
+    if (!document.getElementById("tab-directory").classList.contains("hidden")) {
+      loadDirectoryCenter();
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -2418,9 +2631,8 @@ window.submitChangePassword = async function () {
 
 async function loadIamCenter() {
   try {
-    const [users, prov, roles, perms] = await Promise.all([
+    const [users, roles, perms] = await Promise.all([
       apiFetch("/api/iam/users"),
-      apiFetch("/api/iam/providers"),
       apiFetch("/api/rbac/roles"),
       apiFetch("/api/rbac/permissions"),
     ]);
@@ -2472,25 +2684,6 @@ async function loadIamCenter() {
         </tr>`
       )
       .join("");
-
-    // Populate MCP Dynamic MFA (Feishu Bot) form
-    const mfa = prov.mcp_mfa || {};
-    const mfaCfg = mfa.config || {};
-    document.getElementById("mfa-enabled").checked = !!mfa.enabled;
-    document.getElementById("mfa-scope").value = mfaCfg.trigger_scope || "all_tools";
-    document.getElementById("mfa-ttl").value = mfaCfg.verified_ttl_minutes ?? 30;
-    document.getElementById("mfa-bot-mode").value = mfaCfg.bot_mode || "webhook";
-    document.getElementById("mfa-exp").value = mfaCfg.otp_expire_seconds || 300;
-    document.getElementById("mfa-webhook-url").value = "";
-    document.getElementById("mfa-webhook-secret").value = "";
-    document.getElementById("mfa-wh-hint").textContent = mfa.secret_summary?.has_webhook_url ? "(已加密配置)" : "";
-    document.getElementById("mfa-sign-hint").textContent = mfa.secret_summary?.has_webhook_sign_secret ? "(已加密配置)" : "";
-    document.getElementById("mfa-appid").value = mfaCfg.app_id || "";
-    document.getElementById("mfa-appsecret").value = "";
-    document.getElementById("mfa-appsec-hint").textContent = mfa.secret_summary?.has_app_secret ? "(已加密配置)" : "";
-    document.getElementById("mfa-rec-type").value = mfaCfg.receive_id_type || "email";
-    document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
-    onMfaBotModeChange();
   } catch (err) {
     showToast(err.message);
   }
@@ -2534,7 +2727,7 @@ window.saveMfaSettingsForm = async function () {
       body: JSON.stringify(f),
     });
     showToast(`MCP 飞书动态 MFA 已保存（当前状态：${f.enabled ? "已开启" : "已关闭"}）`);
-    loadIamCenter();
+    loadSettingsCenter();
   } catch (err) {
     showToast(err.message);
   }
@@ -3016,31 +3209,34 @@ window.toggleGlobalKillSwitch = async function () {
   }
 };
 
+function populateAiDefenseForm(defRes) {
+  if (!defRes) return;
+  const cfg = defRes.config || {};
+  syncTopbarKillSwitchUi(!!cfg.panic_kill_switch);
+  const fwEl = document.getElementById("af-prompt-fw");
+  if (!fwEl) return;
+  fwEl.checked = cfg.prompt_firewall_enabled !== false;
+  document.getElementById("af-indirect-clean").checked = cfg.sanitize_indirect_output !== false;
+  document.getElementById("af-honeypot-freeze").checked = cfg.auto_freeze_on_honeypot !== false;
+  document.getElementById("af-auto-breaker").checked = cfg.auto_breaker_enabled !== false;
+  document.getElementById("af-breaker-thresh").value = cfg.auto_breaker_threshold || 6;
+  document.getElementById("af-win-enabled").checked = !!cfg.change_window_enabled;
+  document.getElementById("af-win-start").value = cfg.change_window_start_utc || "16:00";
+  document.getElementById("af-win-end").value = cfg.change_window_end_utc || "22:00";
+  document.getElementById("af-llm-url").value = cfg.llm_proxy_upstream_url || "https://api.openai.com/v1";
+  document.getElementById("af-llm-key").value = "";
+  document.getElementById("af-llm-key-hint").textContent = defRes.secret_summary?.has_llm_upstream_api_key ? "（已加密托管）" : "";
+  document.getElementById("af-syslog-enabled").checked = !!cfg.syslog_enabled;
+  document.getElementById("af-syslog-host").value = cfg.syslog_host || "siem.example.com";
+  document.getElementById("af-syslog-port").value = cfg.syslog_port || 514;
+  document.getElementById("af-syslog-proto").value = cfg.syslog_proto || "udp";
+}
+
 window.loadAiDefenseCenter = async function () {
   try {
-    const [defRes, _assets] = await Promise.all([
-      apiFetch("/api/ai-defense/settings"),
-      cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets").then((a) => (cachedAssets = a)),
-    ]);
-    const cfg = defRes.config || {};
-    syncTopbarKillSwitchUi(!!cfg.panic_kill_switch);
-
-    document.getElementById("af-prompt-fw").checked = cfg.prompt_firewall_enabled !== false;
-    document.getElementById("af-indirect-clean").checked = cfg.sanitize_indirect_output !== false;
-    document.getElementById("af-honeypot-freeze").checked = cfg.auto_freeze_on_honeypot !== false;
-    document.getElementById("af-auto-breaker").checked = cfg.auto_breaker_enabled !== false;
-    document.getElementById("af-breaker-thresh").value = cfg.auto_breaker_threshold || 6;
-    document.getElementById("af-win-enabled").checked = !!cfg.change_window_enabled;
-    document.getElementById("af-win-start").value = cfg.change_window_start_utc || "16:00";
-    document.getElementById("af-win-end").value = cfg.change_window_end_utc || "22:00";
-    document.getElementById("af-llm-url").value = cfg.llm_proxy_upstream_url || "https://api.openai.com/v1";
-    document.getElementById("af-llm-key").value = "";
-    document.getElementById("af-llm-key-hint").textContent = defRes.secret_summary?.has_llm_upstream_api_key ? "（已加密托管）" : "";
-    document.getElementById("af-syslog-enabled").checked = !!cfg.syslog_enabled;
-    document.getElementById("af-syslog-host").value = cfg.syslog_host || "siem.example.com";
-    document.getElementById("af-syslog-port").value = cfg.syslog_port || 514;
-    document.getElementById("af-syslog-proto").value = cfg.syslog_proto || "udp";
-
+    if (!cachedAssets.length) {
+      cachedAssets = await apiFetch("/api/assets").catch(() => []);
+    }
     await Promise.all([loadJitGrants(), loadConfigSnapshots()]);
   } catch (err) {
     showToast(err.message);
@@ -3291,6 +3487,146 @@ window.inspectSnapshotDiff = function (id) {
     true
   );
 };
+
+/* -------------------- Unified System Configuration Center (系统配置中心) -------------------- */
+let currentSettingsSubtab = "general";
+
+window.openSettingsSubtab = function (subtab) {
+  currentSettingsSubtab = subtab || "general";
+  if (document.getElementById("tab-settings")?.classList.contains("hidden")) {
+    switchTabProgrammatically("settings");
+  }
+  document.querySelectorAll(".settings-tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.subtab === currentSettingsSubtab);
+  });
+  document.querySelectorAll(".settings-subpane").forEach((pane) => {
+    pane.classList.toggle("hidden", pane.id !== `settings-pane-${currentSettingsSubtab}`);
+  });
+  applyTheme(currentTheme);
+};
+
+window.loadSettingsCenter = async function () {
+  try {
+    const canIam = userHasPerm("iam:manage");
+    document.getElementById("subtab-btn-identity")?.classList.toggle("hidden", !canIam);
+    if (!canIam && currentSettingsSubtab === "identity") {
+      currentSettingsSubtab = "theme";
+    }
+
+    document.querySelectorAll(".settings-tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.subtab === currentSettingsSubtab);
+    });
+    document.querySelectorAll(".settings-subpane").forEach((pane) => {
+      pane.classList.toggle("hidden", pane.id !== `settings-pane-${currentSettingsSubtab}`);
+    });
+    applyTheme(currentTheme);
+
+    const tasks = [
+      apiFetch("/api/security/policies"),
+      apiFetch("/api/ai-defense/settings"),
+      apiFetch("/api/system/about"),
+    ];
+    if (canIam) {
+      tasks.push(apiFetch("/api/iam/providers"));
+    }
+
+    const [secPol, aiDef, aboutInfo, prov] = await Promise.all(tasks);
+
+    // 1. General security policies + AI defense
+    if (secPol) {
+      document.getElementById("sys-pol-four-eyes").checked = !!secPol.four_eyes_enabled;
+      document.getElementById("sys-pol-totp").checked = !!secPol.enforce_console_totp;
+      document.getElementById("sys-pol-retention").value = secPol.audit_retention_days || 180;
+    }
+    populateAiDefenseForm(aiDef);
+
+    // 2. Identity sources (AD / Feishu / MCP MFA Bot)
+    if (prov) {
+      populateIdentityProviderForms(prov);
+    }
+
+    // 3. About & Release Notes
+    renderSystemAbout(aboutInfo);
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.saveSystemSecurityPolicyForm = async function () {
+  try {
+    const res = await apiFetch("/api/security/policies", {
+      method: "PUT",
+      body: JSON.stringify({
+        four_eyes_enabled: document.getElementById("sys-pol-four-eyes").checked,
+        enforce_console_totp: document.getElementById("sys-pol-totp").checked,
+        audit_retention_days: Number(document.getElementById("sys-pol-retention").value) || 180,
+      }),
+    });
+    const apprChk = document.getElementById("pol-four-eyes");
+    if (apprChk) apprChk.checked = !!res.four_eyes_enabled;
+    showToast("平台安全合规基线与留存策略已保存生效");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function renderSystemAbout(info) {
+  if (!info) return;
+  const tagEl = document.getElementById("about-version-tag");
+  if (tagEl) tagEl.textContent = info.tag || "v1.1.0";
+  const descEl = document.getElementById("about-desc");
+  if (descEl) descEl.textContent = info.description || "";
+
+  const metaBox = document.getElementById("about-meta-cards");
+  if (metaBox) {
+    const ep = info.endpoints || {};
+    const sec = info.security_summary || {};
+    metaBox.innerHTML = `
+      <div class="stat-card">
+        <span class="stat-label">当前系统版本</span>
+        <div class="stat-value" style="font-size:21px;color:var(--primary);">${escapeHtml(info.tag || "v1.1.0")}</div>
+        <div class="stat-sub">语义化版本规范 vX.Y.Z</div>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">多协议连接引擎</span>
+        <div class="stat-value" style="font-size:21px;">${(info.protocols || []).length} 大协议</div>
+        <div class="stat-sub">SSH · WinRM · SQL · API · Telnet</div>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">标准接入端点</span>
+        <div class="stat-value mono" style="font-size:15px;margin-top:11px;">${escapeHtml(ep.mcp_streamable_http || "/mcp")} · ${escapeHtml(ep.llm_transparent_proxy || "/llm/v1")}</div>
+        <div class="stat-sub">支持 Streamable HTTP / SSE / LLM 代理</div>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">等保 2.0 审计合规</span>
+        <div class="stat-value" style="font-size:21px;color:var(--emerald);">WORM 激活</div>
+        <div class="stat-sub">留存期 ≥ ${sec.audit_retention_days || 180} 天 · 四眼复核: ${sec.four_eyes_enabled ? "开启" : "关闭"}</div>
+      </div>
+    `;
+  }
+
+  const relBox = document.getElementById("about-releases-container");
+  if (relBox) {
+    relBox.innerHTML = (info.release_notes || [])
+      .map(
+        (r) => `
+        <div class="release-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div>
+              <span class="pill pill-proto mono" style="margin-right:8px;">${escapeHtml(r.version)}</span>
+              <strong>${escapeHtml(r.title)}</strong>
+            </div>
+            <span class="mono" style="font-size:12px;color:var(--text-muted);">${escapeHtml(r.type)} · ${escapeHtml(r.date)}</span>
+          </div>
+          <ul>
+            ${(r.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
+          </ul>
+        </div>
+      `
+      )
+      .join("");
+  }
+}
 
 /* Boot */
 if (authToken) {

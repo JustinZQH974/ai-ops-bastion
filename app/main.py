@@ -30,7 +30,7 @@ from app.auth import (
     require_viewer,
     verify_totp_preauth_jwt,
 )
-from app.config import APP_DESCRIPTION, APP_NAME, APP_TAG, APP_VERSION
+from app.config import APP_DESCRIPTION, APP_NAME, APP_TAG, APP_VERSION, RELEASE_NOTES
 from app.connectors import CONNECTORS, get_connector
 from app.crypto import decrypt_credentials, encrypt_credentials
 from app.database import (
@@ -48,7 +48,10 @@ from app.database import (
 from app.file_transfer import execute_file_transfer, record_file_transfer_ledger
 from app.iam import (
     authenticate_local_user,
+    build_directory_org_tree,
     ensure_default_admin_and_providers,
+    ensure_manual_department_hierarchy,
+    get_descendant_dept_keys,
     get_provider_settings,
     hash_user_password,
     serialize_directory_user,
@@ -708,9 +711,18 @@ def list_grantable_mcp_tools(_user: Dict[str, Any] = Depends(require_viewer)):
     return GRANTABLE_MCP_TOOLS
 
 
+@app.get("/api/directory/org-tree")
+def get_directory_org_tree(
+    source: Optional[str] = Query(default=None),
+    _user: Dict[str, Any] = Depends(require_viewer),
+):
+    return build_directory_org_tree(source)
+
+
 @app.get("/api/directory/users")
 def list_directory_users(
     source: Optional[str] = Query(default=None),
+    dept_key: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
     _user: Dict[str, Any] = Depends(require_viewer),
 ):
@@ -719,10 +731,19 @@ def list_directory_users(
     if source:
         clauses.append("identity_source = ?")
         params.append(source.strip().lower())
+    if dept_key:
+        sub_keys = get_descendant_dept_keys(dept_key, source)
+        if sub_keys:
+            placeholders = ",".join("?" for _ in sub_keys)
+            clauses.append(f"dept_key IN ({placeholders})")
+            params.extend(sub_keys)
+        else:
+            clauses.append("dept_key = ?")
+            params.append(dept_key.strip())
     if keyword:
         kw = f"%{keyword.strip()}%"
-        clauses.append("(username LIKE ? OR display_name LIKE ? OR email LIKE ? OR department LIKE ?)")
-        params.extend([kw, kw, kw, kw])
+        clauses.append("(username LIKE ? OR display_name LIKE ? OR email LIKE ? OR department LIKE ? OR dept_full_path LIKE ?)")
+        params.extend([kw, kw, kw, kw, kw])
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = get_conn()
@@ -737,26 +758,34 @@ def list_directory_users(
 
 
 @app.post("/api/directory/users", status_code=201)
-def create_directory_user(req: DirectoryUserCreateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+def create_directory_user(
+    req: DirectoryUserCreateRequest,
+    admin: Dict[str, Any] = Depends(require_perm("directory:write", "iam:manage")),
+):
     now = utc_now_iso()
     uname = req.username.strip()
     src = req.identity_source.strip().lower()
+    dept_clean = req.department.strip()
+    dk, dfp = ensure_manual_department_hierarchy(src, dept_clean)
+    leaf_dept_label = dept_clean.split("/")[-1].strip() if dept_clean else dfp
     conn = get_conn()
     try:
         cur = conn.execute(
             """
             INSERT INTO directory_users (
-                username, display_name, email, department, identity_source,
+                username, display_name, email, department, dept_key, dept_full_path, identity_source,
                 external_id, feishu_open_id, verify_mode, max_risk_level,
                 allowed_mcp_tools, allowed_zones, allowed_asset_ids, allowed_skill_categories,
                 enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uname,
                 req.display_name.strip() or uname,
                 req.email.strip(),
-                req.department.strip(),
+                leaf_dept_label,
+                dk,
+                dfp,
                 src,
                 req.external_id.strip(),
                 req.feishu_open_id.strip(),
@@ -777,7 +806,7 @@ def create_directory_user(req: DirectoryUserCreateRequest, admin: Dict[str, Any]
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="directory_user_create",
-            action_summary=f"新增人员与资产/MCP授权档案 [{src.upper()}:{uname}]",
+            action_summary=f"新增人员与资产/MCP授权档案 [{src.upper()}:{uname}] (部门: {dfp})",
             risk_level="L1",
             decision="allowed",
             status_code=201,
@@ -792,17 +821,28 @@ def create_directory_user(req: DirectoryUserCreateRequest, admin: Dict[str, Any]
 
 
 @app.put("/api/directory/users/{person_id}")
-def update_directory_user(person_id: int, req: DirectoryUserUpdateRequest, admin: Dict[str, Any] = Depends(require_admin)):
+def update_directory_user(
+    person_id: int,
+    req: DirectoryUserUpdateRequest,
+    admin: Dict[str, Any] = Depends(require_perm("directory:write", "iam:manage")),
+):
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM directory_users WHERE id = ?", (person_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="授权人员记录不存在")
         c = dict(row)
+        new_src = req.identity_source if req.identity_source is not None else c["identity_source"]
+        new_dept = req.department.strip() if req.department is not None else c["department"]
+        new_dk = c.get("dept_key") or ""
+        new_dfp = c.get("dept_full_path") or ""
+        if req.department is not None or not new_dk:
+            new_dk, new_dfp = ensure_manual_department_hierarchy(new_src, new_dept)
+
         conn.execute(
             """
             UPDATE directory_users SET
-                display_name = ?, email = ?, department = ?, identity_source = ?,
+                display_name = ?, email = ?, department = ?, dept_key = ?, dept_full_path = ?, identity_source = ?,
                 external_id = ?, feishu_open_id = ?, verify_mode = ?, max_risk_level = ?,
                 allowed_mcp_tools = ?, allowed_zones = ?, allowed_asset_ids = ?,
                 allowed_skill_categories = ?, enabled = ?, updated_at = ?
@@ -811,8 +851,10 @@ def update_directory_user(person_id: int, req: DirectoryUserUpdateRequest, admin
             (
                 req.display_name.strip() if req.display_name is not None else c["display_name"],
                 req.email.strip() if req.email is not None else c["email"],
-                req.department.strip() if req.department is not None else c["department"],
-                req.identity_source if req.identity_source is not None else c["identity_source"],
+                new_dept,
+                new_dk,
+                new_dfp,
+                new_src,
                 req.external_id.strip() if req.external_id is not None else c["external_id"],
                 req.feishu_open_id.strip() if req.feishu_open_id is not None else c["feishu_open_id"],
                 req.verify_mode if req.verify_mode is not None else c["verify_mode"],
@@ -863,7 +905,7 @@ async def admin_sync_ad_directory(admin: Dict[str, Any] = Depends(require_admin)
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="directory_sync_ad",
-            action_summary=f"从 AD 域同步企业人员目录完成：共同步 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
+            action_summary=f"从 AD 域同步组织架构与人员完成：组织节点 {res.get('departments_synced', 0)} 个，员工 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
             risk_level="L1",
             decision="allowed",
             status_code=200,
@@ -882,7 +924,7 @@ async def admin_sync_feishu_directory(admin: Dict[str, Any] = Depends(require_ad
             agent_id=None,
             agent_name=f"管理员:{admin.get('sub', 'admin')}",
             tool_name="directory_sync_feishu",
-            action_summary=f"从飞书通讯录同步企业人员目录完成：共同步 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
+            action_summary=f"从飞书通讯录同步组织架构与人员完成：部门节点 {res.get('departments_synced', 0)} 个，员工 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
             risk_level="L1",
             decision="allowed",
             status_code=200,
@@ -1505,7 +1547,7 @@ def list_assets(_user: Dict[str, Any] = Depends(require_viewer)):
 
 
 @app.post("/api/assets", status_code=201)
-def create_asset(req: AssetCreateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def create_asset(req: AssetCreateRequest, actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage"))):
     proto = req.protocol.lower().strip()
     if proto not in CONNECTORS:
         raise HTTPException(status_code=400, detail=f"不支持的协议: {proto}")
@@ -1539,6 +1581,19 @@ def create_asset(req: AssetCreateRequest, _admin: Dict[str, Any] = Depends(requi
         )
         conn.commit()
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (cur.lastrowid,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            asset_id=row["id"],
+            asset_name=row["name"],
+            protocol=proto,
+            tool_name="asset_create",
+            action_summary=f"新增纳管资产 [{row['name']}] ({proto}://{row['host']}:{row['port']}, 域={row['zone']})",
+            risk_level="L1",
+            decision="allowed",
+            status_code=201,
+        )
         return serialize_asset(row)
     except Exception as exc:
         if "UNIQUE" in str(exc):
@@ -1549,7 +1604,11 @@ def create_asset(req: AssetCreateRequest, _admin: Dict[str, Any] = Depends(requi
 
 
 @app.put("/api/assets/{asset_id}")
-def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] = Depends(require_admin)):
+def update_asset(
+    asset_id: int,
+    req: AssetUpdateRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
@@ -1558,10 +1617,12 @@ def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] 
         current = dict(row)
 
         existing_creds = decrypt_credentials(current["encrypted_credentials"])
+        cred_changed = False
         if req.credentials is not None:
             for k, v in req.credentials.items():
                 if v != "" and v is not None:
                     existing_creds[k] = v
+                    cred_changed = True
         new_enc = encrypt_credentials(existing_creds)
 
         new_proto = (req.protocol or current["protocol"]).lower().strip()
@@ -1570,6 +1631,12 @@ def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] 
 
         new_extra = json.dumps(req.extra_config, ensure_ascii=False) if req.extra_config is not None else current["extra_config"]
         new_hp = (1 if req.is_honeypot else 0) if req.is_honeypot is not None else int(current.get("is_honeypot") or 0)
+        new_name = (req.name if req.name is not None else current["name"]).strip()
+        new_host = (req.host if req.host is not None else current["host"]).strip()
+        new_port = req.port if req.port is not None else current["port"]
+        new_zone = (req.zone if req.zone is not None else current["zone"]).strip() or "default"
+        new_enabled = (1 if req.enabled else 0) if req.enabled is not None else current["enabled"]
+
         conn.execute(
             """
             UPDATE assets SET
@@ -1579,37 +1646,70 @@ def update_asset(asset_id: int, req: AssetUpdateRequest, _admin: Dict[str, Any] 
             WHERE id = ?
             """,
             (
-                (req.name if req.name is not None else current["name"]).strip(),
+                new_name,
                 (req.category if req.category is not None else current["category"]).strip(),
                 new_proto,
-                (req.host if req.host is not None else current["host"]).strip(),
-                req.port if req.port is not None else current["port"],
-                (req.zone if req.zone is not None else current["zone"]).strip(),
+                new_host,
+                new_port,
+                new_zone,
                 new_enc,
                 new_extra,
                 req.tags if req.tags is not None else current["tags"],
                 req.description if req.description is not None else current["description"],
                 new_hp,
-                (1 if req.enabled else 0) if req.enabled is not None else current["enabled"],
+                new_enabled,
                 utc_now_iso(),
                 asset_id,
             ),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            asset_id=asset_id,
+            asset_name=new_name,
+            protocol=new_proto,
+            tool_name="asset_update",
+            action_summary=f"修改资产配置 [{new_name}] ({new_proto}://{new_host}:{new_port}, 域={new_zone}, 凭据更新={'是' if cred_changed else '保持不变'})",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
         return serialize_asset(updated)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"资产名称 [{req.name}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
     finally:
         conn.close()
 
 
 @app.delete("/api/assets/{asset_id}")
-def delete_asset(asset_id: int, _admin: Dict[str, Any] = Depends(require_admin)):
+def delete_asset(asset_id: int, actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage"))):
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        old = conn.execute("SELECT name, protocol FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if not old:
             raise HTTPException(status_code=404, detail="资产不存在")
+        conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+        conn.commit()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            asset_id=asset_id,
+            asset_name=old["name"],
+            protocol=old["protocol"],
+            tool_name="asset_delete",
+            action_summary=f"移除纳管资产 [{old['name']}] (#{asset_id})",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
         return {"deleted": True, "id": asset_id}
     finally:
         conn.close()
@@ -2754,6 +2854,39 @@ def api_list_config_snapshots(
     _user: Dict[str, Any] = Depends(require_perm("audits:view")),
 ):
     return list_config_snapshots(limit=limit)
+
+
+@app.get("/api/system/about")
+def get_system_about(_user: Dict[str, Any] = Depends(require_viewer)):
+    pol = get_security_policy()
+    ai_cfg = get_ai_defense_settings(decrypt_secret=False)["config"]
+    return {
+        "name": APP_NAME,
+        "version": APP_VERSION,
+        "tag": APP_TAG,
+        "description": APP_DESCRIPTION,
+        "compliance": "GB/T 22239-2019 网络安全等级保护 2.0（SHA-256 哈希链 + HMAC + SQLite WORM 不可篡改审计）",
+        "protocols": [
+            {"code": "ssh", "label": "SSH / SFTP (Linux & 网络安全设备 CLI)"},
+            {"code": "winrm", "label": "WinRM (Windows Server PowerShell / CMD)"},
+            {"code": "sql", "label": "SQL 直连 (MySQL / PostgreSQL / SQL Server / Oracle)"},
+            {"code": "api", "label": "REST API 网关代填 (云平台 / 虚拟化 / 安全系统)"},
+            {"code": "telnet", "label": "Telnet 状态机 (传统交换路由终端)"},
+        ],
+        "endpoints": {
+            "mcp_streamable_http": "/mcp",
+            "mcp_sse": "/mcp/sse",
+            "llm_transparent_proxy": "/llm/v1/chat/completions",
+            "health_probe": "/api/health",
+        },
+        "security_summary": {
+            "four_eyes_enabled": pol["four_eyes_enabled"],
+            "audit_retention_days": pol["audit_retention_days"],
+            "prompt_firewall_enabled": bool(ai_cfg.get("prompt_firewall_enabled", True)),
+            "indirect_output_sanitizer": bool(ai_cfg.get("sanitize_indirect_output", True)),
+        },
+        "release_notes": RELEASE_NOTES,
+    }
 
 
 # -------------------- Static Web Console --------------------

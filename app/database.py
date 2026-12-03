@@ -432,8 +432,30 @@ def init_db() -> None:
                 unified_diff TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS directory_departments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                identity_source TEXT NOT NULL,
+                dept_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                parent_key TEXT NOT NULL DEFAULT '',
+                full_path TEXT NOT NULL DEFAULT '',
+                order_no INTEGER NOT NULL DEFAULT 0,
+                external_dn TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                UNIQUE(identity_source, dept_key)
+            );
             """
         )
+
+        dir_user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(directory_users)").fetchall()}
+        for col_name, col_def in [
+            ("dept_key", "TEXT NOT NULL DEFAULT ''"),
+            ("dept_full_path", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in dir_user_cols:
+                conn.execute(f"ALTER TABLE directory_users ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dir_users_dept ON directory_users(identity_source, dept_key)")
 
         asset_cols = {r["name"] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
         if "is_honeypot" not in asset_cols:

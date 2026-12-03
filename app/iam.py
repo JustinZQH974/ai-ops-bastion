@@ -12,10 +12,11 @@ Important Architectural Separation:
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import ssl
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 from ldap3 import ALL, NTLM, SIMPLE, SUBTREE, Connection, Server, Tls
@@ -225,7 +226,164 @@ def authenticate_local_user(username: str, password: str) -> Tuple[Optional[Dict
         conn.close()
 
 
-# -------------------- 2. Enterprise Directory Sync (AD & Feishu -> directory_users) --------------------
+# -------------------- 2. Enterprise Org Hierarchy & Personnel Sync (AD & Feishu) --------------------
+
+def _upsert_department(
+    *,
+    identity_source: str,
+    dept_key: str,
+    name: str,
+    parent_key: str = "",
+    full_path: str = "",
+    order_no: int = 0,
+    external_dn: str = "",
+) -> None:
+    now = utc_now_iso()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO directory_departments (
+                identity_source, dept_key, name, parent_key, full_path, order_no, external_dn, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(identity_source, dept_key) DO UPDATE SET
+                name = excluded.name,
+                parent_key = excluded.parent_key,
+                full_path = excluded.full_path,
+                order_no = excluded.order_no,
+                external_dn = CASE WHEN excluded.external_dn != '' THEN excluded.external_dn ELSE directory_departments.external_dn END,
+                updated_at = excluded.updated_at
+            """,
+            (identity_source, dept_key, name, parent_key, full_path or name, order_no, external_dn, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _purge_stale_departments(identity_source: str, active_keys: Set[str]) -> None:
+    if not active_keys:
+        return
+    placeholders = ",".join("?" for _ in active_keys)
+    conn = get_conn()
+    try:
+        conn.execute(
+            f"DELETE FROM directory_departments WHERE identity_source = ? AND dept_key NOT IN ({placeholders})",
+            (identity_source, *active_keys),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def ensure_manual_department_hierarchy(identity_source: str, department_text: str) -> Tuple[str, str]:
+    """Ensure slash-delimited department hierarchy nodes exist and return (leaf_dept_key, full_path)."""
+    src = (identity_source or "manual").strip().lower()
+    raw = (department_text or "").strip()
+    root_names = {"ad": "AD 域组织架构", "feishu": "飞书企业组织", "manual": "自建组织目录"}
+    root_key = f"{src}:root"
+    root_label = root_names.get(src, "企业组织")
+    _upsert_department(identity_source=src, dept_key=root_key, name=root_label, parent_key="", full_path=root_label, order_no=0)
+
+    if not raw:
+        return root_key, root_label
+
+    parts = [p.strip() for p in re.split(r"[\\/＞>]+", raw) if p.strip()]
+    if not parts:
+        return root_key, root_label
+
+    parent_k = root_key
+    acc_segments: List[str] = []
+    full_labels: List[str] = [root_label]
+    for idx, seg in enumerate(parts):
+        acc_segments.append(seg)
+        cur_k = f"{src}:path:{'/'.join(acc_segments)}"
+        full_labels.append(seg)
+        cur_full = " / ".join(full_labels)
+        _upsert_department(
+            identity_source=src,
+            dept_key=cur_k,
+            name=seg,
+            parent_key=parent_k,
+            full_path=cur_full,
+            order_no=idx + 1,
+        )
+        parent_k = cur_k
+    return parent_k, " / ".join(full_labels)
+
+
+def _domain_label_from_base_dn(base_dn: str) -> str:
+    dcs = [m.group(1).strip() for m in re.finditer(r"DC\s*=\s*([^,]+)", base_dn or "", re.I)]
+    return ".".join(dcs) if dcs else (base_dn.strip() or "AD Domain")
+
+
+def _register_ad_dn_hierarchy(
+    dn: str,
+    base_dn: str,
+    dept_attr: str,
+    seen_keys: Set[str],
+) -> Tuple[str, str, str]:
+    """
+    Build exact AD Organizational Unit (OU) + Department chain from an LDAP Distinguished Name.
+    Returns (leaf_dept_name, leaf_dept_key, leaf_full_path).
+    """
+    root_name = _domain_label_from_base_dn(base_dn)
+    root_key = "ad:root"
+    _upsert_department(
+        identity_source="ad",
+        dept_key=root_key,
+        name=root_name,
+        parent_key="",
+        full_path=root_name,
+        order_no=0,
+        external_dn=base_dn,
+    )
+    seen_keys.add(root_key)
+
+    rdns = re.findall(r"(OU|CN|DC)\s*=\s*([^,]+)", dn or "", re.I)
+    # LDAP DNs list leaf first (e.g. CN=User,OU=NetOps,OU=Tech,DC=example,DC=com) -> reverse OUs for top-down tree
+    ous_top_down = [val.strip() for kind, val in reversed(rdns) if kind.upper() == "OU" and val.strip()]
+
+    parent_k = root_key
+    path_labels = [root_name]
+    ou_acc: List[str] = []
+    for idx, ou_name in enumerate(ous_top_down):
+        ou_acc.append(ou_name)
+        cur_k = f"ad:ou:{'/'.join(ou_acc)}"
+        path_labels.append(ou_name)
+        _upsert_department(
+            identity_source="ad",
+            dept_key=cur_k,
+            name=ou_name,
+            parent_key=parent_k,
+            full_path=" / ".join(path_labels),
+            order_no=idx + 1,
+            external_dn=dn if idx == len(ous_top_down) - 1 and not dn.upper().startswith("CN=") else "",
+        )
+        seen_keys.add(cur_k)
+        parent_k = cur_k
+
+    dept_segs = [s.strip() for s in re.split(r"[\\/＞>]+", dept_attr or "") if s.strip()]
+    for idx, d_seg in enumerate(dept_segs):
+        if path_labels and path_labels[-1].lower() == d_seg.lower():
+            continue
+        ou_acc.append(d_seg)
+        cur_k = f"ad:ou:{'/'.join(ou_acc)}"
+        path_labels.append(d_seg)
+        _upsert_department(
+            identity_source="ad",
+            dept_key=cur_k,
+            name=d_seg,
+            parent_key=parent_k,
+            full_path=" / ".join(path_labels),
+            order_no=len(ous_top_down) + idx + 1,
+        )
+        seen_keys.add(cur_k)
+        parent_k = cur_k
+
+    leaf_name = path_labels[-1] if len(path_labels) > 1 else (dept_attr.strip() or root_name)
+    return leaf_name, parent_k, " / ".join(path_labels)
+
 
 def _upsert_directory_person(
     *,
@@ -233,6 +391,8 @@ def _upsert_directory_person(
     display_name: str,
     email: str,
     department: str,
+    dept_key: str = "",
+    dept_full_path: str = "",
     identity_source: str,
     external_id: str = "",
     feishu_open_id: str = "",
@@ -240,14 +400,14 @@ def _upsert_directory_person(
 ) -> str:
     """
     Insert or update a synced AD/Feishu employee into directory_users.
-    Existing asset & MCP tool grants configured by admin are strictly preserved!
-    Returns 'created' or 'updated'.
+    Existing asset & MCP tool grants configured by admin are strictly preserved,
+    while organizational department placement stays synchronized with upstream identity source!
     """
     now = utc_now_iso()
     conn = get_conn()
     try:
         existing = conn.execute(
-            "SELECT id, display_name, email, department, external_id, feishu_open_id FROM directory_users WHERE username = ? AND identity_source = ?",
+            "SELECT id, display_name, email, department, dept_key, dept_full_path, external_id, feishu_open_id FROM directory_users WHERE username = ? AND identity_source = ?",
             (username, identity_source),
         ).fetchone()
 
@@ -256,13 +416,16 @@ def _upsert_directory_person(
                 """
                 UPDATE directory_users SET
                     display_name = ?, email = ?, department = ?,
+                    dept_key = ?, dept_full_path = ?,
                     external_id = ?, feishu_open_id = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     display_name or existing["display_name"],
                     email or existing["email"],
-                    department or existing["department"],
+                    department if department != "" else existing["department"],
+                    dept_key or existing["dept_key"],
+                    dept_full_path or existing["dept_full_path"],
                     external_id or existing["external_id"],
                     feishu_open_id or existing["feishu_open_id"],
                     now,
@@ -272,21 +435,22 @@ def _upsert_directory_person(
             conn.commit()
             return "updated"
 
-        # Zero-trust default for newly synced employees: no assets granted until admin binds them!
         conn.execute(
             """
             INSERT INTO directory_users (
-                username, display_name, email, department, identity_source,
+                username, display_name, email, department, dept_key, dept_full_path, identity_source,
                 external_id, feishu_open_id, verify_mode, max_risk_level,
                 allowed_mcp_tools, allowed_zones, allowed_asset_ids, allowed_skill_categories,
                 enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'none', ?, '["bastion_list_assets","bastion_list_skills","bastion_get_skill"]', '[]', '[]', '["*"]', 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, '["bastion_list_assets","bastion_list_skills","bastion_get_skill"]', '[]', '[]', '["*"]', 1, ?, ?)
             """,
             (
                 username,
                 display_name or username,
                 email or "",
                 department or "",
+                dept_key or "",
+                dept_full_path or "",
                 identity_source,
                 external_id or "",
                 feishu_open_id or "",
@@ -337,7 +501,7 @@ def test_ad_connection(cfg_override: Optional[Dict[str, Any]] = None, bind_passw
 
 
 def sync_ad_directory_users() -> Dict[str, Any]:
-    """Pull enterprise personnel from Active Directory into directory_users for asset/MCP matching."""
+    """Pull organizational units (OU hierarchy) + enterprise personnel from Active Directory into Bastion."""
     settings = get_provider_settings("ad", decrypt_secret=True)
     if not settings["enabled"]:
         raise ValueError("请先启用并保存 Active Directory 人员目录配置")
@@ -353,9 +517,40 @@ def sync_ad_directory_users() -> Dict[str, Any]:
     if not base_dn:
         raise ValueError("缺少 AD Base DN 配置")
 
+    seen_ad_keys: Set[str] = set()
+    root_name = _domain_label_from_base_dn(base_dn)
+    _upsert_department(
+        identity_source="ad",
+        dept_key="ad:root",
+        name=root_name,
+        parent_key="",
+        full_path=root_name,
+        order_no=0,
+        external_dn=base_dn,
+    )
+    seen_ad_keys.add("ad:root")
+
     server = _build_ldap_server(cfg)
     conn = Connection(server, user=bind_dn or None, password=bind_pw or None, authentication=SIMPLE if bind_dn else None, auto_bind=True, receive_timeout=15)
     try:
+        # 1. Sync explicit AD Organizational Units (OUs) so even empty OUs mirror the AD Domain Controller
+        try:
+            conn.search(
+                search_base=base_dn,
+                search_filter="(objectClass=organizationalUnit)",
+                search_scope=SUBTREE,
+                attributes=["ou", "description", "distinguishedName"],
+                size_limit=1000,
+            )
+            for ou_ent in conn.entries:
+                ou_val = str(getattr(ou_ent, "ou", "") or "").strip()
+                sam_probe = str(getattr(ou_ent, "sAMAccountName", "") or "").strip()
+                if ou_val and not sam_probe:
+                    _register_ad_dn_hierarchy(str(ou_ent.entry_dn), base_dn, "", seen_ad_keys)
+        except Exception:
+            pass
+
+        # 2. Sync AD Personnel & bind each employee to their exact AD OU / Department node
         conn.search(
             search_base=base_dn,
             search_filter=sync_filter,
@@ -373,13 +568,16 @@ def sync_ad_directory_users() -> Dict[str, Any]:
                 continue
             disp = str(getattr(ent, "displayName", "") or getattr(ent, "cn", "") or uname).strip()
             mail = str(getattr(ent, "mail", "") or upn or "").strip()
-            dept = str(getattr(ent, "department", "") or "").strip()
+            dept_raw = str(getattr(ent, "department", "") or "").strip()
             dn = str(ent.entry_dn)
+            leaf_dept, leaf_key, leaf_full = _register_ad_dn_hierarchy(dn, base_dn, dept_raw, seen_ad_keys)
             res = _upsert_directory_person(
                 username=uname,
                 display_name=disp,
                 email=mail,
-                department=dept,
+                department=dept_raw or leaf_dept,
+                dept_key=leaf_key,
+                dept_full_path=leaf_full,
                 identity_source="ad",
                 external_id=dn,
                 default_risk=default_risk,
@@ -388,7 +586,14 @@ def sync_ad_directory_users() -> Dict[str, Any]:
                 created_cnt += 1
             else:
                 updated_cnt += 1
-        return {"synced_total": created_cnt + updated_cnt, "created": created_cnt, "updated": updated_cnt}
+
+        _purge_stale_departments("ad", seen_ad_keys)
+        return {
+            "synced_total": created_cnt + updated_cnt,
+            "created": created_cnt,
+            "updated": updated_cnt,
+            "departments_synced": len(seen_ad_keys),
+        }
     finally:
         conn.unbind()
 
@@ -448,7 +653,7 @@ def verify_ad_employee_credentials(username: str, password: str) -> Tuple[Option
 
 
 def sync_feishu_directory_users() -> Dict[str, Any]:
-    """Pull enterprise personnel from Feishu Contact Directory (contact/v3/users) for asset/MCP matching."""
+    """Pull Feishu Contact v3 Department Hierarchy (`contact/v3/departments`) + Personnel (`contact/v3/users`)."""
     settings = get_provider_settings("feishu", decrypt_secret=True)
     if not settings["enabled"]:
         raise ValueError("请先启用并保存飞书企业通讯录身份源配置")
@@ -464,6 +669,13 @@ def sync_feishu_directory_users() -> Dict[str, Any]:
     if not app_id or not app_secret:
         raise ValueError("缺少飞书应用 App ID 或 App Secret")
 
+    root_key = f"fs:{dept_id}"
+    root_label = "飞书企业组织"
+    seen_fs_keys: Set[str] = {root_key}
+    dept_meta: Dict[str, Dict[str, Any]] = {
+        dept_id: {"key": root_key, "name": root_label, "parent_id": "", "order": 0}
+    }
+
     with httpx.Client(timeout=15) as client:
         tok_resp = client.post(
             f"{feishu_base}/open-apis/auth/v3/tenant_access_token/internal",
@@ -472,51 +684,166 @@ def sync_feishu_directory_users() -> Dict[str, Any]:
         if tok_resp.get("code") != 0:
             raise ValueError(f"获取飞书 tenant_access_token 失败: {tok_resp.get('msg')}")
         tenant_token = tok_resp["tenant_access_token"]
+        auth_hdr = {"Authorization": f"Bearer {tenant_token}"}
 
+        # 1. Sync Feishu Department Hierarchy (contact/v3/departments/{dept_id}/children?fetch_child=true)
+        dept_page_tok = ""
+        try:
+            while True:
+                d_params: Dict[str, Any] = {"fetch_child": "true", "page_size": 50}
+                if dept_page_tok:
+                    d_params["page_token"] = dept_page_tok
+                d_resp = client.get(
+                    f"{feishu_base}/open-apis/contact/v3/departments/{dept_id}/children",
+                    params=d_params,
+                    headers=auth_hdr,
+                ).json()
+                if d_resp.get("code") != 0:
+                    break
+                d_data = d_resp.get("data") or {}
+                found_dept_item = False
+                for ditem in d_data.get("items") or []:
+                    # Guard so generic user-only HTTP mocks don't get misread as departments
+                    od_id = str(ditem.get("open_department_id") or ditem.get("department_id") or "").strip()
+                    if not od_id or ("user_id" in ditem and "parent_department_id" not in ditem):
+                        continue
+                    found_dept_item = True
+                    p_id = str(ditem.get("parent_department_id") or dept_id).strip()
+                    d_name = str(ditem.get("name") or od_id).strip()
+                    try:
+                        d_ord = int(ditem.get("order") or 0)
+                    except Exception:
+                        d_ord = 0
+                    dept_meta[od_id] = {
+                        "key": f"fs:{od_id}",
+                        "name": d_name,
+                        "parent_id": p_id,
+                        "order": d_ord,
+                    }
+                if not found_dept_item or not d_data.get("has_more"):
+                    break
+                dept_page_tok = d_data.get("page_token") or ""
+        except Exception:
+            pass
+
+        def _compute_fs_full_path(did: str, visited: Optional[Set[str]] = None) -> str:
+            vis = visited or set()
+            if did in vis or did not in dept_meta:
+                return root_label
+            vis.add(did)
+            node = dept_meta[did]
+            pid = node["parent_id"]
+            if not pid or pid == did or pid not in dept_meta:
+                return node["name"]
+            return f"{_compute_fs_full_path(pid, vis)} / {node['name']}"
+
+        for did, meta in dept_meta.items():
+            full_p = _compute_fs_full_path(did)
+            meta["full_path"] = full_p
+            p_key = "" if did == dept_id else dept_meta.get(meta["parent_id"], dept_meta[dept_id])["key"]
+            _upsert_department(
+                identity_source="feishu",
+                dept_key=meta["key"],
+                name=meta["name"],
+                parent_key=p_key,
+                full_path=full_p,
+                order_no=meta["order"],
+                external_dn=did,
+            )
+            seen_fs_keys.add(meta["key"])
+
+        # 2. Sync Feishu Personnel across root + all discovered sub-departments
         created_cnt = 0
         updated_cnt = 0
-        page_token = ""
-        while True:
-            params: Dict[str, Any] = {"department_id": dept_id, "page_size": 50}
-            if page_token:
-                params["page_token"] = page_token
-            u_resp = client.get(
-                f"{feishu_base}/open-apis/contact/v3/users",
-                params=params,
-                headers={"Authorization": f"Bearer {tenant_token}"},
-            ).json()
-            if u_resp.get("code") != 0:
-                raise ValueError(f"读取飞书通讯录成员失败: {u_resp.get('msg')}")
+        seen_users: Set[str] = set()
+        query_dept_ids = list(dept_meta.keys())
 
-            data = u_resp.get("data") or {}
-            for item in data.get("items") or []:
-                open_id = (item.get("open_id") or "").strip()
-                user_id = (item.get("user_id") or "").strip()
-                email = (item.get("enterprise_email") or item.get("email") or "").strip()
-                name = (item.get("name") or item.get("en_name") or "飞书员工").strip()
-                uname = (email.split("@")[0] if email else user_id or f"fs_{open_id[-8:]}").strip()
-                if not uname:
-                    continue
-                res = _upsert_directory_person(
-                    username=uname,
-                    display_name=name,
-                    email=email,
-                    department=dept_id,
-                    identity_source="feishu",
-                    external_id=user_id or open_id,
-                    feishu_open_id=open_id,
-                    default_risk=default_risk,
-                )
-                if res == "created":
-                    created_cnt += 1
-                else:
-                    updated_cnt += 1
+        for q_did in query_dept_ids:
+            page_token = ""
+            while True:
+                params: Dict[str, Any] = {"department_id": q_did, "page_size": 50}
+                if page_token:
+                    params["page_token"] = page_token
+                u_resp = client.get(
+                    f"{feishu_base}/open-apis/contact/v3/users",
+                    params=params,
+                    headers=auth_hdr,
+                ).json()
+                if u_resp.get("code") != 0:
+                    if q_did == dept_id:
+                        raise ValueError(f"读取飞书通讯录成员失败: {u_resp.get('msg')}")
+                    break
 
-            if not data.get("has_more"):
-                break
-            page_token = data.get("page_token") or ""
+                data = u_resp.get("data") or {}
+                for item in data.get("items") or []:
+                    open_id = (item.get("open_id") or "").strip()
+                    user_id = (item.get("user_id") or "").strip()
+                    email = (item.get("enterprise_email") or item.get("email") or "").strip()
+                    name = (item.get("name") or item.get("en_name") or "飞书员工").strip()
+                    uname = (email.split("@")[0] if email else user_id or f"fs_{open_id[-8:]}").strip()
+                    if not uname or uname in seen_users:
+                        continue
+                    seen_users.add(uname)
 
-        return {"synced_total": created_cnt + updated_cnt, "created": created_cnt, "updated": updated_cnt}
+                    # Resolve employee's exact Feishu department from department_ids or current queried department
+                    u_dept_ids = [str(x).strip() for x in (item.get("department_ids") or []) if str(x).strip()]
+                    chosen_did = q_did
+                    for cand_did in reversed(u_dept_ids):
+                        if cand_did in dept_meta:
+                            chosen_did = cand_did
+                            break
+                        elif cand_did:
+                            # Auto-register department node if user's department_id wasn't in children list
+                            d_label = str(item.get("department_name") or cand_did).strip()
+                            dept_meta[cand_did] = {
+                                "key": f"fs:{cand_did}",
+                                "name": d_label,
+                                "parent_id": dept_id,
+                                "order": 99,
+                                "full_path": f"{root_label} / {d_label}",
+                            }
+                            _upsert_department(
+                                identity_source="feishu",
+                                dept_key=f"fs:{cand_did}",
+                                name=d_label,
+                                parent_key=root_key,
+                                full_path=f"{root_label} / {d_label}",
+                                order_no=99,
+                                external_dn=cand_did,
+                            )
+                            seen_fs_keys.add(f"fs:{cand_did}")
+                            chosen_did = cand_did
+                            break
+
+                    d_node = dept_meta.get(chosen_did, dept_meta[dept_id])
+                    res = _upsert_directory_person(
+                        username=uname,
+                        display_name=name,
+                        email=email,
+                        department=d_node["name"],
+                        dept_key=d_node["key"],
+                        dept_full_path=d_node.get("full_path", d_node["name"]),
+                        identity_source="feishu",
+                        external_id=user_id or open_id,
+                        feishu_open_id=open_id,
+                        default_risk=default_risk,
+                    )
+                    if res == "created":
+                        created_cnt += 1
+                    else:
+                        updated_cnt += 1
+
+                if not data.get("has_more"):
+                    break
+                page_token = data.get("page_token") or ""
+
+        _purge_stale_departments("feishu", seen_fs_keys)
+        return {
+            "synced_total": created_cnt + updated_cnt,
+            "created": created_cnt,
+            "updated": updated_cnt,
+            "departments_synced": len(seen_fs_keys),
+        }
 
 
 # -------------------- 3. User-to-MCP & Asset Authorization Matching --------------------
@@ -587,3 +914,131 @@ def user_can_access_asset(dir_user: Dict[str, Any], asset: Dict[str, Any]) -> bo
     if asset.get("zone") in allowed_zones:
         return True
     return False
+
+
+# -------------------- 4. Organization Tree Query & Descendant Resolution --------------------
+
+def _backfill_missing_user_dept_keys() -> None:
+    """Ensure any pre-existing directory_users rows without dept_key are linked into directory_departments."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, identity_source, department FROM directory_users WHERE dept_key IS NULL OR dept_key = ''"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for r in rows:
+        dk, fp = ensure_manual_department_hierarchy(r["identity_source"], r["department"] or "")
+        c2 = get_conn()
+        try:
+            c2.execute(
+                "UPDATE directory_users SET dept_key = ?, dept_full_path = ? WHERE id = ?",
+                (dk, fp, r["id"]),
+            )
+            c2.commit()
+        finally:
+            c2.close()
+
+
+def get_descendant_dept_keys(dept_key: str, source_filter: Optional[str] = None) -> List[str]:
+    target = (dept_key or "").strip()
+    if not target:
+        return []
+    conn = get_conn()
+    try:
+        if source_filter:
+            rows = conn.execute(
+                "SELECT dept_key, parent_key FROM directory_departments WHERE identity_source = ?",
+                (source_filter.strip().lower(),),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT dept_key, parent_key FROM directory_departments").fetchall()
+    finally:
+        conn.close()
+
+    children_map: Dict[str, List[str]] = {}
+    for r in rows:
+        pk = r["parent_key"] or ""
+        children_map.setdefault(pk, []).append(r["dept_key"])
+
+    result: List[str] = []
+    stack = [target]
+    seen: Set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        result.append(cur)
+        stack.extend(children_map.get(cur, []))
+    return result
+
+
+def build_directory_org_tree(source_filter: Optional[str] = None) -> Dict[str, Any]:
+    """Build nested AD / Feishu / Manual organizational department tree with recursive employee counts."""
+    _backfill_missing_user_dept_keys()
+    src_clean = source_filter.strip().lower() if source_filter else ""
+
+    conn = get_conn()
+    try:
+        if src_clean:
+            d_rows = conn.execute(
+                "SELECT * FROM directory_departments WHERE identity_source = ? ORDER BY order_no ASC, id ASC",
+                (src_clean,),
+            ).fetchall()
+            u_rows = conn.execute(
+                "SELECT identity_source, dept_key FROM directory_users WHERE identity_source = ?",
+                (src_clean,),
+            ).fetchall()
+        else:
+            d_rows = conn.execute(
+                "SELECT * FROM directory_departments ORDER BY identity_source ASC, order_no ASC, id ASC"
+            ).fetchall()
+            u_rows = conn.execute("SELECT identity_source, dept_key FROM directory_users").fetchall()
+    finally:
+        conn.close()
+
+    direct_counts: Dict[Tuple[str, str], int] = {}
+    for u in u_rows:
+        key_pair = (u["identity_source"], u["dept_key"] or "")
+        direct_counts[key_pair] = direct_counts.get(key_pair, 0) + 1
+
+    nodes_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for d in d_rows:
+        pair = (d["identity_source"], d["dept_key"])
+        nodes_by_pair[pair] = {
+            "id": d["id"],
+            "identity_source": d["identity_source"],
+            "dept_key": d["dept_key"],
+            "name": d["name"],
+            "parent_key": d["parent_key"] or "",
+            "full_path": d["full_path"] or d["name"],
+            "order_no": d["order_no"],
+            "direct_count": direct_counts.get(pair, 0),
+            "member_count": 0,
+            "children": [],
+        }
+
+    roots: List[Dict[str, Any]] = []
+    for pair, node in nodes_by_pair.items():
+        src = node["identity_source"]
+        pk = node["parent_key"]
+        if pk and (src, pk) in nodes_by_pair and pk != node["dept_key"]:
+            nodes_by_pair[(src, pk)]["children"].append(node)
+        else:
+            roots.append(node)
+
+    def _sum_counts(n: Dict[str, Any]) -> int:
+        total = n["direct_count"] + sum(_sum_counts(ch) for ch in n["children"])
+        n["member_count"] = total
+        return total
+
+    for rt in roots:
+        _sum_counts(rt)
+
+    return {
+        "total_departments": len(nodes_by_pair),
+        "total_users": len(u_rows),
+        "trees": roots,
+    }

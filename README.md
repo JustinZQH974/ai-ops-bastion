@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -76,6 +76,11 @@
 - **全局一键紧急熔断开关（Kill-Switch）与失控连续违规自动熔断（Auto-Breaker）**：管控台顶部栏常驻一键紧急熔断按钮，1 秒暂停所有外部智能体通道；同时当某智能体在时间窗内连续高危阻断达阈值时自动冻结其 Token。
 - **高交互蜜罐诱捕资产（Canary Honeypot `is_honeypot`）**：支持将诱饵主机/数据库标记为蜜罐资产；一旦被劫持或越权探测的智能体触碰蜜罐，立即阻断并自动永久冻结其 MCP Token。
 - **JIT 限时动态提权（`jit_grants`）+ 生产变更时间窗 + 配置文件变更前后 Unified Diff 快照（`config_snapshots`）+ Syslog/CEF 异地 SIEM 实时外发**。
+
+### 12. 科学分组布局、统一系统配置中心、AD/飞书多级组织架构树同步与资产全字段编辑 (`v1.1.0+`)
+- **四域分组式粘性侧边栏导航**：按「监控与资产 / 组织与授权 / 安全与审计 / 平台管理」重构信息架构，新增独立 **「系统配置中心」** 菜单，统一收拢系统安全合规基线、AI 原生防御与网关参数、AD/飞书身份源与飞书 MFA 机器人对接、4 套可视化主题外观卡片及关于与版本演进说明。
+- **AD 与飞书多级组织架构树一致性同步**：自动同步 Active Directory 的多级 `OU` 组织单元与部门层级，以及飞书企业通讯录 `contact/v3/departments` 多级部门树，在「组织架构与人员授权」提供左侧树状组织导航联动筛选。
+- **多协议资产全字段编辑**：纳管资产列表支持点击「编辑」随时修改连接地址、端口、协议扩展参数、安全域、启停状态及局部更新或保留加密凭据。
 
 ---
 

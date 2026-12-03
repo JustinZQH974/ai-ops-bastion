@@ -100,7 +100,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.0.0"
+        assert h.json()["version"] == "1.1.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -852,7 +852,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.0.0"
+        assert data["version"] == "v1.1.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1397,6 +1397,203 @@ def test_v100_ai_native_defense_prompt_firewall_llm_proxy_jit_honeypot_and_kill_
         assert len(snapshots) >= 1
         assert "allowlist.conf" in snapshots[0]["target_path"]
 
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
+    from app.database import get_asset_with_decrypted_creds
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Verify Layout Refactoring & Unified System Configuration Menu + About/Release Notes API
+        html_doc = client.get("/").text
+        for required_id in (
+            'id="tab-settings"',
+            'id="settings-pane-general"',
+            'id="settings-pane-identity"',
+            'id="settings-pane-theme"',
+            'id="settings-pane-about"',
+            'id="org-tree-container"',
+        ):
+            assert required_id in html_doc
+
+        about = client.get("/api/system/about", headers=admin_hdr)
+        assert about.status_code == 200
+        about_json = about.json()
+        assert about_json["tag"] == "v1.1.0"
+        assert len(about_json["release_notes"]) >= 5
+        assert about_json["release_notes"][0]["version"] == "v1.1.0"
+
+        # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
+        ou_infra = MagicMock()
+        ou_infra.entry_dn = "OU=Infra,DC=example,DC=com"
+        ou_infra.ou = "Infra"
+        ou_infra.sAMAccountName = ""
+
+        ou_sec = MagicMock()
+        ou_sec.entry_dn = "OU=SecOps,OU=Infra,DC=example,DC=com"
+        ou_sec.ou = "SecOps"
+        ou_sec.sAMAccountName = ""
+
+        ad_user = MagicMock()
+        ad_user.entry_dn = "CN=Sun Qi,OU=DBA,OU=Infra,DC=example,DC=com"
+        ad_user.sAMAccountName = "sunqi"
+        ad_user.userPrincipalName = "sunqi@example.com"
+        ad_user.displayName = "孙琦"
+        ad_user.mail = "sunqi@example.com"
+        ad_user.department = "核心数据库组"
+
+        mock_ad_conn = MagicMock()
+
+        def _ad_search_side_effect(*args, **kwargs):
+            flt = kwargs.get("search_filter", "")
+            if "organizationalUnit" in flt:
+                mock_ad_conn.entries = [ou_infra, ou_sec]
+            else:
+                mock_ad_conn.entries = [ad_user]
+            return True
+
+        mock_ad_conn.search.side_effect = _ad_search_side_effect
+        with patch("app.iam._build_ldap_server", return_value=MagicMock()), patch(
+            "app.iam.Connection", return_value=mock_ad_conn
+        ):
+            ad_sync = client.post("/api/directory/sync/ad", headers=admin_hdr)
+            assert ad_sync.status_code == 200
+            assert ad_sync.json()["departments_synced"] >= 4
+
+        ad_tree = client.get("/api/directory/org-tree?source=ad", headers=admin_hdr).json()
+        assert ad_tree["total_departments"] >= 4
+        root_ad = ad_tree["trees"][0]
+        assert root_ad["name"] == "example.com"
+        infra_node = next(ch for ch in root_ad["children"] if ch["name"] == "Infra")
+        child_names = {ch["name"] for ch in infra_node["children"]}
+        assert {"SecOps", "DBA"}.issubset(child_names)
+
+        # Recursive parent-department filter returns employees inside nested child departments!
+        infra_users = client.get(
+            f"/api/directory/users?source=ad&dept_key={infra_node['dept_key']}",
+            headers=admin_hdr,
+        ).json()
+        assert any(u["username"] == "sunqi" and "Infra / DBA / 核心数据库组" in u["dept_full_path"] for u in infra_users)
+
+        # 3. Verify Multi-Level Feishu Contact v3 Department Tree Sync
+        mock_fs = MagicMock()
+        mock_fs.__enter__.return_value = mock_fs
+        mock_fs.post.return_value = MagicMock(json=lambda: {"code": 0, "tenant_access_token": "tat_v110"})
+
+        def _fs_get_side_effect(url, params=None, headers=None):
+            if "/departments/" in url:
+                return MagicMock(
+                    json=lambda: {
+                        "code": 0,
+                        "data": {
+                            "has_more": False,
+                            "items": [
+                                {"open_department_id": "od_rd", "parent_department_id": "0", "name": "技术研发中心", "order": 1},
+                                {"open_department_id": "od_sre", "parent_department_id": "od_rd", "name": "云原生SRE组", "order": 2},
+                            ],
+                        },
+                    }
+                )
+            did = (params or {}).get("department_id", "0")
+            if did == "od_sre":
+                return MagicMock(
+                    json=lambda: {
+                        "code": 0,
+                        "data": {
+                            "has_more": False,
+                            "items": [
+                                {
+                                    "open_id": "ou_fs_sre_88",
+                                    "user_id": "zhoujie",
+                                    "name": "周杰",
+                                    "email": "zhoujie@example.com",
+                                    "department_ids": ["od_rd", "od_sre"],
+                                }
+                            ],
+                        },
+                    }
+                )
+            return MagicMock(json=lambda: {"code": 0, "data": {"has_more": False, "items": []}})
+
+        mock_fs.get.side_effect = _fs_get_side_effect
+        with patch("app.iam.httpx.Client", return_value=mock_fs):
+            fs_sync = client.post("/api/directory/sync/feishu", headers=admin_hdr)
+            assert fs_sync.status_code == 200
+            assert fs_sync.json()["departments_synced"] == 3
+            assert fs_sync.json()["created"] == 1
+
+        fs_tree = client.get("/api/directory/org-tree?source=feishu", headers=admin_hdr).json()
+        rd_node = fs_tree["trees"][0]["children"][0]
+        assert rd_node["name"] == "技术研发中心"
+        assert rd_node["member_count"] == 1
+        assert rd_node["children"][0]["name"] == "云原生SRE组"
+
+        # Filtering by parent Feishu department od_rd returns zhoujie from child od_sre
+        rd_users = client.get("/api/directory/users?source=feishu&dept_key=fs:od_rd", headers=admin_hdr).json()
+        assert len(rd_users) == 1 and rd_users[0]["username"] == "zhoujie"
+        assert "技术研发中心 / 云原生SRE组" in rd_users[0]["dept_full_path"]
+
+        # 4. Verify Full Asset Editing (fixing mistyped host/port/DB while preserving encrypted password, then rotating password)
+        wrong_asset = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "typo-mysql-node",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.250",
+                "port": 3307,
+                "zone": "staging",
+                "credentials": {"username": "db_user_typo", "password": "OriginalEncryptedPassword!"},
+                "extra_config": {"db_engine": "mysql", "database": "wrong_db"},
+            },
+        ).json()
+        aid = wrong_asset["id"]
+
+        # Edit host, port, username, zone & database WITHOUT re-entering password (empty string keeps stored secret!)
+        edited_1 = client.put(
+            f"/api/assets/{aid}",
+            headers=admin_hdr,
+            json={
+                "name": "prod-mysql-primary",
+                "host": "198.51.100.188",
+                "port": 3306,
+                "zone": "prod-db",
+                "credentials": {"username": "dba_prod", "password": ""},
+                "extra_config": {"db_engine": "mysql", "database": "billing_prod"},
+                "description": "已修正连接地址与库名",
+            },
+        )
+        assert edited_1.status_code == 200
+        e1_data = edited_1.json()
+        assert e1_data["name"] == "prod-mysql-primary"
+        assert e1_data["host"] == "198.51.100.188"
+        assert e1_data["port"] == 3306
+        assert e1_data["extra_config"]["database"] == "billing_prod"
+        assert e1_data["credential_summary"]["username"] == "dba_prod"
+        assert e1_data["credential_summary"]["has_password"] is True
+
+        # Confirm decrypted credentials preserved original password while updating username
+        _, dec_after_1 = get_asset_with_decrypted_creds(aid)
+        assert dec_after_1["username"] == "dba_prod"
+        assert dec_after_1["password"] == "OriginalEncryptedPassword!"
+
+        # Edit again with a new password -> overwrites stored password cleanly
+        edited_2 = client.put(
+            f"/api/assets/{aid}",
+            headers=admin_hdr,
+            json={"credentials": {"username": "dba_prod", "password": "RotatedNewPassword2026!"}},
+        )
+        assert edited_2.status_code == 200
+        _, dec_after_2 = get_asset_with_decrypted_creds(aid)
+        assert dec_after_2["password"] == "RotatedNewPassword2026!"
+
+        # Verify MLPS 2.0 Hash Chain remains 100% valid after all v1.1.0 operations
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0

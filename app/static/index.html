@@ -81,12 +81,13 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.0.0</span>
+            <span id="sidebar-version" class="version-pill">v1.1.0</span>
           </div>
         </div>
         <ul class="nav-list">
+          <li class="nav-group-label">监控与资产</li>
           <li>
-            <button class="nav-btn active" data-tab="dashboard">
+            <button class="nav-btn active" data-tab="dashboard" data-group="监控与资产">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>
                 <span>全景监控 Dashboard</span>
@@ -94,31 +95,25 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="overview">
-              <span class="nav-btn-inner">
-                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-                <span>策略演练沙箱</span>
-              </span>
-            </button>
-          </li>
-          <li>
-            <button class="nav-btn" data-tab="assets">
+            <button class="nav-btn" data-tab="assets" data-group="监控与资产">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
                 <span>多协议设备与数据库</span>
               </span>
             </button>
           </li>
+
+          <li class="nav-group-label">组织与授权</li>
           <li>
-            <button class="nav-btn" data-tab="directory">
+            <button class="nav-btn" data-tab="directory" data-group="组织与授权">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><polyline points="17 11 19 13 23 9"/></svg>
-                <span>人员与资产授权匹配</span>
+                <span>组织架构与人员授权</span>
               </span>
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="agents">
+            <button class="nav-btn" data-tab="agents" data-group="组织与授权">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></svg>
                 <span>智能体 MCP 授权</span>
@@ -126,7 +121,17 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="guardrails">
+            <button class="nav-btn" data-tab="aidefense" data-group="组织与授权">
+              <span class="nav-btn-inner">
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>JIT 限时提权与快照</span>
+              </span>
+            </button>
+          </li>
+
+          <li class="nav-group-label">安全与审计</li>
+          <li>
+            <button class="nav-btn" data-tab="guardrails" data-group="安全与审计">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
                 <span>高危操作自动拦截</span>
@@ -134,15 +139,15 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="aidefense">
+            <button class="nav-btn" data-tab="overview" data-group="安全与审计">
               <span class="nav-btn-inner">
-                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
-                <span>AI 原生防御与 JIT 授权</span>
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>策略演练沙箱</span>
               </span>
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="skills">
+            <button class="nav-btn" data-tab="skills" data-group="安全与审计">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
                 <span>运维 Skill 规范库</span>
@@ -150,7 +155,7 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="approvals">
+            <button class="nav-btn" data-tab="approvals" data-group="安全与审计">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
                 <span>四眼复核审批中心</span>
@@ -159,7 +164,7 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="replays">
+            <button class="nav-btn" data-tab="replays" data-group="安全与审计">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 <span>MCP 对接与对话回放</span>
@@ -167,26 +172,36 @@
             </button>
           </li>
           <li>
-            <button class="nav-btn" data-tab="audits">
+            <button class="nav-btn" data-tab="audits" data-group="安全与审计">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
                 <span>等保2.0哈希链审计</span>
               </span>
             </button>
           </li>
+
+          <li class="nav-group-label">平台管理</li>
           <li id="nav-iam-item">
-            <button class="nav-btn" data-tab="iam">
+            <button class="nav-btn" data-tab="iam" data-group="平台管理">
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                <span>RBAC角色与多因素认证</span>
+                <span>RBAC 角色与本地账号</span>
+              </span>
+            </button>
+          </li>
+          <li id="nav-settings-item">
+            <button class="nav-btn" data-tab="settings" data-group="平台管理">
+              <span class="nav-btn-inner">
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span>系统配置中心</span>
               </span>
             </button>
           </li>
         </ul>
       </div>
 
-      <div style="border-top: 1px solid var(--border); padding-top: 14px;">
-        <div id="current-user-card" style="background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 11px;margin-bottom:10px;font-size:12px;">
+      <div style="border-top: 1px solid var(--border); padding-top: 12px; margin-top: 10px;">
+        <div id="current-user-card" style="background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 11px;margin-bottom:9px;font-size:12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong id="cu-name">-</strong>
             <span id="cu-role" class="pill pill-l1">admin</span>
@@ -204,36 +219,29 @@
     </aside>
 
     <div class="content-shell">
-      <!-- 全局顶部栏（多套 UI 界面实时切换器 + 遥测时钟） -->
+      <!-- 全局顶部栏（当前视图导航面包屑 + 网关状态 + 一键紧急熔断 + 系统配置快捷入口） -->
       <header class="app-topbar">
-        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          <div class="live-indicator">
+        <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
+          <div id="topbar-breadcrumb" class="topbar-breadcrumb">
+            <span class="crumb-group">监控与资产</span>
+            <span style="color:var(--border-strong);">/</span>
+            <span>全景监控 Dashboard</span>
+          </div>
+          <div class="live-indicator" style="border-left:1px solid var(--border);padding-left:14px;">
             <span id="topbar-pulse-dot" class="pulse-dot" aria-hidden="true"></span>
             <span id="topbar-gw-status">MCP GATEWAY ONLINE</span>
             <span>·</span>
             <span id="topbar-updated-at">同步就绪</span>
           </div>
-          <button type="button" id="topbar-killswitch-btn" class="btn btn-danger btn-sm" onclick="toggleGlobalKillSwitch()" title="紧急情况下一键冻结或恢复全部外部智能体 MCP 与 LLM 代理流量">
-            一键紧急熔断 (Kill-Switch)
-          </button>
         </div>
 
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--text-muted);font-weight:600;">UI 界面风格：</span>
-          <div class="theme-switcher" role="group" aria-label="切换UI界面风格">
-            <button type="button" class="theme-chip" data-set-theme="tactical-dark" onclick="applyTheme('tactical-dark')">
-              <span class="swatch-dot" style="background:#3b82f6;"></span>深空指挥
-            </button>
-            <button type="button" class="theme-chip" data-set-theme="enterprise-light" onclick="applyTheme('enterprise-light')">
-              <span class="swatch-dot" style="background:#2563eb;border:1px solid #94a3b8;"></span>极简亮白
-            </button>
-            <button type="button" class="theme-chip" data-set-theme="aurora-glass" onclick="applyTheme('aurora-glass')">
-              <span class="swatch-dot" style="background:#06b6d4;"></span>极光玻璃
-            </button>
-            <button type="button" class="theme-chip" data-set-theme="cyber-matrix" onclick="applyTheme('cyber-matrix')">
-              <span class="swatch-dot" style="background:#00e676;"></span>矩阵终端
-            </button>
-          </div>
+          <button type="button" id="topbar-killswitch-btn" class="btn btn-danger btn-sm" onclick="toggleGlobalKillSwitch()" title="紧急情况下一键冻结或恢复全部外部智能体 MCP 与 LLM 代理流量">
+            一键紧急熔断 (Kill-Switch)
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openSettingsSubtab('theme')" title="前往系统配置切换界面主题、身份源或查看版本说明">
+            系统配置 · 主题外观
+          </button>
         </div>
       </header>
 
@@ -482,165 +490,78 @@
           </div>
         </section>
 
-        <!-- Tab 2.5: Personnel-to-Asset & MCP Authorization Matching (AD / Feishu Directory) -->
+        <!-- Tab 2.5: Organization Tree + Personnel-to-Asset & MCP Authorization Matching -->
         <section id="tab-directory" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>企业人员与资产 / MCP 授权匹配中心</h2>
-              <p>对接 AD 域与飞书通讯录同步企业人员，按用户精细化授权其可调用的 MCP 工具、可访问的设备/数据库资产及身份核验策略</p>
+              <h2>企业组织架构与人员授权匹配中心</h2>
+              <p>实时同步 AD 域（OU/部门）与飞书通讯录多级部门树，按组织架构与员工精细化授权可用 MCP 工具与关联设备/数据库</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <select id="dir-source-filter" onchange="loadDirectoryCenter()" style="width:150px;">
-                <option value="">全部人员来源</option>
-                <option value="ad">AD 域控人员</option>
-                <option value="feishu">飞书通讯录人员</option>
-                <option value="manual">手工预置人员</option>
-              </select>
-              <input type="text" id="dir-kw-filter" placeholder="搜索姓名 / 域账号 / 邮箱 / 部门..." style="width:210px;" />
-              <button class="btn btn-secondary" onclick="loadDirectoryCenter()">查询</button>
+              <button class="btn btn-secondary btn-sm" onclick="syncAdDirectoryNow()" title="立即从 AD 域拉取最新 OU 组织架构与人员">同步 AD 架构</button>
+              <button class="btn btn-secondary btn-sm" onclick="syncFeishuDirectoryNow()" title="立即从飞书通讯录拉取多级部门树与成员">同步飞书架构</button>
+              <button class="btn btn-secondary btn-sm" onclick="openSettingsSubtab('identity')">配置对接身份源</button>
               <button id="btn-add-dir-user" class="btn btn-primary" onclick="openDirectoryUserModal()">+ 新增人员授权</button>
             </div>
           </div>
 
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>人员 — MCP 工具 — 设备资产授权匹配矩阵</span>
-              <span class="mono" style="font-size:12px;color:var(--text-muted);" id="dir-count-badge">共 0 名授权人员</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>员工姓名 / 账号标识</th>
-                    <th>身份来源</th>
-                    <th>部门 / 邮箱</th>
-                    <th>最高风险</th>
-                    <th>授权可用 MCP 工具</th>
-                    <th>匹配授权资产 / 安全域</th>
-                    <th>调用核验策略</th>
-                    <th>状态</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="dir-users-tbody"></tbody>
-              </table>
-            </div>
-          </div>
+          <div class="org-directory-layout">
+            <!-- 左侧：与身份源一致的多级组织架构树 -->
+            <aside class="org-tree-panel" aria-label="企业组织架构树">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <strong style="font-size:13.5px;">组织架构树</strong>
+                <span id="org-dept-total-badge" class="mono" style="font-size:11.5px;color:var(--text-muted);">0 个部门</span>
+              </div>
 
-          <div id="dir-sync-panels" class="iam-providers-grid">
-            <div class="panel-box">
-              <div class="panel-title">
-                <span>Active Directory (LDAP) 人员目录同步与域口令核验</span>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
-                  <input type="checkbox" id="ad-enabled" /> 启用 AD 人员目录
-                </label>
+              <div class="org-source-tabs" role="tablist" aria-label="按身份源筛选组织树">
+                <button type="button" class="org-src-btn active" data-org-src="" onclick="selectOrgSourceFilter('')">全部</button>
+                <button type="button" class="org-src-btn" data-org-src="ad" onclick="selectOrgSourceFilter('ad')">AD域</button>
+                <button type="button" class="org-src-btn" data-org-src="feishu" onclick="selectOrgSourceFilter('feishu')">飞书</button>
+                <button type="button" class="org-src-btn" data-org-src="manual" onclick="selectOrgSourceFilter('manual')">自建</button>
               </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>域控服务器地址 (ldap:// 或 ldaps://)</label>
-                  <input type="text" id="ad-server" placeholder="ldap://ad.example.com:389" />
-                </div>
-                <div class="form-group">
-                  <label>员工身份核验绑定模式</label>
-                  <select id="ad-mode">
-                    <option value="search_bind">Search + Bind（服务账号检索绑定，推荐）</option>
-                    <option value="upn_direct">UPN 直连绑定（user@domain）</option>
-                    <option value="ntlm_direct">NTLM 域直连（DOMAIN\user）</option>
-                  </select>
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>Base DN（企业组织架构基准目录）</label>
-                  <input type="text" id="ad-basedn" placeholder="DC=example,DC=com" />
-                </div>
-                <div class="form-group">
-                  <label>人员批量同步 LDAP 过滤器</label>
-                  <input type="text" id="ad-sync-filter" placeholder="(&(objectClass=person)(objectClass=user))" />
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>只读检索服务账号 Bind DN</label>
-                  <input type="text" id="ad-binddn" placeholder="CN=svc_ldap,CN=Users,DC=example,DC=com" />
-                </div>
-                <div class="form-group">
-                  <label>Bind 服务密码 <span id="ad-secret-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="ad-bindpw" placeholder="留空则保持已加密密码不变" />
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>单用户检索过滤器（用于实时域口令核验）</label>
-                  <input type="text" id="ad-filter" placeholder="(|(sAMAccountName={username})(userPrincipalName={username}))" />
-                </div>
-                <div class="form-group">
-                  <label>UPN 后缀 或 NTLM 域名（直连模式选填）</label>
-                  <input type="text" id="ad-domain-hint" placeholder="如 @example.com 或 CORP" />
-                </div>
-              </div>
-              <div class="form-group">
-                <label>新同步员工默认最高风险等级（初始零信任：默认不挂载任何生产设备，需管理员勾选赋权）</label>
-                <select id="ad-default-risk">
-                  <option value="L1">L1 — 仅只读诊断</option>
-                  <option value="L2">L2 — 允许探测预检</option>
-                  <option value="L3">L3 — 允许提交变更</option>
-                </select>
-              </div>
-              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;">
-                <div style="display:flex;gap:8px;">
-                  <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
-                  <button class="btn btn-secondary" onclick="openVerifyAdEmployeeModal()">核验 AD 员工凭据</button>
-                </div>
-                <div style="display:flex;gap:8px;">
-                  <button class="btn btn-secondary" onclick="saveAdSettings()">保存 AD 目录配置</button>
-                  <button class="btn btn-primary" onclick="syncAdDirectoryNow()">立即从 AD 同步人员</button>
-                </div>
-              </div>
-            </div>
 
-            <div class="panel-box">
+              <!-- 保留隐藏 select 供兼容逻辑同步读取 -->
+              <select id="dir-source-filter" class="hidden" onchange="loadDirectoryCenter()">
+                <option value="">全部</option>
+                <option value="ad">AD</option>
+                <option value="feishu">飞书</option>
+                <option value="manual">自建</option>
+              </select>
+
+              <div id="org-tree-container" class="org-tree-scroll"></div>
+            </aside>
+
+            <!-- 右侧：人员 — MCP 工具 — 资产授权匹配矩阵 -->
+            <div class="panel-box" style="margin-bottom:0;">
               <div class="panel-title">
-                <span>飞书企业通讯录 (Contact v3) 人员目录同步</span>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
-                  <input type="checkbox" id="fs-enabled" /> 启用飞书人员目录
-                </label>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>飞书企业自建应用 App ID</label>
-                  <input type="text" id="fs-appid" placeholder="cli_xxxxxxxxxxxx" />
+                <div>
+                  <span>人员 — MCP 工具 — 设备资产授权匹配矩阵</span>
+                  <div id="dir-active-dept-banner" style="font-size:12px;color:var(--primary);font-weight:500;margin-top:2px;">当前范围：全部组织架构节点</div>
                 </div>
-                <div class="form-group">
-                  <label>飞书 App Secret <span id="fs-secret-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="fs-secret" placeholder="留空则保持已加密密钥不变" />
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <input type="text" id="dir-kw-filter" placeholder="搜索姓名 / 账号 / 邮箱 / 部门路径..." style="width:220px;" />
+                  <button class="btn btn-secondary btn-sm" onclick="loadDirectoryUsersOnly()">检索</button>
+                  <span class="mono" style="font-size:12px;color:var(--text-muted);" id="dir-count-badge">共 0 名人员</span>
                 </div>
               </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label>同步部门 ID（0 代表根部门全员通讯录）</label>
-                  <input type="text" id="fs-dept" value="0" placeholder="0" />
-                </div>
-                <div class="form-group">
-                  <label>飞书开放平台接口地址</label>
-                  <input type="text" id="fs-baseurl" value="https://open.feishu.cn" />
-                </div>
-              </div>
-              <div class="form-group">
-                <label>新同步飞书成员默认最高风险等级（自动记录 open_id 用于人员匹配与动态码推送）</label>
-                <select id="fs-default-risk">
-                  <option value="L1">L1 — 仅只读诊断</option>
-                  <option value="L2">L2 — 允许探测预检</option>
-                  <option value="L3">L3 — 允许提交变更</option>
-                </select>
-              </div>
-              <div class="login-arch-note" style="margin-top:6px;">
-                提示：请在飞书开放平台为该自建应用开通「以应用身份读取通讯录 (`contact:user.base:readonly`)」权限。同步后即可为每位飞书员工勾选允许调用的 MCP 工具及关联设备。
-              </div>
-              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-                <button class="btn btn-secondary" onclick="saveFeishuSettings()">保存飞书目录配置</button>
-                <button class="btn btn-primary" onclick="syncFeishuDirectoryNow()">立即从飞书同步人员</button>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>员工姓名 / 账号标识</th>
+                      <th>身份来源</th>
+                      <th>所属组织架构 / 邮箱</th>
+                      <th>最高风险</th>
+                      <th>授权可用 MCP 工具</th>
+                      <th>匹配授权资产 / 安全域</th>
+                      <th>调用核验策略</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dir-users-tbody"></tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -755,95 +676,17 @@
           </div>
         </section>
 
-        <!-- Tab 3.8: AI-Native Defense, LLM Proxy, JIT Grants & Config Diff Snapshots -->
+        <!-- Tab 3.8: JIT Ephemeral Grants & Pre/Post Config Diff Snapshots -->
         <section id="tab-aidefense" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>AI 原生纵深防御、透明全上下文代理与 JIT 限时动态授权</h2>
-              <p>面向智能体运维场景打造：双向提示词注入防火墙、失控连续违规自动熔断、高交互蜜罐诱捕、/llm/v1 透明全上下文录制、JIT 限时提权与变更前后 Diff 快照</p>
+              <h2>JIT 限时动态提权与配置文件变更快照中心</h2>
+              <p>实施「零常驻特权（Just-In-Time）」临时工单提权（到期自动回收），并对受控文件修改自动生成变更前后 Unified Diff 快照对比</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn btn-secondary" onclick="loadAiDefenseCenter()">刷新状态</button>
+              <button class="btn btn-secondary" onclick="openSettingsSubtab('general')">前往系统配置调整 AI 防火墙与网关</button>
+              <button class="btn btn-secondary" onclick="loadAiDefenseCenter()">刷新台账</button>
               <button class="btn btn-primary" onclick="openCreateJitModal()">+ 签发 JIT 限时动态提权</button>
-            </div>
-          </div>
-
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>AI 原生安全引擎、生产变更时间窗、/llm/v1 代理网关与 Syslog 外发策略</span>
-              <span id="af-kill-pill" class="pill pill-l1">正常放行态</span>
-            </div>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-bottom:16px;">
-              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
-                <input type="checkbox" id="af-prompt-fw" /> 启用正向提示词注入与越狱防火墙（扫描用户提问、工具参数与 /llm/v1 消息流）
-              </label>
-              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
-                <input type="checkbox" id="af-indirect-clean" /> 启用间接提示词注入清洗（自动剥离服务器日志/数据库返回内容中的恶意劫持指令）
-              </label>
-              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
-                <input type="checkbox" id="af-honeypot-freeze" /> 高交互蜜罐诱捕自动冻结（智能体一旦触碰蜜罐资产立即自动禁用其 MCP Token）
-              </label>
-              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
-                <input type="checkbox" id="af-auto-breaker" /> 失控智能体连续违规自动熔断（时间窗内高危阻断超阈值自动冻结 Token）
-              </label>
-            </div>
-
-            <div class="form-row">
-              <div class="form-group">
-                <label>失控自动熔断阈值（5 分钟内连续高危阻断次数）</label>
-                <input type="number" id="af-breaker-thresh" value="6" min="2" max="50" />
-              </div>
-              <div class="form-group">
-                <label style="display:flex;align-items:center;justify-content:space-between;">
-                  <span>生产变更维护时间窗限制 (L3 变更仅允许在窗口内执行)</span>
-                  <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-                    <input type="checkbox" id="af-win-enabled" /> 启用时间窗管控
-                  </span>
-                </label>
-                <div style="display:flex;gap:8px;align-items:center;">
-                  <input type="text" id="af-win-start" value="16:00" placeholder="16:00" class="mono" />
-                  <span>至 (UTC)</span>
-                  <input type="text" id="af-win-end" value="22:00" placeholder="22:00" class="mono" />
-                </div>
-              </div>
-            </div>
-
-            <div class="form-row">
-              <div class="form-group">
-                <label>OpenAI 兼容透明全上下文审计代理 (/llm/v1) 上游大模型 Base URL</label>
-                <input type="text" id="af-llm-url" placeholder="https://api.openai.com/v1 或企业私有 vLLM / Ollama 地址" />
-              </div>
-              <div class="form-group">
-                <label>上游大模型 API Key（加密托管，智能体仅需持堡垒机 Token 访问 /llm/v1） <span id="af-llm-key-hint" style="color:var(--emerald);"></span></label>
-                <input type="password" id="af-llm-key" placeholder="留空保持已加密密钥不变" />
-              </div>
-            </div>
-
-            <div class="form-row">
-              <div class="form-group">
-                <label style="display:flex;align-items:center;justify-content:space-between;">
-                  <span>等保 2.0 异地 SIEM 态势感知实时审计外发 (RFC 5424 / CEF)</span>
-                  <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-                    <input type="checkbox" id="af-syslog-enabled" /> 启用 Syslog 外发
-                  </span>
-                </label>
-                <input type="text" id="af-syslog-host" placeholder="siem.example.com" />
-              </div>
-              <div class="form-group">
-                <label>Syslog 端口与传输协议</label>
-                <div style="display:flex;gap:8px;">
-                  <input type="number" id="af-syslog-port" value="514" min="1" max="65535" style="flex:1;" />
-                  <select id="af-syslog-proto" style="flex:1;">
-                    <option value="udp">UDP (低延迟无阻塞)</option>
-                    <option value="tcp">TCP (可靠传输)</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div style="display:flex;justify-content:flex-end;">
-              <button class="btn btn-primary" onclick="saveAiDefenseForm()">保存 AI 原生防御与代理网关配置</button>
             </div>
           </div>
 
@@ -1089,12 +932,12 @@
           </div>
         </section>
 
-        <!-- Tab 8: Custom RBAC Roles, Console Accounts & Multi-Factor Auth -->
+        <!-- Tab 8: Custom RBAC Roles & Local Console Accounts -->
         <section id="tab-iam" class="tab-section hidden">
           <div class="page-header">
             <div>
-              <h2>RBAC 自定义角色、平台账号与多因素认证（MFA）管控中心</h2>
-              <p>支持三权分立细粒度自定义 RBAC 角色、控制台 TOTP 双因子身份鉴别，以及智能体调用层飞书机器人动态验证码二次认证</p>
+              <h2>RBAC 自定义角色与平台本地管理账号</h2>
+              <p>支持三权分立预置角色与 18 项权限点自定义岗位角色，管控台本地账号支持绑定 RFC 6238 TOTP 双因子身份验证</p>
             </div>
             <div style="display:flex;gap:8px;">
               <button class="btn btn-secondary" onclick="openRbacRoleModal()">+ 新建自定义 RBAC 角色</button>
@@ -1146,86 +989,429 @@
               </table>
             </div>
           </div>
+        </section>
 
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>智能体调用 MCP 飞书动态码 MFA 二次认证（默认关闭，管理员可随时开关）</span>
-              <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--primary);font-weight:700;">
-                <input type="checkbox" id="mfa-enabled" /> 启用 MCP 飞书动态 MFA 二次认证
-              </label>
+        <!-- Tab 9: Unified System Configuration Center (系统自身配置 / 对接身份源 / 主题外观 / 关于与版本说明) -->
+        <section id="tab-settings" class="tab-section hidden">
+          <div class="page-header">
+            <div>
+              <h2>系统配置中心</h2>
+              <p>集中管理平台自身安全合规基线、AI 原生防御与网关参数、AD/飞书身份源与动态 MFA 对接、UI 主题外观，以及系统关于与版本演进说明</p>
             </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label>MFA 拦截触发范围</label>
-                <select id="mfa-scope">
-                  <option value="all_tools">全部 MCP 工具调用前触发（验证通过后解锁当前会话）</option>
-                  <option value="l2_l3_only">仅 L2 探测与 L3 变更类工具调用时触发</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>认证通过后免重复输码时长（分钟，填 0 代表每次操作一单一验）</label>
-                <input type="number" id="mfa-ttl" value="30" min="0" max="1440" />
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label>飞书机器人验证码推送方式</label>
-                <select id="mfa-bot-mode" onchange="onMfaBotModeChange()">
-                  <option value="webhook">飞书群自定义机器人 Webhook（推荐，开箱即用）</option>
-                  <option value="app_bot">飞书企业自建应用机器人私聊推送（自动按匹配人员的飞书 OpenID / 邮箱推送）</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>6 位动态验证码有效时间（秒）</label>
-                <input type="number" id="mfa-exp" value="300" min="60" max="1800" />
-              </div>
-            </div>
+          </div>
 
-            <div id="mfa-webhook-fields" class="form-row">
-              <div class="form-group">
-                <label>飞书自定义机器人 Webhook URL <span id="mfa-wh-hint" style="color:var(--emerald);"></span></label>
-                <input type="password" id="mfa-webhook-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx（留空保持已加密地址不变）" />
-              </div>
-              <div class="form-group">
-                <label>Webhook 签名校验密钥 Sign Secret（可选） <span id="mfa-sign-hint" style="color:var(--emerald);"></span></label>
-                <input type="password" id="mfa-webhook-secret" placeholder="若机器人开启了签名校验请填写（留空保持不变）" />
-              </div>
-            </div>
+          <div class="settings-subnav" role="tablist" aria-label="系统配置子菜单">
+            <button type="button" class="settings-tab-btn active" data-subtab="general" onclick="openSettingsSubtab('general')">
+              <svg class="icon-svg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>系统自身配置</span>
+            </button>
+            <button type="button" id="subtab-btn-identity" class="settings-tab-btn" data-subtab="identity" onclick="openSettingsSubtab('identity')">
+              <svg class="icon-svg" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6"/><path d="M23 11h-6"/></svg>
+              <span>对接身份源与 MFA 通道</span>
+            </button>
+            <button type="button" class="settings-tab-btn" data-subtab="theme" onclick="openSettingsSubtab('theme')">
+              <svg class="icon-svg" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+              <span>界面主题外观</span>
+            </button>
+            <button type="button" class="settings-tab-btn" data-subtab="about" onclick="openSettingsSubtab('about')">
+              <svg class="icon-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span>关于与版本说明</span>
+            </button>
+          </div>
 
-            <div id="mfa-appbot-fields" class="hidden">
-              <div class="form-row">
+          <!-- Sub-pane 1: 系统自身配置 -->
+          <div id="settings-pane-general" class="settings-subpane">
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>平台全局安全合规与审计基线策略（等保 2.0）</span>
+              </div>
+              <div class="form-row" style="align-items:center;">
                 <div class="form-group">
-                  <label>飞书应用机器人 App ID（留空可自动复用「人员与资产授权匹配」中飞书应用的 App ID）</label>
-                  <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
+                  <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;margin-bottom:10px;">
+                    <input type="checkbox" id="sys-pol-four-eyes" /> 强制开启高危变更「双人异岗四眼复核」（严禁同一人兼任一审与二审）
+                  </label>
+                  <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;margin-bottom:0;">
+                    <input type="checkbox" id="sys-pol-totp" /> 建议/要求平台管控台本地账号开启 TOTP 双因子身份鉴别
+                  </label>
                 </div>
                 <div class="form-group">
-                  <label>飞书应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="mfa-appsecret" placeholder="留空保持不变或复用飞书通讯录应用密钥" />
+                  <label>等保 2.0 不可篡改哈希链审计日志合规留存期（天，最低 180 天）</label>
+                  <input type="number" id="sys-pol-retention" value="180" min="180" max="3650" />
                 </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button class="btn btn-primary" onclick="saveSystemSecurityPolicyForm()">保存安全合规基线</button>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>AI 原生防御引擎、生产变更时间窗、/llm/v1 透明代理与 Syslog 异地外发</span>
+                <span id="af-kill-pill" class="pill pill-l1">正常放行态</span>
+              </div>
+
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-bottom:16px;">
+                <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                  <input type="checkbox" id="af-prompt-fw" /> 启用正向提示词注入与越狱防火墙（扫描用户提问、工具参数与 /llm/v1 消息流）
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                  <input type="checkbox" id="af-indirect-clean" /> 启用间接提示词注入清洗（自动剥离服务器日志/数据库返回内容中的恶意劫持指令）
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                  <input type="checkbox" id="af-honeypot-freeze" /> 高交互蜜罐诱捕自动冻结（智能体一旦触碰蜜罐资产立即自动禁用其 MCP Token）
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                  <input type="checkbox" id="af-auto-breaker" /> 失控智能体连续违规自动熔断（时间窗内高危阻断超阈值自动冻结 Token）
+                </label>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label>失控自动熔断阈值（5 分钟内连续高危阻断次数）</label>
+                  <input type="number" id="af-breaker-thresh" value="6" min="2" max="50" />
+                </div>
+                <div class="form-group">
+                  <label style="display:flex;align-items:center;justify-content:space-between;">
+                    <span>生产变更维护时间窗限制 (L3 变更仅允许在窗口内执行)</span>
+                    <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                      <input type="checkbox" id="af-win-enabled" /> 启用时间窗管控
+                    </span>
+                  </label>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <input type="text" id="af-win-start" value="16:00" placeholder="16:00" class="mono" />
+                    <span>至 (UTC)</span>
+                    <input type="text" id="af-win-end" value="22:00" placeholder="22:00" class="mono" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label>OpenAI 兼容透明全上下文审计代理 (/llm/v1) 上游大模型 Base URL</label>
+                  <input type="text" id="af-llm-url" placeholder="https://api.openai.com/v1 或企业私有 vLLM / Ollama 地址" />
+                </div>
+                <div class="form-group">
+                  <label>上游大模型 API Key（加密托管，智能体仅需持堡垒机 Token 访问 /llm/v1） <span id="af-llm-key-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="af-llm-key" placeholder="留空保持已加密密钥不变" />
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label style="display:flex;align-items:center;justify-content:space-between;">
+                    <span>等保 2.0 异地 SIEM 态势感知实时审计外发 (RFC 5424 / CEF)</span>
+                    <span style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                      <input type="checkbox" id="af-syslog-enabled" /> 启用 Syslog 外发
+                    </span>
+                  </label>
+                  <input type="text" id="af-syslog-host" placeholder="siem.example.com" />
+                </div>
+                <div class="form-group">
+                  <label>Syslog 端口与传输协议</label>
+                  <div style="display:flex;gap:8px;">
+                    <input type="number" id="af-syslog-port" value="514" min="1" max="65535" style="flex:1;" />
+                    <select id="af-syslog-proto" style="flex:1;">
+                      <option value="udp">UDP (低延迟无阻塞)</option>
+                      <option value="tcp">TCP (可靠传输)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;">
+                <button class="btn btn-primary" onclick="saveAiDefenseForm()">保存 AI 原生防御与代理网关配置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-pane 2: 对接身份源与 MFA 通道 -->
+          <div id="settings-pane-identity" class="settings-subpane hidden">
+            <div id="dir-sync-panels" class="iam-providers-grid">
+              <div class="panel-box">
+                <div class="panel-title">
+                  <span>Active Directory (LDAP) 身份源与组织架构 (OU) 同步</span>
+                  <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
+                    <input type="checkbox" id="ad-enabled" /> 启用 AD 身份源
+                  </label>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>域控服务器地址 (ldap:// 或 ldaps://)</label>
+                    <input type="text" id="ad-server" placeholder="ldap://ad.example.com:389" />
+                  </div>
+                  <div class="form-group">
+                    <label>员工身份核验绑定模式</label>
+                    <select id="ad-mode">
+                      <option value="search_bind">Search + Bind（服务账号检索绑定，推荐）</option>
+                      <option value="upn_direct">UPN 直连绑定（user@domain）</option>
+                      <option value="ntlm_direct">NTLM 域直连（DOMAIN\user）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>Base DN（自动递归同步其下全部 OU 组织单元与人员）</label>
+                    <input type="text" id="ad-basedn" placeholder="DC=example,DC=com" />
+                  </div>
+                  <div class="form-group">
+                    <label>人员批量同步 LDAP 过滤器</label>
+                    <input type="text" id="ad-sync-filter" placeholder="(&(objectClass=person)(objectClass=user))" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>只读检索服务账号 Bind DN</label>
+                    <input type="text" id="ad-binddn" placeholder="CN=svc_ldap,CN=Users,DC=example,DC=com" />
+                  </div>
+                  <div class="form-group">
+                    <label>Bind 服务密码 <span id="ad-secret-hint" style="color:var(--emerald);"></span></label>
+                    <input type="password" id="ad-bindpw" placeholder="留空则保持已加密密码不变" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>单用户检索过滤器（用于实时域口令核验）</label>
+                    <input type="text" id="ad-filter" placeholder="(|(sAMAccountName={username})(userPrincipalName={username}))" />
+                  </div>
+                  <div class="form-group">
+                    <label>UPN 后缀 或 NTLM 域名（直连模式选填）</label>
+                    <input type="text" id="ad-domain-hint" placeholder="如 @example.com 或 CORP" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>新同步员工默认最高风险等级（初始零信任：默认不挂载任何生产设备）</label>
+                  <select id="ad-default-risk">
+                    <option value="L1">L1 — 仅只读诊断</option>
+                    <option value="L2">L2 — 允许探测预检</option>
+                    <option value="L3">L3 — 允许提交变更</option>
+                  </select>
+                </div>
+                <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;">
+                  <div style="display:flex;gap:8px;">
+                    <button class="btn btn-secondary" onclick="testAdSettings()">测试 AD 连通性</button>
+                    <button class="btn btn-secondary" onclick="openVerifyAdEmployeeModal()">核验 AD 员工凭据</button>
+                  </div>
+                  <div style="display:flex;gap:8px;">
+                    <button class="btn btn-secondary" onclick="saveAdSettings()">保存 AD 配置</button>
+                    <button class="btn btn-primary" onclick="syncAdDirectoryNow()">同步 AD 组织架构与人员</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel-box">
+                <div class="panel-title">
+                  <span>飞书企业通讯录 (Contact v3) 多级部门树与成员同步</span>
+                  <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
+                    <input type="checkbox" id="fs-enabled" /> 启用飞书身份源
+                  </label>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>飞书企业自建应用 App ID</label>
+                    <input type="text" id="fs-appid" placeholder="cli_xxxxxxxxxxxx" />
+                  </div>
+                  <div class="form-group">
+                    <label>飞书 App Secret <span id="fs-secret-hint" style="color:var(--emerald);"></span></label>
+                    <input type="password" id="fs-secret" placeholder="留空则保持已加密密钥不变" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>同步根部门 ID（0 代表全公司组织架构树）</label>
+                    <input type="text" id="fs-dept" value="0" placeholder="0" />
+                  </div>
+                  <div class="form-group">
+                    <label>飞书开放平台接口地址</label>
+                    <input type="text" id="fs-baseurl" value="https://open.feishu.cn" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>新同步飞书成员默认最高风险等级（自动记录所属部门路径与 open_id）</label>
+                  <select id="fs-default-risk">
+                    <option value="L1">L1 — 仅只读诊断</option>
+                    <option value="L2">L2 — 允许探测预检</option>
+                    <option value="L3">L3 — 允许提交变更</option>
+                  </select>
+                </div>
+                <div class="login-arch-note" style="margin-top:6px;">
+                  提示：请为飞书应用开通读取部门架构（<code>contact:department.base:readonly</code>）与通讯录成员（<code>contact:user.base:readonly</code>）权限，系统将自动同步完整树状组织架构并与飞书保持一致。
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+                  <button class="btn btn-secondary" onclick="saveFeishuSettings()">保存飞书配置</button>
+                  <button class="btn btn-primary" onclick="syncFeishuDirectoryNow()">同步飞书组织架构与人员</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>智能体调用 MCP 飞书动态码 MFA 二次认证通道（默认关闭，管理员可随时开关）</span>
+                <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--primary);font-weight:700;">
+                  <input type="checkbox" id="mfa-enabled" /> 启用 MCP 飞书动态 MFA 二次认证
+                </label>
               </div>
               <div class="form-row">
                 <div class="form-group">
-                  <label>默认接收人 ID 类型</label>
-                  <select id="mfa-rec-type">
-                    <option value="email">email（企业邮箱）</option>
-                    <option value="open_id">open_id</option>
-                    <option value="user_id">user_id</option>
-                    <option value="chat_id">chat_id（群聊 ID）</option>
+                  <label>MFA 拦截触发范围</label>
+                  <select id="mfa-scope">
+                    <option value="all_tools">全部 MCP 工具调用前触发（验证通过后解锁当前会话）</option>
+                    <option value="l2_l3_only">仅 L2 探测与 L3 变更类工具调用时触发</option>
                   </select>
                 </div>
                 <div class="form-group">
-                  <label>兜底验证码接收人（当未匹配具体飞书员工时使用）</label>
-                  <input type="text" id="mfa-default-rec" placeholder="如 ops_owner@example.com" />
+                  <label>认证通过后免重复输码时长（分钟，填 0 代表每次操作一单一验）</label>
+                  <input type="number" id="mfa-ttl" value="30" min="0" max="1440" />
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label>飞书机器人验证码推送方式</label>
+                  <select id="mfa-bot-mode" onchange="onMfaBotModeChange()">
+                    <option value="webhook">飞书群自定义机器人 Webhook（推荐，开箱即用）</option>
+                    <option value="app_bot">飞书企业自建应用机器人私聊推送（自动按匹配人员的飞书 OpenID / 邮箱推送）</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label>6 位动态验证码有效时间（秒）</label>
+                  <input type="number" id="mfa-exp" value="300" min="60" max="1800" />
+                </div>
+              </div>
+
+              <div id="mfa-webhook-fields" class="form-row">
+                <div class="form-group">
+                  <label>飞书自定义机器人 Webhook URL <span id="mfa-wh-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="mfa-webhook-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx（留空保持已加密地址不变）" />
+                </div>
+                <div class="form-group">
+                  <label>Webhook 签名校验密钥 Sign Secret（可选） <span id="mfa-sign-hint" style="color:var(--emerald);"></span></label>
+                  <input type="password" id="mfa-webhook-secret" placeholder="若机器人开启了签名校验请填写（留空保持不变）" />
+                </div>
+              </div>
+
+              <div id="mfa-appbot-fields" class="hidden">
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>飞书应用机器人 App ID（留空可自动复用上方飞书通讯录应用的 App ID）</label>
+                    <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
+                  </div>
+                  <div class="form-group">
+                    <label>飞书应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
+                    <input type="password" id="mfa-appsecret" placeholder="留空保持不变或复用飞书通讯录应用密钥" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>默认接收人 ID 类型</label>
+                    <select id="mfa-rec-type">
+                      <option value="email">email（企业邮箱）</option>
+                      <option value="open_id">open_id</option>
+                      <option value="user_id">user_id</option>
+                      <option value="chat_id">chat_id（群聊 ID）</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label>兜底验证码接收人（当未匹配具体飞书员工时使用）</label>
+                    <input type="text" id="mfa-default-rec" placeholder="如 ops_owner@example.com" />
+                  </div>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;">
+                <button class="btn btn-danger btn-sm" onclick="revokeAllMfaSessions()">清空所有已认证 MFA 会话</button>
+                <div style="display:flex;gap:10px;">
+                  <button class="btn btn-secondary" onclick="testMfaBotPush()">发送测试验证码到飞书</button>
+                  <button class="btn btn-primary" onclick="saveMfaSettingsForm()">保存 MCP MFA 配置</button>
                 </div>
               </div>
             </div>
+          </div>
 
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;">
-              <button class="btn btn-danger btn-sm" onclick="revokeAllMfaSessions()">清空所有已认证 MFA 会话</button>
-              <div style="display:flex;gap:10px;">
-                <button class="btn btn-secondary" onclick="testMfaBotPush()">发送测试验证码到飞书</button>
-                <button class="btn btn-primary" onclick="saveMfaSettingsForm()">保存 MCP MFA 配置</button>
+          <!-- Sub-pane 3: 界面主题外观 -->
+          <div id="settings-pane-theme" class="settings-subpane hidden">
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>多套专业级 UI 界面主题系统（点击任意主题卡片即时全局切换并自动记忆）</span>
               </div>
+              <div class="theme-gallery-grid">
+                <div class="theme-preview-card" data-theme-card="tactical-dark" onclick="applyTheme('tactical-dark')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>深空指挥 (Tactical Dark)</strong>
+                    <span class="pill pill-l1 theme-active-badge hidden">当前使用中</span>
+                  </div>
+                  <div class="theme-swatch-bar">
+                    <span style="background:#0b1120;"></span>
+                    <span style="background:#182235;"></span>
+                    <span style="background:#3b82f6;"></span>
+                    <span style="background:#10b981;"></span>
+                    <span style="background:#ef4444;"></span>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">面向安全运营中心（SOC）全天候值守的深海军蓝黑高对比指挥台风格（默认主题）。</div>
+                </div>
+
+                <div class="theme-preview-card" data-theme-card="enterprise-light" onclick="applyTheme('enterprise-light')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>极简亮白 (Enterprise Light)</strong>
+                    <span class="pill pill-l1 theme-active-badge hidden">当前使用中</span>
+                  </div>
+                  <div class="theme-swatch-bar">
+                    <span style="background:#f8fafc;"></span>
+                    <span style="background:#ffffff;"></span>
+                    <span style="background:#2563eb;"></span>
+                    <span style="background:#059669;"></span>
+                    <span style="background:#dc2626;"></span>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">满足 WCAG AA+（≥ 7:1 对比度）标准的清爽云原生企业日间办公与投屏汇报风格。</div>
+                </div>
+
+                <div class="theme-preview-card" data-theme-card="aurora-glass" onclick="applyTheme('aurora-glass')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>极光玻璃 (Aurora Glass)</strong>
+                    <span class="pill pill-l1 theme-active-badge hidden">当前使用中</span>
+                  </div>
+                  <div class="theme-swatch-bar">
+                    <span style="background:#070b19;"></span>
+                    <span style="background:#16213a;"></span>
+                    <span style="background:#06b6d4;"></span>
+                    <span style="background:#a78bfa;"></span>
+                    <span style="background:#f43f5e;"></span>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">多光源极光渐变氛围 + 半透明磨砂玻璃拟态（Glassmorphism）现代AI科技展厅风格。</div>
+                </div>
+
+                <div class="theme-preview-card" data-theme-card="cyber-matrix" onclick="applyTheme('cyber-matrix')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>矩阵终端 (Cyber Matrix)</strong>
+                    <span class="pill pill-l1 theme-active-badge hidden">当前使用中</span>
+                  </div>
+                  <div class="theme-swatch-bar">
+                    <span style="background:#040806;"></span>
+                    <span style="background:#0b1710;"></span>
+                    <span style="background:#00e676;"></span>
+                    <span style="background:#18ffff;"></span>
+                    <span style="background:#ff5252;"></span>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">硬核工业直角切线 HUD 与荧光绿矩阵网格终端风格，凸显极客攻防沉浸感。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-pane 4: 关于与版本说明 -->
+          <div id="settings-pane-about" class="settings-subpane hidden">
+            <div class="panel-box">
+              <div class="panel-title">
+                <span>关于 AI Ops Bastion（AI 时代的运维堡垒机）</span>
+                <span id="about-version-tag" class="pill pill-proto mono">v1.1.0</span>
+              </div>
+              <p id="about-desc" style="font-size:13.5px;color:var(--text-main);margin-bottom:14px;line-height:1.65;"></p>
+              <div class="stats-grid" id="about-meta-cards" style="margin-bottom:0;"></div>
+            </div>
+
+            <div class="panel-box" style="margin-bottom:0;">
+              <div class="panel-title">
+                <span>版本演进说明与更新记录 (Release Notes / Changelog)</span>
+              </div>
+              <div id="about-releases-container" class="release-timeline"></div>
             </div>
           </div>
         </section>

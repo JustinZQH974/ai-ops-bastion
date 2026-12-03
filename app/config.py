@@ -5,9 +5,73 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 v1.0 — 集多协议 MCP 网关、双向提示词注入防火墙、LLM 全上下文代理、JIT 限时授权、蜜罐诱捕与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、AD/飞书组织架构同步授权、双向提示词注入防火墙、LLM 全上下文代理、JIT 限时提权、蜜罐诱捕与等保 2.0 哈希链四眼复核于一体的企业级安全管控平台"
+
+RELEASE_NOTES = [
+    {
+        "version": "v1.1.0",
+        "date": "2026-12-03",
+        "type": "Feature / UX Upgrade",
+        "title": "全局布局重构、系统配置中心、AD/飞书组织架构树同步与资产全字段编辑",
+        "highlights": [
+            "全新分组式粘性侧边栏导航与顶部栏精简重构，按「监控与资产 / 授权与组织 / 安全与审计 / 平台管理」四大信息域科学排布。",
+            "新增独立「系统配置中心」菜单，统一收拢系统安全策略、AI原生防御/代理网关/Syslog外发、外部身份源（AD/飞书/MFA机器人）对接、4套UI主题外观切换，以及关于与版本演进说明。",
+            "升级 AD（LDAP OU 与部门层级）与飞书通讯录（Contact v3 部门树）组织架构全量同步引擎，在「组织架构与人员授权」提供左侧多级部门树联动筛选。",
+            "多协议设备与数据库资产纳管列表新增「编辑」能力，支持修改连接地址、端口、协议参数、安全域、启停状态与免重输密钥局部更新。",
+        ],
+    },
+    {
+        "version": "v1.0.0",
+        "date": "2026-12-03",
+        "type": "Major Milestone",
+        "title": "AI 原生纵深防御、透明全上下文代理与 JIT 动态授权正式里程碑",
+        "highlights": [
+            "双向提示词注入与越狱防火墙：拦截正向越狱指令并自动剥离远程服务器日志/数据库回显中的间接提示词注入载荷。",
+            "OpenAI 兼容 /llm/v1/chat/completions 透明全上下文审计代理网关，无损录制完整 messages[] 与推理链并与 MCP 会话串联。",
+            "全局一键紧急熔断开关（Kill-Switch）、失控智能体连续违规自动熔断冻结，以及高交互蜜罐诱捕资产（Canary Honeypot）。",
+            "JIT 限时动态提权工单、生产变更维护时间窗、受控文件变更前后 Unified Diff 快照对比及 Syslog/CEF 异地 SIEM 实时外发。",
+        ],
+    },
+    {
+        "version": "v0.9.0",
+        "date": "2026-12-02",
+        "type": "Compliance & Security",
+        "title": "等保 2.0 密码学哈希链防篡改审计、文件传输留痕、自定义 RBAC 与双人四眼复核",
+        "highlights": [
+            "SHA-256 链式摘要 + HMAC 签名 + SQLite WORM 防删改触发器存储，支持在线一键完整性校验。",
+            "SFTP / WinRM 受控文件上传下载与 SHA-256 台账、18 项权限自定义 RBAC 角色、RFC 6238 TOTP 双因子认证及高危操作双人异岗四眼复核。",
+        ],
+    },
+    {
+        "version": "v0.8.0",
+        "date": "2026-12-02",
+        "type": "Architecture",
+        "title": "管控台本地鉴权与 AD/飞书「人员—资产—MCP」授权匹配解耦",
+        "highlights": [
+            "平台管控台严格采用本地自建账号登录；AD 域与飞书企业身份专用于人员目录同步及按人精细化匹配可用 MCP 工具与设备资产。",
+        ],
+    },
+    {
+        "version": "v0.7.0",
+        "date": "2026-12-01",
+        "type": "UI / Dashboard",
+        "title": "全景安全运营监控 Dashboard 与 4 套可实时切换 UI 主题",
+        "highlights": [
+            "内置深空指挥、极简亮白、极光玻璃、矩阵终端 4 套设计系统主题与 12 小时趋势/协议占比可视化大屏。",
+        ],
+    },
+    {
+        "version": "v0.1.0 ~ v0.6.0",
+        "date": "2026-11",
+        "type": "Foundation",
+        "title": "多协议网关底座、四大 SQL 对接、MCP 过程录像回放、飞书动态 MFA 与高危自动拦截",
+        "highlights": [
+            "SSH / WinRM / Telnet / REST API / 四大关系型数据库（MySQL、PG、SQL Server、Oracle）统一无凭据代填接入与 MCP 帧级回放。",
+        ],
+    },
+]
 
 DATA_DIR = os.getenv("BASTION_DATA_DIR", os.path.join(os.getcwd(), "data"))
 DB_PATH = os.getenv("BASTION_DB_PATH", os.path.join(DATA_DIR, "bastion.db"))
