@@ -5,11 +5,23 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、AD/飞书组织架构同步授权、智能体跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理、JIT 限时提权、蜜罐诱捕与等保 2.0 哈希链四眼复核于一体的企业级安全管控平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、员工自助门户与个人 Token 签发、AD/飞书组织架构同步、跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.3.0",
+        "date": "2026-12-03",
+        "type": "Employee Self-Service Portal",
+        "title": "新增普通用户登录门户、个人授权资产/MCP/Skill 透明查阅与自助签发个人对接 Token",
+        "highlights": [
+            "登录页升级「普通用户自助门户 / 平台管理员管控台」双模式入口，支持 AD 域账号密码、飞书机器人 6 位动态验证码及员工门户密码三种员工登录方式。",
+            "严格的 JWT 会话域隔离（portal_session 与 console_session 完全隔离），普通用户仅能访问自身授权范围内的只读视图与个人凭证接口。",
+            "普通用户登录后可一站式查看本人获批的设备与数据库资产（含生效中的 JIT 临时提权）、可用 MCP 工具清单及运维 Skill 规范全文。",
+            "支持用户自助签发、轮换、启停与吊销个人专属 MCP 对接 Token（权限强制收敛于员工本人风险等级与资产范围内），并自动生成 Cursor / Claude / SSE / LLM 代理一键接入配置。",
+        ],
+    },
     {
         "version": "v1.2.0",
         "date": "2026-12-03",

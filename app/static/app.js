@@ -1,6 +1,7 @@
-/* Frontend Control Plane, System Config Center, Org Tree Sync, Asset Editor & AI Defense for AI Ops Bastion v1.1.0 */
+/* Frontend Control Plane, Dual-Role Login & Employee Self-Service Portal for AI Ops Bastion v1.3.0 */
 
 let authToken = localStorage.getItem("bastion_jwt") || "";
+let portalToken = localStorage.getItem("bastion_portal_jwt") || "";
 let pendingPreauthToken = "";
 let currentTheme = localStorage.getItem("bastion_ui_theme") || "tactical-dark";
 let currentUser = null;
@@ -111,7 +112,11 @@ function logout(notifyServer = false) {
   pendingPreauthToken = "";
   localStorage.removeItem("bastion_jwt");
   document.getElementById("app-view").classList.add("hidden");
+  document.getElementById("portal-view")?.classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
+  if (typeof window.switchLoginRole === "function") {
+    window.switchLoginRole("console");
+  }
   cancelTotpLogin();
 }
 
@@ -228,6 +233,7 @@ async function enterApp() {
     return;
   }
   document.getElementById("login-view").classList.add("hidden");
+  document.getElementById("portal-view")?.classList.add("hidden");
   document.getElementById("app-view").classList.remove("hidden");
 
   document.getElementById("cu-name").textContent = currentUser.display_name || currentUser.username;
@@ -2316,9 +2322,14 @@ window.openDirectoryUserModal = async function (personId = null) {
         <label>人员授权状态</label>
         <select id="du-enabled">
           <option value="true" ${p?.enabled !== false ? "selected" : ""}>启用授权</option>
-          <option value="false" ${p?.enabled === false ? "selected" : ""}>禁用（立即冻结该员工所有 MCP 访问）</option>
+          <option value="false" ${p?.enabled === false ? "selected" : ""}>禁用（立即冻结该员工所有 MCP 与门户访问）</option>
         </select>
       </div>
+    </div>
+
+    <div class="form-group">
+      <label>员工个人自助门户登录密码（可选 ${p?.has_portal_password ? "· 已设置密码，留空保持不变" : "· 未设置时员工仍可通过 AD 域口令或飞书动态码登录"}）</label>
+      <input type="password" id="du-portal-pass" placeholder="${p?.has_portal_password ? "留空则保留原门户密码，输入新密码可重置" : "可选设置初始个人门户密码（至少 6 位）"}" autocomplete="new-password" />
     </div>
 
     <div class="modal-footer">
@@ -2341,6 +2352,7 @@ window.submitDirectoryUser = async function (personId = null) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const portalPass = document.getElementById("du-portal-pass")?.value || "";
   const payload = {
     username: document.getElementById("du-username").value.trim(),
     display_name: document.getElementById("du-disp").value.trim(),
@@ -2355,6 +2367,9 @@ window.submitDirectoryUser = async function (personId = null) {
     allowed_zones: zones,
     enabled: document.getElementById("du-enabled").value === "true",
   };
+  if (portalPass.trim()) {
+    payload.portal_password = portalPass.trim();
+  }
 
   try {
     if (personId) {
@@ -3718,7 +3733,595 @@ window.runLateralGuardSim = async function () {
   }
 };
 
+/* -------------------- v1.3.0: Dual-Role Login & Employee Self-Service Portal -------------------- */
+let currentPortalUser = null;
+let cachedPortalGrants = null;
+let cachedPortalTokens = [];
+
+async function portalFetch(path, options = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  if (portalToken) {
+    headers["Authorization"] = `Bearer ${portalToken}`;
+  }
+  const resp = await fetch(path, Object.assign({}, options, { headers }));
+  if (resp.status === 401 && !path.startsWith("/api/portal/auth/")) {
+    logoutPortal(false);
+    throw new Error("员工工作台会话已过期，请重新登录");
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+window.switchLoginRole = function (role) {
+  const isPortal = role !== "console";
+  document.getElementById("role-tab-portal")?.classList.toggle("active", isPortal);
+  document.getElementById("role-tab-console")?.classList.toggle("active", !isPortal);
+  document.getElementById("portal-login-box")?.classList.toggle("hidden", !isPortal);
+  document.getElementById("console-login-box")?.classList.toggle("hidden", isPortal);
+  const subEl = document.getElementById("login-role-subtitle");
+  if (subEl) {
+    subEl.textContent = isPortal
+      ? "AI 时代的运维堡垒机 · 普通用户（员工）个人自助工作台"
+      : "AI 时代的运维堡垒机 · 平台管理员本地管控台登录";
+  }
+};
+
+window.onPortalLoginModeChange = function () {
+  const mode = document.getElementById("portal-login-mode")?.value || "auto";
+  const isOtp = mode === "feishu_otp";
+  document.getElementById("portal-pass-group")?.classList.toggle("hidden", isOtp);
+  document.getElementById("portal-otp-group")?.classList.toggle("hidden", !isOtp);
+};
+
+window.sendPortalFeishuOtp = async function () {
+  const ident = document.getElementById("portal-login-user")?.value.trim() || "";
+  const errEl = document.getElementById("portal-login-error");
+  errEl?.classList.add("hidden");
+  if (!ident) {
+    if (errEl) {
+      errEl.textContent = "请先输入您的员工账号或企业邮箱";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+  const btn = document.getElementById("portal-send-otp-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await portalFetch("/api/portal/auth/feishu-send-code", {
+      method: "POST",
+      body: JSON.stringify({ identifier: ident }),
+    });
+    showToast(res.message || "飞书 6 位动态验证码已发送");
+    document.getElementById("portal-login-otp")?.focus();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
+
+document.getElementById("portal-login-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("portal-login-error");
+  errEl?.classList.add("hidden");
+  try {
+    const login_mode = document.getElementById("portal-login-mode").value;
+    const username = document.getElementById("portal-login-user").value.trim();
+    const password = document.getElementById("portal-login-pass").value;
+    const otp_code = document.getElementById("portal-login-otp").value.trim();
+    const res = await portalFetch("/api/portal/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ login_mode, username, password, otp_code }),
+    });
+    portalToken = res.access_token;
+    localStorage.setItem("bastion_portal_jwt", portalToken);
+    document.getElementById("portal-login-pass").value = "";
+    document.getElementById("portal-login-otp").value = "";
+    await enterPortal();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  }
+});
+
+window.logoutPortal = function (notifyServer = false) {
+  if (notifyServer && portalToken) {
+    fetch("/api/portal/auth/logout", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${portalToken}` },
+    }).catch(() => {});
+  }
+  portalToken = "";
+  currentPortalUser = null;
+  cachedPortalGrants = null;
+  cachedPortalTokens = [];
+  localStorage.removeItem("bastion_portal_jwt");
+  document.getElementById("portal-view")?.classList.add("hidden");
+  document.getElementById("app-view")?.classList.add("hidden");
+  document.getElementById("login-view")?.classList.remove("hidden");
+  window.switchLoginRole("portal");
+};
+
+window.switchPortalTab = function (ptab) {
+  document.querySelectorAll(".portal-subtab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.ptab === ptab);
+  });
+  document.querySelectorAll(".portal-pane").forEach((p) => p.classList.add("hidden"));
+  document.getElementById(`pt-pane-${ptab}`)?.classList.remove("hidden");
+  if (ptab === "logs") {
+    loadPortalMyLogs();
+  }
+};
+
+async function enterPortal() {
+  try {
+    currentPortalUser = await portalFetch("/api/portal/me");
+  } catch (_e) {
+    return;
+  }
+  document.getElementById("login-view").classList.add("hidden");
+  document.getElementById("app-view").classList.add("hidden");
+  document.getElementById("portal-view").classList.remove("hidden");
+  await loadPortalDashboard();
+}
+
+window.loadPortalDashboard = async function () {
+  try {
+    const [grants, tokens] = await Promise.all([
+      portalFetch("/api/portal/my-grants"),
+      portalFetch("/api/portal/tokens"),
+    ]);
+    cachedPortalGrants = grants;
+    cachedPortalTokens = tokens;
+    currentPortalUser = grants.user || currentPortalUser;
+
+    const u = currentPortalUser || {};
+    document.getElementById("pt-user-title").textContent = `${u.display_name || u.username} (${u.username})`;
+    document.getElementById("pt-user-source").textContent = `身份源: ${String(u.identity_source || "manual").toUpperCase()}`;
+    const riskEl = document.getElementById("pt-user-risk");
+    riskEl.textContent = `本人最高等级: ${u.max_risk_level || "L1"}`;
+    riskEl.className = `pill pill-${String(u.max_risk_level || "l1").toLowerCase()}`;
+
+    const verifyMap = {
+      none: "调用核验: 免密信任已绑定Token",
+      ad_password: "调用核验: 实时核验 AD 口令",
+      feishu_otp: "调用核验: 飞书动态码本人确认",
+    };
+    document.getElementById("pt-user-verify").textContent = verifyMap[u.verify_mode] || verifyMap.none;
+
+    const deptStr = u.dept_full_path || u.department || "未分配部门";
+    document.getElementById("pt-user-meta").textContent = `组织架构：${deptStr} · 企业邮箱：${u.email || "-"}`;
+
+    const s = grants.summary || {};
+    document.getElementById("pt-kpi-assets").textContent = s.assets_count ?? 0;
+    document.getElementById("pt-kpi-jit-sub").textContent = `含生效 JIT 临时提权: ${s.active_jit_count ?? 0}`;
+    document.getElementById("pt-kpi-tools").textContent = s.mcp_tools_count ?? 0;
+    document.getElementById("pt-kpi-skills").textContent = s.skills_count ?? 0;
+    document.getElementById("pt-kpi-tokens").textContent = tokens.length;
+    document.getElementById("pt-kpi-tokens-sub").textContent = `个人配额上限: ${s.max_personal_tokens ?? 10} 个`;
+
+    renderPortalTokensTable();
+    renderPortalAssetsTable();
+    renderPortalCapabilities();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function renderPortalTokensTable() {
+  const tbody = document.getElementById("pt-tokens-tbody");
+  if (!tbody) return;
+  const assetMap = {};
+  (cachedPortalGrants?.authorized_assets || []).forEach((a) => {
+    assetMap[String(a.id)] = `#${a.id} ${a.name}`;
+  });
+
+  if (!cachedPortalTokens.length) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:22px;">您尚未签发个人对接 Token。点击右上角「+ 签发个人专属对接 Token」即可生成供智能体使用的专属密钥。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = cachedPortalTokens
+    .map((t) => {
+      const aIds = (t.allowed_asset_ids || []).map(String);
+      const scopeHtml =
+        aIds.includes("*") || !aIds.length
+          ? '<span class="pill pill-l1">本人全部已获批资产</span>'
+          : aIds.map((id) => `<code>${escapeHtml(assetMap[id] || "#" + id)}</code>`).join(" ");
+
+      return `<tr>
+        <td class="mono">#${t.id}</td>
+        <td>
+          <strong>${escapeHtml(t.name)}</strong>
+          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(t.description || "")}</div>
+        </td>
+        <td class="mono">${escapeHtml(t.token_prefix)}</td>
+        <td>${riskPill(t.max_risk_level)}</td>
+        <td style="max-width:260px;">${scopeHtml}</td>
+        <td class="mono" style="font-size:12px;">${escapeHtml(t.last_used_at || "尚未使用")}</td>
+        <td>${t.enabled ? '<span class="pill pill-l1">启用中</span>' : '<span class="pill pill-blocked">已停用</span>'}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn btn-secondary btn-sm" onclick="showPersonalTokenConnectModal(${t.id})">接入配置</button>
+          <button class="btn btn-secondary btn-sm" onclick="rotatePersonalToken(${t.id})">轮换密钥</button>
+          <button class="btn btn-secondary btn-sm" onclick="togglePersonalToken(${t.id}, ${!t.enabled})">${t.enabled ? "停用" : "启用"}</button>
+          <button class="btn btn-danger btn-sm" onclick="revokePersonalToken(${t.id})">吊销</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderPortalAssetsTable() {
+  const tbody = document.getElementById("pt-assets-tbody");
+  if (!tbody) return;
+  const assets = cachedPortalGrants?.authorized_assets || [];
+  if (!assets.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:22px;">当前暂无授权给您的设备或数据库资产，可联系堡垒机管理员在「组织架构与人员授权」中分配或申请 JIT 临时提权。</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = assets
+    .map(
+      (a) => `<tr>
+        <td class="mono">#${a.id}</td>
+        <td><strong>${escapeHtml(a.name)}</strong></td>
+        <td>
+          <span class="pill pill-proto">${escapeHtml(String(a.protocol).toUpperCase())}${a.db_engine ? " · " + escapeHtml(a.db_engine) : ""}</span>
+          <span style="font-size:12px;color:var(--text-muted);margin-left:4px;">${escapeHtml(a.category)}</span>
+        </td>
+        <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
+        <td><code>${escapeHtml(a.zone)}</code></td>
+        <td>${
+          a.grant_type === "permanent"
+            ? '<span class="pill pill-l1">常驻人员授权</span>'
+            : `<span class="pill pill-l2">JIT 临时提权 (${escapeHtml(a.jit_ticket || "")} 至 ${escapeHtml(a.jit_expires_at || "")})</span>`
+        }</td>
+        <td style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(a.description || "-")}</td>
+      </tr>`
+    )
+    .join("");
+}
+
+function renderPortalCapabilities() {
+  const toolsTbody = document.getElementById("pt-tools-tbody");
+  const skillsTbody = document.getElementById("pt-skills-tbody");
+  const tools = cachedPortalGrants?.authorized_mcp_tools || [];
+  const skills = cachedPortalGrants?.authorized_skills || [];
+
+  if (toolsTbody) {
+    toolsTbody.innerHTML = tools.length
+      ? tools
+          .map(
+            (t) => `<tr>
+              <td><code style="font-weight:700;color:var(--primary);">${escapeHtml(t.name)}</code></td>
+              <td class="mono" style="font-size:12px;">${escapeHtml((t.parameters || []).join(", ") || "无入参")}</td>
+              <td style="font-size:13px;">${escapeHtml(t.description)}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">您当前尚未被分配可调用的 MCP 工具</td></tr>`;
+  }
+
+  if (skillsTbody) {
+    skillsTbody.innerHTML = skills.length
+      ? skills
+          .map(
+            (s) => `<tr>
+              <td class="mono"><code>${escapeHtml(s.slug)}</code></td>
+              <td><strong>${escapeHtml(s.title)}</strong></td>
+              <td><span class="pill pill-proto">${escapeHtml(s.category)}</span></td>
+              <td style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(s.description)}</td>
+              <td class="mono" style="font-size:12px;">${escapeHtml(s.updated_at)}</td>
+              <td><button class="btn btn-secondary btn-sm" onclick="viewPortalSkill('${escapeHtml(s.slug)}')">查看 SOP 全文</button></td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无授权运维 Skill</td></tr>`;
+  }
+}
+
+window.loadPortalMyLogs = async function () {
+  const tbody = document.getElementById("pt-logs-tbody");
+  if (!tbody) return;
+  try {
+    const logs = await portalFetch("/api/portal/my-logs");
+    if (!logs.length) {
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:20px;">暂无个人调用与登录记录</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = logs
+      .map(
+        (l) => `<tr>
+          <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
+          <td><span class="pill pill-proto">${escapeHtml(l.event_category)}</span></td>
+          <td>${escapeHtml(l.agent_name || "-")}</td>
+          <td>${escapeHtml(l.asset_name || "-")}</td>
+          <td><code>${escapeHtml(l.tool_name || "-")}</code></td>
+          <td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
+          <td>${riskPill(l.risk_level)}</td>
+          <td>${riskPill(l.decision)}</td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openCreatePersonalTokenModal = function () {
+  const u = currentPortalUser || {};
+  const maxOrd = { L1: 1, L2: 2, L3: 3 }[u.max_risk_level || "L1"] || 1;
+  const myAssets = cachedPortalGrants?.authorized_assets || [];
+
+  const riskOptions = [
+    `<option value="L1">L1 — 仅允许只读巡检与查询（最安全推荐）</option>`,
+    maxOrd >= 2 ? `<option value="L2">L2 — 允许网络诊断与 SQL EXPLAIN</option>` : "",
+    maxOrd >= 3 ? `<option value="L3">L3 — 允许发起受控变更（仍受审批/护栏约束）</option>` : "",
+  ].join("");
+
+  const assetChecks = myAssets.length
+    ? [
+        `<label class="check-card">
+          <input type="checkbox" class="pt-tok-asset" value="*" checked />
+          <div><strong>* 本人获批的全部资产</strong><div style="color:var(--text-muted);">跟随管理员分配给我的资产范围自动同步</div></div>
+        </label>`,
+        ...myAssets.map(
+          (a) => `<label class="check-card">
+            <input type="checkbox" class="pt-tok-asset" value="${a.id}" />
+            <div><strong>#${a.id} ${escapeHtml(a.name)}</strong><div class="mono" style="color:var(--text-muted);">${escapeHtml(a.protocol)} · ${escapeHtml(a.host)}</div></div>
+          </label>`
+        ),
+      ].join("")
+    : `<div style="color:var(--text-muted);font-size:12.5px;">您当前暂无指定单机资产，签发后将在管理员为您授权资产后自动生效。</div>`;
+
+  openModal(
+    "自助签发个人专属 MCP 对接 Token",
+    `
+    <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+      权限收敛机制：个人签发的 Token 将自动强绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，其最高风险等级不可超过管理员授予您的上限（<strong>${escapeHtml(u.max_risk_level || "L1")}</strong>），且仅可操作您本人获批的资产与 MCP 工具。
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Token 标识名称（用于区分不同客户端）</label>
+        <input type="text" id="pt-tok-name" placeholder="如 Cursor办公本 / ClaudeCode排障助手" />
+      </div>
+      <div class="form-group">
+        <label>该 Token 允许的最高风险等级</label>
+        <select id="pt-tok-risk">${riskOptions}</select>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>限定该 Token 可访问的资产子集（可进一步最小权限收敛）</label>
+      <div class="check-grid">${assetChecks}</div>
+    </div>
+    <div class="form-group">
+      <label>用途备注（可选）</label>
+      <input type="text" id="pt-tok-desc" placeholder="如 日常线上日志巡检与数据库只读排障" />
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitCreatePersonalToken()">立即签发并生成密钥</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitCreatePersonalToken = async function () {
+  const name = document.getElementById("pt-tok-name")?.value.trim() || "";
+  if (name.length < 2) {
+    showToast("请输入至少 2 个字符的 Token 名称");
+    return;
+  }
+  const max_risk_level = document.getElementById("pt-tok-risk")?.value || "L1";
+  const description = document.getElementById("pt-tok-desc")?.value.trim() || "";
+  const rawChecked = Array.from(document.querySelectorAll(".pt-tok-asset:checked")).map((el) =>
+    el.value === "*" ? "*" : Number(el.value)
+  );
+  const allowed_asset_ids = !rawChecked.length || rawChecked.includes("*") ? ["*"] : rawChecked;
+
+  try {
+    const created = await portalFetch("/api/portal/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name, max_risk_level, allowed_asset_ids, description }),
+    });
+    await loadPortalDashboard();
+    renderPersonalTokenSecretModal(created.name, created.plain_token, "个人专属 MCP Token 签发成功");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function renderPersonalTokenSecretModal(tokenName, plainToken, titleText) {
+  const baseUrl = window.location.origin;
+  const shownToken = plainToken || "<请替换为签发或轮换时保存的 aib_... 明文密钥>";
+  const mcpJson = JSON.stringify(
+    {
+      mcpServers: {
+        "ai-ops-bastion-personal": {
+          type: "streamable-http",
+          url: `${baseUrl}/mcp`,
+          headers: {
+            Authorization: `Bearer ${shownToken}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  openModal(
+    titleText,
+    `
+    ${
+      plainToken
+        ? `<div class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--emerald);">
+             <strong style="color:var(--emerald);">请立即复制保存以下明文 Token（平台仅存储 SHA-256 哈希，关闭弹窗后无法再次查看明文）：</strong>
+             <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+               <input type="text" id="pt-plain-secret-input" readonly value="${escapeHtml(plainToken)}" class="mono" style="font-weight:700;color:var(--emerald);" />
+               <button class="btn btn-primary btn-sm" onclick="copyTextById('pt-plain-secret-input')">复制密钥</button>
+             </div>
+           </div>`
+        : `<div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+             当前展示 <strong>${escapeHtml(tokenName)}</strong> 的客户端接入配置模板。如忘记明文密钥，可点击列表中的「轮换密钥」生成新密钥。
+           </div>`
+    }
+    <div class="form-group">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <label style="margin:0;">Claude Code / Cursor / Cline / Antigravity 标准 MCP 配置 (mcp.json)</label>
+        <button class="btn btn-secondary btn-sm" onclick="copyPreText('pt-mcp-cfg-pre')">一键复制配置</button>
+      </div>
+      <pre id="pt-mcp-cfg-pre" class="portal-code-box">${escapeHtml(mcpJson)}</pre>
+    </div>
+    <div class="form-group" style="margin-bottom:0;">
+      <label>其他接入端点说明</label>
+      <div class="portal-code-box">Streamable HTTP : ${escapeHtml(baseUrl)}/mcp
+HTTP + SSE      : ${escapeHtml(baseUrl)}/mcp/sse
+LLM 上下文网关  : ${escapeHtml(baseUrl)}/llm/v1/chat/completions</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" onclick="closeModal()">我已妥善保存</button>
+    </div>
+    `,
+    true
+  );
+}
+
+window.copyTextById = function (id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  navigator.clipboard?.writeText(el.value || el.textContent || "");
+  showToast("已复制到剪贴板");
+};
+
+window.copyPreText = function (id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  navigator.clipboard?.writeText(el.textContent || "");
+  showToast("MCP 接入配置已复制到剪贴板");
+};
+
+window.showPersonalTokenConnectModal = function (tokenId) {
+  const tok = cachedPortalTokens.find((x) => x.id === tokenId);
+  renderPersonalTokenSecretModal(tok ? tok.name : `#${tokenId}`, "", "个人专属 Token 客户端接入指南");
+};
+
+window.rotatePersonalToken = async function (tokenId) {
+  if (!confirm("确定轮换该个人 Token 密钥吗？轮换后旧密钥将立即失效。")) return;
+  try {
+    const res = await portalFetch(`/api/portal/tokens/${tokenId}/rotate`, { method: "POST" });
+    await loadPortalDashboard();
+    renderPersonalTokenSecretModal(res.name, res.plain_token, "个人 Token 密钥已轮换更新");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.togglePersonalToken = async function (tokenId, enabled) {
+  try {
+    await portalFetch(`/api/portal/tokens/${tokenId}`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    });
+    showToast(`个人 Token 已${enabled ? "启用" : "停用"}`);
+    loadPortalDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.revokePersonalToken = async function (tokenId) {
+  if (!confirm("确定永久吊销并删除该个人对接 Token 吗？")) return;
+  try {
+    await portalFetch(`/api/portal/tokens/${tokenId}`, { method: "DELETE" });
+    showToast("个人 Token 已吊销删除");
+    loadPortalDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.viewPortalSkill = async function (slug) {
+  try {
+    const s = await portalFetch(`/api/portal/skills/${encodeURIComponent(slug)}`);
+    openModal(
+      `运维 SOP 规范: ${s.title} (${s.slug})`,
+      `
+      <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center;">
+        <span class="pill pill-proto">${escapeHtml(s.category)}</span>
+        <span style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(s.description || "")}</span>
+      </div>
+      <pre class="portal-code-box" style="white-space:pre-wrap;max-height:460px;overflow-y:auto;">${escapeHtml(s.content || s.content_md || "")}</pre>
+      <div class="modal-footer">
+        <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+      </div>
+      `,
+      true
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openPortalPasswordModal = function () {
+  const hasPass = !!currentPortalUser?.has_portal_password;
+  openModal(
+    hasPass ? "修改个人自助门户登录密码" : "设置个人自助门户登录密码",
+    `
+    <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+      设置个人门户密码后，您既可使用企业 AD 域密码 / 飞书动态验证码登录，也可直接使用该门户密码登录个人自助工作台。
+    </div>
+    ${
+      hasPass
+        ? `<div class="form-group">
+             <label>当前原门户密码</label>
+             <input type="password" id="pt-old-pass" placeholder="请输入原门户密码" />
+           </div>`
+        : ""
+    }
+    <div class="form-group">
+      <label>新门户密码（至少 6 位）</label>
+      <input type="password" id="pt-new-pass" placeholder="请输入新门户登录密码" />
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitPortalPassword()">保存密码</button>
+    </div>
+    `
+  );
+};
+
+window.submitPortalPassword = async function () {
+  const old_password = document.getElementById("pt-old-pass")?.value || "";
+  const new_password = document.getElementById("pt-new-pass")?.value || "";
+  if (new_password.length < 6) {
+    showToast("新门户密码长度至少需要 6 位");
+    return;
+  }
+  try {
+    await portalFetch("/api/portal/change-password", {
+      method: "POST",
+      body: JSON.stringify({ old_password, new_password }),
+    });
+    showToast("个人门户登录密码已更新");
+    closeModal();
+    loadPortalDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
 /* Boot */
 if (authToken) {
   enterApp();
+} else if (portalToken) {
+  enterPortal();
 }

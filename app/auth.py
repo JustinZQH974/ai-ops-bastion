@@ -68,9 +68,11 @@ def _decode_and_check_active_user(request: Request) -> Dict[str, Any]:
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的认证令牌")
 
-    # Never allow a TOTP pre-auth token to access protected console APIs!
+    # Never allow a TOTP pre-auth token or ordinary Employee Portal token to access Console Admin APIs!
     if decoded.get("purpose") == "totp_preauth":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先完成 TOTP 双因子动态口令验证")
+    if decoded.get("purpose") == "portal_session":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="权限拒绝：普通用户门户会话无权访问平台管控台管理接口")
 
     uid = decoded.get("uid")
     if uid is not None:
@@ -194,3 +196,47 @@ def extract_agent_from_request(request: Request) -> Dict[str, Any]:
             detail="MCP 智能体认证失败：缺少有效 Token 或该智能体已被禁用",
         )
     return agent
+
+
+def create_portal_user_jwt(dir_user: Dict[str, Any]) -> str:
+    """Create JWT strictly scoped to the Employee Self-Service Portal (`purpose = portal_session`)."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "purpose": "portal_session",
+        "dir_uid": dir_user["id"],
+        "sub": dir_user["username"],
+        "name": dir_user.get("display_name") or dir_user["username"],
+        "identity_source": dir_user.get("identity_source") or "manual",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(hours=JWT_EXPIRE_HOURS)).timestamp()),
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+
+
+def require_portal_user(request: Request) -> Dict[str, Any]:
+    """Authenticate an ordinary enterprise user (`directory_users`) accessing `/api/portal/*`."""
+    from app.iam import serialize_directory_user
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或缺少员工自助门户认证令牌")
+    token = auth_header[7:].strip()
+    try:
+        decoded = jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录会话已过期，请重新登录")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的门户认证令牌")
+
+    if decoded.get("purpose") != "portal_session":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="该接口仅面向普通用户自助门户会话")
+
+    dir_uid = decoded.get("dir_uid")
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM directory_users WHERE id = ?", (dir_uid,)).fetchone()
+        if not row or not row["enabled"]:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="您的员工授权账号不存在或已被管理员停用")
+        return serialize_directory_user(row)
+    finally:
+        conn.close()

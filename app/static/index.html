@@ -33,40 +33,86 @@
         </div>
         <div>
           <h2 style="font-size: 20px;">AI Ops Bastion</h2>
-          <p style="color: var(--text-muted); font-size: 12.5px;">AI 时代的运维堡垒机 · 平台本地管控台登录</p>
+          <p id="login-role-subtitle" style="color: var(--text-muted); font-size: 12.5px;">AI 时代的运维堡垒机 · 员工个人自助工作台 / 平台管控台</p>
         </div>
       </div>
 
-      <form id="login-form">
-        <div class="form-group">
-          <label for="login-user">平台管理员账号（自建本地账号）</label>
-          <input type="text" id="login-user" value="admin" required autocomplete="username" />
-        </div>
-        <div class="form-group">
-          <label for="login-pass">登录密码</label>
-          <input type="password" id="login-pass" placeholder="请输入平台管理密码" required autocomplete="current-password" />
-        </div>
-        <div id="login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
-        <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">登录堡垒机管控台</button>
-      </form>
+      <!-- 双角色登录入口切换 -->
+      <div class="auth-tabs" role="tablist" aria-label="选择登录身份">
+        <button type="button" id="role-tab-portal" class="auth-tab-btn active" onclick="switchLoginRole('portal')">
+          普通用户登录（个人工作台）
+        </button>
+        <button type="button" id="role-tab-console" class="auth-tab-btn" onclick="switchLoginRole('console')">
+          管理员登录（平台管控台）
+        </button>
+      </div>
 
-      <form id="totp-login-form" class="hidden">
-        <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--primary);">
-          第一阶段密码核验已通过。请输入您身份验证器 App（Google / Microsoft / 飞书验证器）上的 <strong>6 位动态口令</strong>：
+      <!-- 1. 普通用户（企业员工）自助门户登录框 -->
+      <div id="portal-login-box">
+        <form id="portal-login-form">
+          <div class="form-group">
+            <label for="portal-login-mode">员工身份认证方式</label>
+            <select id="portal-login-mode" onchange="onPortalLoginModeChange()">
+              <option value="auto">AD 域账号口令 / 个人门户密码</option>
+              <option value="feishu_otp">飞书机器人推送 6 位动态验证码</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="portal-login-user">员工账号 / 企业邮箱</label>
+            <input type="text" id="portal-login-user" placeholder="如 wangwei 或 wangwei@company.com" required autocomplete="username" />
+          </div>
+          <div id="portal-pass-group" class="form-group">
+            <label for="portal-login-pass">登录密码（AD 域口令或门户密码）</label>
+            <input type="password" id="portal-login-pass" placeholder="请输入 AD 域密码或员工门户密码" autocomplete="current-password" />
+          </div>
+          <div id="portal-otp-group" class="form-group hidden">
+            <label for="portal-login-otp">飞书 6 位动态登录码</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="portal-login-otp" maxlength="6" placeholder="000000" class="mono" style="flex:1;letter-spacing:3px;text-align:center;font-size:16px;" />
+              <button type="button" id="portal-send-otp-btn" class="btn btn-secondary" onclick="sendPortalFeishuOtp()" style="white-space:nowrap;">发送飞书验证码</button>
+            </div>
+          </div>
+          <div id="portal-login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
+          <button type="submit" id="portal-login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">登录个人自助工作台</button>
+        </form>
+        <div class="login-arch-note">
+          员工自助门户说明：普通用户登录后可查阅本人获批的<strong>设备/数据库资产、MCP 工具与运维 Skill</strong>，并可自助签发权限严格收敛于本人范围内的<strong>个人专属对接 Token</strong>。
         </div>
-        <div class="form-group">
-          <label for="login-totp-code">6 位 TOTP 双因子动态口令</label>
-          <input type="text" id="login-totp-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
-        </div>
-        <div id="totp-login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
-        <div style="display:flex;gap:8px;">
-          <button type="button" class="btn btn-secondary" style="flex:1;" onclick="cancelTotpLogin()">返回重输</button>
-          <button type="submit" class="btn btn-primary" style="flex:2;">完成双因子登录</button>
-        </div>
-      </form>
+      </div>
 
-      <div class="login-arch-note">
-        等保 2.0 架构说明：Web 管控台采用「自建 RBAC 角色 + TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份专用于「人员与资产/MCP 授权匹配」。
+      <!-- 2. 平台管理员（本地 RBAC + TOTP）管控台登录框 -->
+      <div id="console-login-box" class="hidden">
+        <form id="login-form">
+          <div class="form-group">
+            <label for="login-user">平台管理员账号（自建本地账号）</label>
+            <input type="text" id="login-user" value="admin" required autocomplete="username" />
+          </div>
+          <div class="form-group">
+            <label for="login-pass">登录密码</label>
+            <input type="password" id="login-pass" placeholder="请输入平台管理密码" required autocomplete="current-password" />
+          </div>
+          <div id="login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
+          <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 11px;">登录堡垒机管控台</button>
+        </form>
+
+        <form id="totp-login-form" class="hidden">
+          <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;border-color:var(--primary);">
+            第一阶段密码核验已通过。请输入您身份验证器 App（Google / Microsoft / 飞书验证器）上的 <strong>6 位动态口令</strong>：
+          </div>
+          <div class="form-group">
+            <label for="login-totp-code">6 位 TOTP 双因子动态口令</label>
+            <input type="text" id="login-totp-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" class="mono" style="font-size:18px;letter-spacing:4px;text-align:center;" />
+          </div>
+          <div id="totp-login-error" style="color: var(--danger); font-size: 13px; margin-bottom: 12px;" class="hidden"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-secondary" style="flex:1;" onclick="cancelTotpLogin()">返回重输</button>
+            <button type="submit" class="btn btn-primary" style="flex:2;">完成双因子登录</button>
+          </div>
+        </form>
+
+        <div class="login-arch-note">
+          等保 2.0 架构说明：平台管控台采用「自建 RBAC 角色 + TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份专用于「人员与资产/MCP 授权匹配」及员工自助门户。
+        </div>
       </div>
     </div>
   </div>
@@ -81,7 +127,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.2.0</span>
+            <span id="sidebar-version" class="version-pill">v1.3.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -1467,7 +1513,7 @@
             <div class="panel-box">
               <div class="panel-title">
                 <span>关于 AI Ops Bastion（AI 时代的运维堡垒机）</span>
-                <span id="about-version-tag" class="pill pill-proto mono">v1.1.0</span>
+                <span id="about-version-tag" class="pill pill-proto mono">v1.3.0</span>
               </div>
               <p id="about-desc" style="font-size:13.5px;color:var(--text-main);margin-bottom:14px;line-height:1.65;"></p>
               <div class="stats-grid" id="about-meta-cards" style="margin-bottom:0;"></div>
@@ -1482,6 +1528,226 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- 普通用户（企业员工）个人自助工作台视图 (v1.3.0) -->
+  <div id="portal-view" class="portal-layout hidden">
+    <header class="portal-header">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <div class="shield-icon" style="width:34px;height:34px;" aria-hidden="true">
+          <svg class="icon-svg" style="width:18px;height:18px;" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong style="font-size:16px;">AI Ops Bastion</strong>
+            <span class="pill pill-proto">个人自助工作台</span>
+            <span id="portal-version-pill" class="version-pill">v1.3.0</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);">查询个人获批设备资产 / MCP 工具 / 运维 Skill · 自助签发专属对接 Token</div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div class="theme-switcher" role="group" aria-label="切换UI界面风格">
+          <button type="button" class="theme-chip" data-set-theme="tactical-dark" onclick="applyTheme('tactical-dark')">
+            <span class="swatch-dot" style="background:#3b82f6;"></span>深空
+          </button>
+          <button type="button" class="theme-chip" data-set-theme="enterprise-light" onclick="applyTheme('enterprise-light')">
+            <span class="swatch-dot" style="background:#2563eb;border:1px solid #94a3b8;"></span>亮白
+          </button>
+          <button type="button" class="theme-chip" data-set-theme="aurora-glass" onclick="applyTheme('aurora-glass')">
+            <span class="swatch-dot" style="background:#06b6d4;"></span>极光
+          </button>
+          <button type="button" class="theme-chip" data-set-theme="cyber-matrix" onclick="applyTheme('cyber-matrix')">
+            <span class="swatch-dot" style="background:#00e676;"></span>矩阵
+          </button>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="loadPortalDashboard()">刷新权限</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="openPortalPasswordModal()">门户密码设置</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="logoutPortal(true)">安全退出</button>
+      </div>
+    </header>
+
+    <div class="portal-container">
+      <div class="portal-profile-banner">
+        <div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+            <h2 id="pt-user-title" style="font-size:19px;">员工姓名</h2>
+            <span id="pt-user-source" class="pill pill-proto">AD</span>
+            <span id="pt-user-risk" class="pill pill-l1">最高等级: L1</span>
+            <span id="pt-user-verify" class="pill pill-proto">免密信任</span>
+          </div>
+          <div id="pt-user-meta" style="font-size:13px;color:var(--text-muted);">部门：- · 邮箱：-</div>
+        </div>
+        <div>
+          <button type="button" class="btn btn-primary" onclick="openCreatePersonalTokenModal()">+ 签发个人专属对接 Token</button>
+        </div>
+      </div>
+
+      <div class="portal-kpi-grid">
+        <div class="portal-kpi-card">
+          <div style="font-size:12.5px;color:var(--text-muted);">已获授权设备与数据库</div>
+          <div id="pt-kpi-assets" class="kpi-num" style="color:var(--primary);">0</div>
+          <div id="pt-kpi-jit-sub" style="font-size:12px;color:var(--text-muted);margin-top:4px;">生效 JIT 临时提权: 0</div>
+        </div>
+        <div class="portal-kpi-card">
+          <div style="font-size:12.5px;color:var(--text-muted);">可调用的 MCP 工具</div>
+          <div id="pt-kpi-tools" class="kpi-num" style="color:var(--emerald);">0</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">未授权工具自动隐藏并硬阻断</div>
+        </div>
+        <div class="portal-kpi-card">
+          <div style="font-size:12.5px;color:var(--text-muted);">可查阅的运维 Skill (SOP)</div>
+          <div id="pt-kpi-skills" class="kpi-num" style="color:var(--cyan);">0</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">支持智能体自动拉取排障规范</div>
+        </div>
+        <div class="portal-kpi-card">
+          <div style="font-size:12.5px;color:var(--text-muted);">已签发个人对接 Token</div>
+          <div id="pt-kpi-tokens" class="kpi-num" style="color:var(--purple);">0</div>
+          <div id="pt-kpi-tokens-sub" style="font-size:12px;color:var(--text-muted);margin-top:4px;">个人配额上限: 10 个</div>
+        </div>
+      </div>
+
+      <div class="settings-subnav" role="tablist">
+        <button type="button" class="settings-tab-btn portal-subtab-btn active" data-ptab="tokens" onclick="switchPortalTab('tokens')">
+          个人对接 Token 签发与配置
+        </button>
+        <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="assets" onclick="switchPortalTab('assets')">
+          我的授权设备与数据库
+        </button>
+        <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="caps" onclick="switchPortalTab('caps')">
+          我的授权 MCP 工具与 Skill
+        </button>
+        <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="logs" onclick="switchPortalTab('logs')">
+          我的个人调用审计记录
+        </button>
+      </div>
+
+      <!-- Portal Pane 1: 个人对接 Token 签发与配置 -->
+      <div id="pt-pane-tokens" class="portal-pane">
+        <div class="panel-box">
+          <div class="panel-title">
+            <div>
+              <span>我签发的个人专属对接 Token（自动强绑定本人身份，零越权收敛）</span>
+              <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px;">
+                可直接填入 Claude Code、Cursor、Cline、Antigravity、Dify 等智能体客户端，所有调用自动以您的个人权限与实名身份记入审计链
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal()">+ 签发新 Token</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Token 名称 / 用途备注</th>
+                  <th>凭证前缀</th>
+                  <th>允许最高风险等级</th>
+                  <th>绑定资产范围</th>
+                  <th>最后活跃时间</th>
+                  <th>状态</th>
+                  <th>自助管理</th>
+                </tr>
+              </thead>
+              <tbody id="pt-tokens-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Portal Pane 2: 我的授权资产 -->
+      <div id="pt-pane-assets" class="portal-pane hidden">
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>我获批可访问的服务器、网络设备、安全设备与数据库资产清单</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>资产 ID</th>
+                  <th>资产名称</th>
+                  <th>类别 / 协议</th>
+                  <th>连接地址与端口</th>
+                  <th>所属安全域</th>
+                  <th>授权类型 / JIT 有效期</th>
+                  <th>用途说明</th>
+                </tr>
+              </thead>
+              <tbody id="pt-assets-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Portal Pane 3: 我的授权 MCP 工具与 Skill -->
+      <div id="pt-pane-caps" class="portal-pane hidden">
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>我获批可调用的堡垒机 MCP 工具列表</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>MCP 工具名称</th>
+                  <th>支持入参</th>
+                  <th>功能说明</th>
+                </tr>
+              </thead>
+              <tbody id="pt-tools-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>我可查阅与注入智能体的集中式运维 Skill (SOP 规范)</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Skill 标识 (Slug)</th>
+                  <th>SOP 标题</th>
+                  <th>适用领域</th>
+                  <th>规范摘要</th>
+                  <th>更新时间</th>
+                  <th>查阅</th>
+                </tr>
+              </thead>
+              <tbody id="pt-skills-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Portal Pane 4: 我的个人调用审计记录 -->
+      <div id="pt-pane-logs" class="portal-pane hidden">
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>我的个人智能体调用与登录审计流水（最近 60 条）</span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadPortalMyLogs()">刷新记录</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间 (UTC)</th>
+                  <th>类别</th>
+                  <th>关联 Token / 身份</th>
+                  <th>目标资产</th>
+                  <th>调用工具</th>
+                  <th>操作摘要</th>
+                  <th>风险等级</th>
+                  <th>裁决结果</th>
+                </tr>
+              </thead>
+              <tbody id="pt-logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

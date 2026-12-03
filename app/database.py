@@ -445,6 +445,16 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 UNIQUE(identity_source, dept_key)
             );
+
+            CREATE TABLE IF NOT EXISTS portal_login_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dir_user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                expires_epoch INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -452,6 +462,7 @@ def init_db() -> None:
         for col_name, col_def in [
             ("dept_key", "TEXT NOT NULL DEFAULT ''"),
             ("dept_full_path", "TEXT NOT NULL DEFAULT ''"),
+            ("portal_password_hash", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in dir_user_cols:
                 conn.execute(f"ALTER TABLE directory_users ADD COLUMN {col_name} {col_def}")

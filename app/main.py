@@ -85,6 +85,7 @@ from app.lateral_guard import (
     save_lateral_guard_settings,
 )
 from app.mcp_gateway import mcp_router
+from app.portal import portal_router
 from app.mfa import (
     ensure_default_mfa_provider,
     get_mfa_settings,
@@ -132,6 +133,7 @@ app = FastAPI(
 
 app.include_router(mcp_router)
 app.include_router(llm_proxy_router)
+app.include_router(portal_router)
 
 
 # -------------------- Pydantic Request Schemas --------------------
@@ -196,6 +198,7 @@ class DirectoryUserCreateRequest(BaseModel):
     allowed_zones: List[str] = Field(default_factory=list)
     allowed_asset_ids: List[Any] = Field(default_factory=list)
     allowed_skill_categories: List[str] = Field(default_factory=lambda: ["*"])
+    portal_password: Optional[str] = None
     enabled: bool = True
 
 
@@ -212,6 +215,7 @@ class DirectoryUserUpdateRequest(BaseModel):
     allowed_zones: Optional[List[str]] = None
     allowed_asset_ids: Optional[List[Any]] = None
     allowed_skill_categories: Optional[List[str]] = None
+    portal_password: Optional[str] = None
     enabled: Optional[bool] = None
 
 
@@ -791,16 +795,17 @@ def create_directory_user(
     dept_clean = req.department.strip()
     dk, dfp = ensure_manual_department_hierarchy(src, dept_clean)
     leaf_dept_label = dept_clean.split("/")[-1].strip() if dept_clean else dfp
+    pw_hash = hash_user_password(req.portal_password) if (req.portal_password and req.portal_password.strip()) else ""
     conn = get_conn()
     try:
         cur = conn.execute(
             """
             INSERT INTO directory_users (
                 username, display_name, email, department, dept_key, dept_full_path, identity_source,
-                external_id, feishu_open_id, verify_mode, max_risk_level,
+                external_id, feishu_open_id, portal_password_hash, verify_mode, max_risk_level,
                 allowed_mcp_tools, allowed_zones, allowed_asset_ids, allowed_skill_categories,
                 enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uname,
@@ -812,6 +817,7 @@ def create_directory_user(
                 src,
                 req.external_id.strip(),
                 req.feishu_open_id.strip(),
+                pw_hash,
                 req.verify_mode,
                 req.max_risk_level,
                 json.dumps(req.allowed_mcp_tools or [], ensure_ascii=False),
@@ -861,12 +867,17 @@ def update_directory_user(
         new_dfp = c.get("dept_full_path") or ""
         if req.department is not None or not new_dk:
             new_dk, new_dfp = ensure_manual_department_hierarchy(new_src, new_dept)
+        new_pw_hash = (
+            hash_user_password(req.portal_password)
+            if (req.portal_password and req.portal_password.strip())
+            else (c.get("portal_password_hash") or "")
+        )
 
         conn.execute(
             """
             UPDATE directory_users SET
                 display_name = ?, email = ?, department = ?, dept_key = ?, dept_full_path = ?, identity_source = ?,
-                external_id = ?, feishu_open_id = ?, verify_mode = ?, max_risk_level = ?,
+                external_id = ?, feishu_open_id = ?, portal_password_hash = ?, verify_mode = ?, max_risk_level = ?,
                 allowed_mcp_tools = ?, allowed_zones = ?, allowed_asset_ids = ?,
                 allowed_skill_categories = ?, enabled = ?, updated_at = ?
             WHERE id = ?
@@ -880,6 +891,7 @@ def update_directory_user(
                 new_src,
                 req.external_id.strip() if req.external_id is not None else c["external_id"],
                 req.feishu_open_id.strip() if req.feishu_open_id is not None else c["feishu_open_id"],
+                new_pw_hash,
                 req.verify_mode if req.verify_mode is not None else c["verify_mode"],
                 req.max_risk_level if req.max_risk_level is not None else c["max_risk_level"],
                 json.dumps(req.allowed_mcp_tools, ensure_ascii=False) if req.allowed_mcp_tools is not None else c["allowed_mcp_tools"],

@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.2.0-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.3.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -85,6 +85,11 @@
 ### 13. 智能体跳板机横向移动识别与阻断引擎 (`v1.2.0+`，可随时开启/关闭)
 - **资产拓扑与权限感知拦截**：自动比对堡垒机全量资产清单与当前智能体/员工授权范围；当智能体试图以已授权主机为跳板机，通过 `curl`、`wget`、`psql`、`mysql`、`redis-cli`、`ping` 等客户端工具越权访问未授权主机 IP/域名时，精准识别目标并硬阻断（同时智能豁免 `127.0.0.1`/`localhost` 与本机自身服务巡检）。
 - **全维度跳板手法封堵**：覆盖二次 `ssh`/`scp`/`sftp`/`WinRM`/`PsExec` 与 `-L/-R/-D/-J` 代理隧道、`nmap`/`nc`/`socat` 与 `/dev/tcp` 原始套接字嗅探、数据库 `dblink`/`OPENROWSET`/`DBLINK` 跨库穿透以及 `bastion_upload_file` 上传脚本横向载荷检测，支持管理员一键开关与在线演练。
+
+### 14. 双角色登录页与普通用户个人自助工作台 (`v1.3.0+`)
+- **双角色隔离登录入口**：登录页支持切换 **「普通用户登录（个人工作台）」** 与 **「管理员登录（平台管控台）」**。普通员工（AD 域用户、飞书通讯录成员或预置员工）可通过 **AD 域口令、飞书机器人推送 6 位动态验证码或个人门户密码** 登录专属自助工作台；普通用户 JWT 会话携带 `portal_session` 作用域隔离标识，严禁访问任何平台管理 API。
+- **个人授权全景查询**：员工登录后可一目了然查阅本人获批的 **服务器/网络/数据库资产（含生效中 JIT 临时提权，自动脱敏隐藏蜜罐与底层密码）**、**允许调用的 MCP 工具**、**运维 Skill (SOP 全文阅读)** 以及个人调用审计流水。
+- **零越权自助签发个人对接 Token**：员工可自行签发、轮换密钥、启停或吊销个人专属 MCP Token（自动强绑定 `bound_user_id`），后端强制校验 Token 风险上限与资产子集绝不超过管理员授予该员工的权限边界，并提供 Claude Code / Cursor / Cline / Antigravity 标准配置一键复制。
 
 ---
 

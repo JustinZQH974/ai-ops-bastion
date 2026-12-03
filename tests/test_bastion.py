@@ -102,7 +102,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.2.0"
+        assert h.json()["version"] == "1.3.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -854,7 +854,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.2.0"
+        assert data["version"] == "v1.3.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1426,9 +1426,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.2.0"
-        assert len(about_json["release_notes"]) >= 6
-        assert about_json["release_notes"][0]["version"] == "v1.2.0"
+        assert about_json["tag"] == "v1.3.0"
+        assert len(about_json["release_notes"]) >= 7
+        assert about_json["release_notes"][0]["version"] == "v1.3.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1871,6 +1871,269 @@ def test_v120_agent_lateral_movement_jumpbox_detection_and_toggle():
         assert "LM-ASSET-UNAUTH" in when_on_again["content"][0]["text"]
 
         # Confirm MLPS 2.0 Hash Chain remains 100% valid
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v130_employee_portal_login_view_grants_and_self_service_personal_token():
+    import re
+
+    with TestClient(app) as client:
+        # 1. Check Dual-Role Login UI & Employee Self-Service Portal DOM
+        html_doc = client.get("/").text
+        for dom_id in (
+            'id="role-tab-portal"',
+            'id="role-tab-console"',
+            'id="portal-login-form"',
+            'id="portal-view"',
+            'id="pt-tokens-tbody"',
+            'id="pt-assets-tbody"',
+            'id="pt-tools-tbody"',
+            'id="pt-skills-tbody"',
+        ):
+            assert dom_id in html_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 2. Admin onboards 1 authorized SSH server + 1 unauthorized restricted database
+        emp_ssh_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "emp-authorized-web01",
+                "category": "linux",
+                "protocol": "ssh",
+                "host": "198.51.100.231",
+                "port": 22,
+                "zone": "emp-web",
+                "credentials": {"username": "webops", "password": "WebOpsSecretPassword"},
+            },
+        ).json()["id"]
+
+        unauth_db_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "unauth-core-billing-db",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.232",
+                "port": 5432,
+                "zone": "core-billing",
+                "credentials": {"username": "billing", "password": "BillingSecretPassword"},
+                "extra_config": {"db_engine": "postgresql", "database": "billing"},
+            },
+        ).json()["id"]
+
+        # Admin creates ordinary employee in Directory with initial portal password, L2 max risk, specific tools & asset
+        emp_rec = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "emp_portal_zhang",
+                "display_name": "张工 (应用研发组)",
+                "identity_source": "ad",
+                "department": "研发中心/应用研发组",
+                "email": "zhang.emp@example.com",
+                "max_risk_level": "L2",
+                "verify_mode": "none",
+                "allowed_mcp_tools": [
+                    "bastion_list_assets",
+                    "bastion_list_skills",
+                    "bastion_get_skill",
+                    "bastion_exec_command",
+                ],
+                "allowed_asset_ids": [emp_ssh_id],
+                "allowed_skill_categories": ["linux", "network"],
+                "portal_password": "EmpPortalInitPass123!",
+            },
+        ).json()
+        assert emp_rec["has_portal_password"] is True
+
+        # 3. Ordinary employee logs into Portal via password mode
+        bad_login = client.post(
+            "/api/portal/auth/login",
+            json={"login_mode": "auto", "username": "emp_portal_zhang", "password": "WrongPassword999"},
+        )
+        assert bad_login.status_code == 401
+
+        portal_login = client.post(
+            "/api/portal/auth/login",
+            json={"login_mode": "auto", "username": "emp_portal_zhang", "password": "EmpPortalInitPass123!"},
+        )
+        assert portal_login.status_code == 200
+        portal_jwt = portal_login.json()["access_token"]
+        portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
+
+        # Also test Feishu Bot 6-digit OTP login flow for ordinary employees
+        client.put(
+            "/api/iam/providers/mcp_mfa",
+            headers=admin_hdr,
+            json={
+                "enabled": False,
+                "config": {"bot_mode": "webhook"},
+                "secrets": {"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/portal_otp_hook"},
+            },
+        )
+        otp_cards = []
+
+        def _capture_portal_otp(url, json=None, **kwargs):
+            otp_cards.append(json)
+            m = MagicMock()
+            m.json.return_value = {"code": 0, "msg": "success"}
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.side_effect = _capture_portal_otp
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            send_res = client.post("/api/portal/auth/feishu-send-code", json={"identifier": "zhang.emp@example.com"})
+            assert send_res.status_code == 200
+        card_str = json.dumps(otp_cards[-1], ensure_ascii=False)
+        otp_match = re.search(r"\b(\d{6})\b", card_str)
+        assert otp_match is not None
+        otp_login = client.post(
+            "/api/portal/auth/login",
+            json={"login_mode": "feishu_otp", "username": "emp_portal_zhang", "otp_code": otp_match.group(1)},
+        )
+        assert otp_login.status_code == 200
+
+        # 4. Strict Session Isolation: Employee portal JWT MUST be rejected (403) on Console Admin APIs!
+        assert client.get("/api/assets", headers=portal_hdr).status_code == 403
+        assert client.get("/api/iam/users", headers=portal_hdr).status_code == 403
+        assert client.get("/api/directory/users", headers=portal_hdr).status_code == 403
+
+        # 5. Ordinary user inspects authorized Assets, MCP Tools, and Ops Skills in Self-Service Portal
+        grants = client.get("/api/portal/my-grants", headers=portal_hdr).json()
+        granted_asset_ids = [a["id"] for a in grants["authorized_assets"]]
+        assert granted_asset_ids == [emp_ssh_id]
+        assert unauth_db_id not in granted_asset_ids
+        # Ensure underlying SSH password is NEVER leaked to portal response
+        assert "WebOpsSecretPassword" not in json.dumps(grants, ensure_ascii=False)
+
+        granted_tool_names = {t["name"] for t in grants["authorized_mcp_tools"]}
+        assert {
+            "bastion_list_assets",
+            "bastion_list_skills",
+            "bastion_get_skill",
+            "bastion_exec_command",
+        }.issubset(granted_tool_names)
+        assert "bastion_exec_sql" not in granted_tool_names
+        assert "bastion_call_api" not in granted_tool_names
+        assert "bastion_upload_file" not in granted_tool_names
+
+        granted_skill_cats = {s["category"] for s in grants["authorized_skills"]}
+        assert granted_skill_cats.issubset({"linux", "network"})
+        skill_doc = client.get("/api/portal/skills/linux-sys-diag", headers=portal_hdr)
+        assert skill_doc.status_code == 200
+        assert "SOP" in skill_doc.json()["content"]
+        # Skill category outside employee's allowed_skill_categories (e.g., security) is rejected (403)
+        assert client.get("/api/portal/skills/security-firewall-sop", headers=portal_hdr).status_code == 403
+
+        # 6. Zero Privilege Escalation Checks when Self-Issuing Personal Token
+        esc_risk = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={"name": "TryEscalateL3", "max_risk_level": "L3", "allowed_asset_ids": ["*"]},
+        )
+        assert esc_risk.status_code == 400
+
+        esc_asset = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={"name": "TryStealBillingDb", "max_risk_level": "L1", "allowed_asset_ids": [unauth_db_id]},
+        )
+        assert esc_asset.status_code == 403
+
+        # 7. Employee validly self-issues a Personal MCP Token and uses it with an AI Agent client
+        created_tok = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={"name": "Cursor办公助手", "max_risk_level": "L1", "allowed_asset_ids": ["*"], "description": "个人日常巡检"},
+        )
+        assert created_tok.status_code == 201
+        tok_data = created_tok.json()
+        assert tok_data["bound_user_id"] == emp_rec["id"]
+        assert tok_data["name"] == "[emp_portal_zhang] Cursor办公助手"
+        personal_plain = tok_data["plain_token"]
+        personal_mcp_hdr = {"Authorization": f"Bearer {personal_plain}"}
+
+        # Calling /mcp with personal token automatically binds `emp_portal_zhang` and enforces user boundaries
+        mcp_assets_res = json.loads(
+            client.post(
+                "/mcp",
+                headers=personal_mcp_hdr,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+            ).json()["result"]["content"][0]["text"]
+        )
+        assert mcp_assets_res["matched_user"]["username"] == "emp_portal_zhang"
+        assert [a["asset_id"] for a in mcp_assets_res["authorized_assets"]] == [emp_ssh_id]
+
+        with patch("app.connectors.ssh_conn.SSHConnector.execute") as mock_ssh:
+            mock_ssh.return_value = ExecutionResult(True, 0, "up 42 days, load average: 0.12", "", 7)
+            exec_ok = client.post(
+                "/mcp",
+                headers=personal_mcp_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "bastion_exec_command", "arguments": {"asset_id": emp_ssh_id, "command": "uptime"}},
+                },
+            ).json()["result"]
+            assert exec_ok["isError"] is False
+            assert "up 42 days" in exec_ok["content"][0]["text"]
+
+        # Calling unauthorized tool (`bastion_exec_sql`) with personal token is blocked!
+        unauth_sql_call = client.post(
+            "/mcp",
+            headers=personal_mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "bastion_exec_sql", "arguments": {"asset_id": unauth_db_id, "sql": "SELECT 1"}},
+            },
+        ).json()["result"]
+        assert unauth_sql_call["isError"] is True
+
+        # 8. Rotate token, inspect personal audit logs, change own portal password, and revoke token
+        rot_res = client.post(f"/api/portal/tokens/{tok_data['id']}/rotate", headers=portal_hdr)
+        assert rot_res.status_code == 200
+        new_plain = rot_res.json()["plain_token"]
+        assert new_plain != personal_plain
+        # Old personal token is immediately invalidated
+        assert (
+            client.post("/mcp", headers=personal_mcp_hdr, json={"jsonrpc": "2.0", "id": 4, "method": "initialize"}).status_code
+            == 401
+        )
+        # New rotated token works
+        assert (
+            client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {new_plain}"},
+                json={"jsonrpc": "2.0", "id": 5, "method": "initialize"},
+            ).status_code
+            == 200
+        )
+
+        my_logs = client.get("/api/portal/my-logs", headers=portal_hdr).json()
+        assert len(my_logs) >= 3
+
+        pw_chg = client.post(
+            "/api/portal/change-password",
+            headers=portal_hdr,
+            json={"old_password": "EmpPortalInitPass123!", "new_password": "EmpUpdatedPass456!"},
+        )
+        assert pw_chg.status_code == 200
+
+        del_res = client.delete(f"/api/portal/tokens/{tok_data['id']}", headers=portal_hdr)
+        assert del_res.status_code == 200
+        assert client.get("/api/portal/tokens", headers=portal_hdr).json() == []
+
+        # 9. Verify MLPS 2.0 Hash Chain remains 100% valid across all Portal & Token lifecycle events
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0

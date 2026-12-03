@@ -126,6 +126,8 @@ def serialize_user(row: Any) -> Dict[str, Any]:
 
 def serialize_directory_user(row: Any) -> Dict[str, Any]:
     d = dict(row)
+    pw_hash = d.pop("portal_password_hash", "")
+    d["has_portal_password"] = bool(pw_hash)
     for jf, fallback in (
         ("allowed_mcp_tools", ["*"]),
         ("allowed_zones", []),
