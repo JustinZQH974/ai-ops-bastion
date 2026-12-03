@@ -1671,10 +1671,45 @@ def get_descendant_dept_keys(dept_key: str, source_filter: Optional[str] = None)
     return result
 
 
+def get_active_directory_sources() -> Set[str]:
+    """Return currently enabled directory sources (`manual` is always active; `ad`/`feishu` iff enabled)."""
+    active: Set[str] = {"manual"}
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT provider, enabled FROM auth_providers WHERE provider IN ('ad', 'feishu')"
+        ).fetchall()
+        for r in rows:
+            if int(r["enabled"] or 0) == 1:
+                active.add(str(r["provider"]).lower())
+        return active
+    finally:
+        conn.close()
+
+
+def purge_directory_source_data(identity_source: str) -> Dict[str, int]:
+    """Remove all synced departments and users belonging to a disabled identity source."""
+    src = (identity_source or "").strip().lower()
+    if src not in ("ad", "feishu"):
+        return {"removed_users": 0, "removed_departments": 0}
+    conn = get_conn()
+    try:
+        c_u = conn.execute("DELETE FROM directory_users WHERE identity_source = ?", (src,)).rowcount
+        c_d = conn.execute("DELETE FROM directory_departments WHERE identity_source = ?", (src,)).rowcount
+        conn.commit()
+        return {"removed_users": int(c_u or 0), "removed_departments": int(c_d or 0)}
+    finally:
+        conn.close()
+
+
 def build_directory_org_tree(source_filter: Optional[str] = None) -> Dict[str, Any]:
     """Build nested AD / Feishu / Manual organizational department tree with recursive employee counts."""
     _backfill_missing_user_dept_keys()
+    active_sources = sorted(get_active_directory_sources())
     src_clean = source_filter.strip().lower() if source_filter else ""
+
+    if src_clean and src_clean not in active_sources:
+        return {"total_departments": 0, "total_users": 0, "trees": []}
 
     conn = get_conn()
     try:
@@ -1688,10 +1723,15 @@ def build_directory_org_tree(source_filter: Optional[str] = None) -> Dict[str, A
                 (src_clean,),
             ).fetchall()
         else:
+            ph = ",".join("?" for _ in active_sources)
             d_rows = conn.execute(
-                "SELECT * FROM directory_departments ORDER BY identity_source ASC, order_no ASC, id ASC"
+                f"SELECT * FROM directory_departments WHERE identity_source IN ({ph}) ORDER BY identity_source ASC, order_no ASC, id ASC",
+                active_sources,
             ).fetchall()
-            u_rows = conn.execute("SELECT identity_source, dept_key FROM directory_users").fetchall()
+            u_rows = conn.execute(
+                f"SELECT identity_source, dept_key FROM directory_users WHERE identity_source IN ({ph})",
+                active_sources,
+            ).fetchall()
     finally:
         conn.close()
 

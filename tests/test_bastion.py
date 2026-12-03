@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.6.0"
+        assert h.json()["version"] == "1.6.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.6.0"
+        assert data["version"] == "v1.6.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.6.0"
-        assert len(about_json["release_notes"]) >= 16
-        assert about_json["release_notes"][0]["version"] == "v1.6.0"
+        assert about_json["tag"] == "v1.6.1"
+        assert len(about_json["release_notes"]) >= 17
+        assert about_json["release_notes"][0]["version"] == "v1.6.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3314,3 +3314,37 @@ def test_v160_batch_asset_import_csv_json_file_dry_run_and_conflict_modes():
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0
+
+
+def test_v161_disabled_identity_source_removed_from_org_tree_and_users():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Confirm Feishu org nodes & users exist from earlier tests while Feishu provider is enabled
+        tree_before = client.get("/api/directory/org-tree", headers=admin_hdr).json()
+        assert any(n["identity_source"] == "feishu" for n in tree_before["trees"])
+        fs_users_before = client.get("/api/directory/users?source=feishu&page=1&page_size=20", headers=admin_hdr).json()
+        assert fs_users_before["total"] >= 1
+
+        # Disable Feishu identity source -> MUST immediately purge & remove Feishu from org tree and directory users!
+        dis_res = client.put(
+            "/api/iam/providers/feishu",
+            headers=admin_hdr,
+            json={"enabled": False, "config": {}, "secrets": {}},
+        )
+        assert dis_res.status_code == 200
+        assert dis_res.json()["enabled"] is False
+        assert dis_res.json()["purged"]["removed_departments"] >= 1
+
+        tree_after = client.get("/api/directory/org-tree", headers=admin_hdr).json()
+        assert all(n["identity_source"] != "feishu" for n in tree_after["trees"])
+        assert client.get("/api/directory/org-tree?source=feishu", headers=admin_hdr).json()["trees"] == []
+
+        fs_users_after = client.get("/api/directory/users?source=feishu&page=1&page_size=20", headers=admin_hdr).json()
+        assert fs_users_after["total"] == 0
+        all_users_after = client.get("/api/directory/users?page=1&page_size=100", headers=admin_hdr).json()
+        assert all(u["identity_source"] != "feishu" for u in all_users_after["items"])
+
+        # AD and Manual sources remain intact
+        assert any(n["identity_source"] == "ad" for n in tree_after["trees"])

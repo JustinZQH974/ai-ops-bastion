@@ -54,9 +54,11 @@ from app.iam import (
     compute_effective_user_grants,
     ensure_default_admin_and_providers,
     ensure_manual_department_hierarchy,
+    get_active_directory_sources,
     get_department_grant,
     get_descendant_dept_keys,
     get_provider_settings,
+    purge_directory_source_data,
     hash_user_password,
     resolve_directory_user,
     serialize_directory_user,
@@ -1016,13 +1018,23 @@ def list_directory_users(
     page_size: int = Query(default=50, ge=10, le=500),
     _user: Dict[str, Any] = Depends(require_viewer),
 ):
+    active_sources = sorted(get_active_directory_sources())
     clauses: List[str] = []
     params: List[Any] = []
     large_sub_key_set: Optional[set] = None
 
     if source:
+        src_req = source.strip().lower()
+        if src_req not in active_sources:
+            if page is not None:
+                return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 1}
+            return []
         clauses.append("identity_source = ?")
-        params.append(source.strip().lower())
+        params.append(src_req)
+    else:
+        ph = ",".join("?" for _ in active_sources)
+        clauses.append(f"identity_source IN ({ph})")
+        params.extend(active_sources)
     if dept_key:
         dk_clean = dept_key.strip()
         if dk_clean.endswith(":root"):
@@ -1454,14 +1466,29 @@ def admin_get_auth_providers(_admin: Dict[str, Any] = Depends(require_admin)):
 def admin_update_auth_provider(
     provider: str,
     req: ProviderUpdateRequest,
-    _admin: Dict[str, Any] = Depends(require_admin),
+    admin: Dict[str, Any] = Depends(require_admin),
 ):
     p = provider.lower().strip()
     if p == "mcp_mfa":
         return save_mfa_settings(req.enabled, req.config, req.secrets)
     if p not in ("ad", "feishu"):
         raise HTTPException(status_code=400, detail="不支持的认证提供方类型")
-    return update_provider_settings(p, req.enabled, req.config, req.secrets)
+    updated = update_provider_settings(p, req.enabled, req.config, req.secrets)
+    if not req.enabled:
+        purged = purge_directory_source_data(p)
+        updated["purged"] = purged
+        if purged["removed_users"] or purged["removed_departments"]:
+            record_audit_log(
+                event_category="iam_rbac",
+                agent_id=None,
+                agent_name=f"管理员:{admin.get('sub', 'admin')}",
+                tool_name=f"directory_disable_{p}",
+                action_summary=f"停用 [{p.upper()}] 身份源并自动移除组织架构 {purged['removed_departments']} 个节点与 {purged['removed_users']} 名成员",
+                risk_level="L2",
+                decision="allowed",
+                status_code=200,
+            )
+    return updated
 
 
 @app.post("/api/iam/providers/ad/test")
