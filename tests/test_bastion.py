@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.5.1"
+        assert h.json()["version"] == "1.5.2"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.5.1"
+        assert data["version"] == "v1.5.2"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.5.1"
-        assert len(about_json["release_notes"]) >= 12
-        assert about_json["release_notes"][0]["version"] == "v1.5.1"
+        assert about_json["tag"] == "v1.5.2"
+        assert len(about_json["release_notes"]) >= 13
+        assert about_json["release_notes"][0]["version"] == "v1.5.2"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3005,3 +3005,98 @@ def test_v151_ad_base_dn_narrowing_purges_out_of_scope_users_and_ancestor_ous():
         assert "ITDept" in root_children_names
         assert "Finance" not in root_children_names
         assert "GroupHQ" not in root_children_names
+
+
+def test_v152_feishu_scopes_fallback_when_root_dept_unauthorized():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        client.put(
+            "/api/iam/providers/feishu",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {"app_id": "cli_scoped_fs_01", "department_id": "0", "default_max_risk_level": "L1"},
+                "secrets": {"app_secret": "ScopedFsSecret123"},
+            },
+        )
+
+        # Simulate Feishu returning `no dept authority error` on root `0`, but `/contact/v3/scopes` grants `od_it_dept` + 1 direct user!
+        def _scoped_get(url, params=None, headers=None, **kwargs):
+            m = MagicMock()
+            p = params or {}
+            if "/departments/0/children" in url:
+                m.json.return_value = {"code": 40004, "msg": "no dept authority error"}
+            elif "/contact/v3/scopes" in url:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "department_ids": ["od_it_dept"],
+                        "user_ids": ["ou_direct_user_02"],
+                        "has_more": False,
+                    },
+                }
+            elif url.endswith("/contact/v3/departments/od_it_dept"):
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {"department": {"open_department_id": "od_it_dept", "name": "IT运维中心", "parent_department_id": "0"}},
+                }
+            elif "/departments/od_it_dept/children" in url:
+                m.json.return_value = {"code": 0, "data": {"items": [], "has_more": False}}
+            elif "/contact/v3/users/find_by_department" in url or url.endswith("/contact/v3/users"):
+                did = p.get("department_id", "")
+                if did == "od_it_dept":
+                    assert p.get("department_id_type") == "open_department_id"
+                    m.json.return_value = {
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {
+                                    "open_id": "ou_dept_user_01",
+                                    "user_id": "dept_u1",
+                                    "name": "陈运维",
+                                    "enterprise_email": "yunwei.chen@example.com",
+                                    "department_ids": ["od_it_dept"],
+                                }
+                            ],
+                            "has_more": False,
+                        },
+                    }
+                else:
+                    m.json.return_value = {"code": 40004, "msg": "no dept authority error"}
+            elif url.endswith("/contact/v3/users/ou_direct_user_02"):
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "user": {
+                            "open_id": "ou_direct_user_02",
+                            "user_id": "direct_u2",
+                            "name": "李安全",
+                            "enterprise_email": "anquan.li@example.com",
+                        }
+                    },
+                }
+            else:
+                m.json.return_value = {"code": 0, "data": {}}
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.return_value = MagicMock(json=lambda: {"code": 0, "tenant_access_token": "tat_scoped_01"})
+        mock_http.get.side_effect = _scoped_get
+
+        # 1. Both Feishu Directory Sync AND MFA Contact Index Sync succeed via `/contact/v3/scopes` fallback!
+        with patch("app.iam.httpx.Client", return_value=mock_http):
+            res = client.post("/api/directory/sync/feishu", headers=admin_hdr)
+            assert res.status_code == 200
+            assert res.json()["synced_total"] == 2
+
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            mfa_sync = client.post(
+                "/api/iam/providers/mcp_mfa/sync-contacts",
+                headers=admin_hdr,
+                json={"config": {"app_id": "cli_scoped_fs_01"}, "secrets": {"app_secret": "ScopedFsSecret123"}},
+            )
+            assert mfa_sync.status_code == 200
+            assert mfa_sync.json()["synced_contacts"] == 2

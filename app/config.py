@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.5.2",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "修复飞书身份源及姓名索引同步报错 no dept authority error（支持按 /contact/v3/scopes 自动降级同步授权部门与成员）",
+        "highlights": [
+            "修复当飞书自建应用「通讯录权限范围」未设为「全部员工」（仅授权了部分部门或指定成员）时，直接查询根部门 0 报错 `no dept authority error` 导致对接失败的 Bug。",
+            "新增统一 `fetch_feishu_org_and_users` 引擎（身份源同步与 MFA 姓名索引共用）：显式自动匹配 `open_department_id` / `department_id` 参数类型；根部门无权访问时自动降级调用 `/open-apis/contact/v3/scopes` 获取应用已获批的全部部门及成员，并给出清晰的可操作中文权限排查提示。",
+        ],
+    },
     {
         "version": "v1.5.1",
         "date": "2026-12-03",

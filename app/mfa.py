@@ -29,7 +29,12 @@ import httpx
 
 from app.config import get_jwt_secret
 from app.database import get_conn, utc_now_iso
-from app.iam import get_provider_settings, normalize_person_name, update_provider_settings
+from app.iam import (
+    fetch_feishu_org_and_users,
+    get_provider_settings,
+    normalize_person_name,
+    update_provider_settings,
+)
 
 
 DEFAULT_MCP_MFA_CONFIG: Dict[str, Any] = {
@@ -196,41 +201,13 @@ def _sync_contacts_with_client(
     root_dept_id: str = "0",
 ) -> Dict[str, Any]:
     """Pull Feishu Contact v3 departments + users into `feishu_bot_contacts` (never touches `directory_users`)."""
-    auth_hdr = {"Authorization": f"Bearer {tenant_token}"}
-    dept_meta: Dict[str, Dict[str, str]] = {
-        root_dept_id: {"name": "飞书企业组织", "parent_id": ""}
-    }
-
-    # 1. Fetch Feishu department hierarchy for disambiguation labels
-    dept_page_tok = ""
-    try:
-        while True:
-            d_params: Dict[str, Any] = {"fetch_child": "true", "page_size": 50}
-            if dept_page_tok:
-                d_params["page_token"] = dept_page_tok
-            d_resp = client.get(
-                f"{feishu_base}/open-apis/contact/v3/departments/{root_dept_id}/children",
-                params=d_params,
-                headers=auth_hdr,
-            ).json()
-            if d_resp.get("code") != 0:
-                break
-            d_data = d_resp.get("data") or {}
-            found_any = False
-            for ditem in d_data.get("items") or []:
-                od_id = str(ditem.get("open_department_id") or ditem.get("department_id") or "").strip()
-                if not od_id or ("open_id" in ditem and "parent_department_id" not in ditem):
-                    continue
-                found_any = True
-                dept_meta[od_id] = {
-                    "name": str(ditem.get("name") or od_id).strip(),
-                    "parent_id": str(ditem.get("parent_department_id") or root_dept_id).strip(),
-                }
-            if not found_any or not d_data.get("has_more"):
-                break
-            dept_page_tok = d_data.get("page_token") or ""
-    except Exception:
-        pass
+    dept_meta, user_items, used_root_did = fetch_feishu_org_and_users(
+        client=client,
+        feishu_base=feishu_base,
+        tenant_token=tenant_token,
+        root_dept_id=root_dept_id,
+        root_label="飞书企业组织",
+    )
 
     def _dept_path(did: str, vis: Optional[Set[str]] = None) -> str:
         seen = vis or set()
@@ -239,83 +216,46 @@ def _sync_contacts_with_client(
         seen.add(did)
         node = dept_meta[did]
         pid = node["parent_id"]
-        if not pid or pid == did or pid not in dept_meta or pid == root_dept_id:
+        if not pid or pid == did or pid not in dept_meta or pid == used_root_did:
             return node["name"]
         parent_p = _dept_path(pid, seen)
         return f"{parent_p} / {node['name']}" if parent_p else node["name"]
 
-    # 2. Fetch all users across discovered departments
     contacts_by_oid: Dict[str, Tuple[Any, ...]] = {}
     now = utc_now_iso()
+    for item in user_items:
+        oid = str(item.get("open_id") or "").strip()
+        if not oid:
+            continue
+        uid = str(item.get("user_id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        en_name = str(item.get("en_name") or "").strip()
+        email = str(item.get("email") or "").strip()
+        ent_email = str(item.get("enterprise_email") or "").strip()
+        primary_mail = ent_email or email
+        prefix = primary_mail.split("@")[0].strip().lower() if "@" in primary_mail else ""
+        mobile = str(item.get("mobile") or "").strip()
 
-    for q_did in list(dept_meta.keys()):
-        page_token = ""
-        while True:
-            params: Dict[str, Any] = {
-                "department_id": q_did,
-                "user_id_type": "open_id",
-                "page_size": 50,
-            }
-            if page_token:
-                params["page_token"] = page_token
+        q_did = str(item.get("_queried_dept_id") or used_root_did)
+        u_depts = [str(x).strip() for x in (item.get("department_ids") or []) if str(x).strip()]
+        leaf_did = u_depts[-1] if u_depts else q_did
+        d_name = str(item.get("department_name") or dept_meta.get(leaf_did, {}).get("name") or "").strip()
+        d_path = _dept_path(leaf_did) or d_name
 
-            u_resp = client.get(
-                f"{feishu_base}/open-apis/contact/v3/users/find_by_department",
-                params=params,
-                headers=auth_hdr,
-            ).json()
-            if u_resp.get("code") != 0 or not isinstance(u_resp.get("data"), dict):
-                # Fallback to /contact/v3/users endpoint
-                u_resp = client.get(
-                    f"{feishu_base}/open-apis/contact/v3/users",
-                    params=params,
-                    headers=auth_hdr,
-                ).json()
-
-            if u_resp.get("code") != 0:
-                if q_did == root_dept_id and not contacts_by_oid:
-                    raise ValueError(
-                        f"拉取飞书通讯录成员失败 ({u_resp.get('msg')})，请确认飞书自建应用已开通通讯录只读权限 (contact:contact.base:readonly)"
-                    )
-                break
-
-            data = u_resp.get("data") or {}
-            for item in data.get("items") or []:
-                oid = str(item.get("open_id") or "").strip()
-                if not oid:
-                    continue
-                uid = str(item.get("user_id") or "").strip()
-                name = str(item.get("name") or "").strip()
-                en_name = str(item.get("en_name") or "").strip()
-                email = str(item.get("email") or "").strip()
-                ent_email = str(item.get("enterprise_email") or "").strip()
-                primary_mail = ent_email or email
-                prefix = primary_mail.split("@")[0].strip().lower() if "@" in primary_mail else ""
-                mobile = str(item.get("mobile") or "").strip()
-
-                u_depts = [str(x).strip() for x in (item.get("department_ids") or []) if str(x).strip()]
-                leaf_did = u_depts[-1] if u_depts else q_did
-                d_name = str(item.get("department_name") or dept_meta.get(leaf_did, {}).get("name") or "").strip()
-                d_path = _dept_path(leaf_did) or d_name
-
-                contacts_by_oid[oid] = (
-                    oid,
-                    uid,
-                    name,
-                    normalize_person_name(name or en_name),
-                    en_name,
-                    email,
-                    ent_email,
-                    prefix,
-                    mobile,
-                    d_name,
-                    d_path,
-                    now,
-                )
-
-            if not data.get("has_more"):
-                break
-            page_token = data.get("page_token") or ""
+        contacts_by_oid[oid] = (
+            oid,
+            uid,
+            name,
+            normalize_person_name(name or en_name),
+            en_name,
+            email,
+            ent_email,
+            prefix,
+            mobile,
+            d_name,
+            d_path,
+            now,
+        )
 
     conn = get_conn()
     try:
