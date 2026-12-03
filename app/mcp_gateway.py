@@ -40,8 +40,9 @@ from app.file_transfer import (
     execute_file_transfer,
     record_file_transfer_ledger,
 )
-from app.guardrail import send_feishu_danger_alert
+from app.guardrail import get_danger_guard_settings, send_feishu_danger_alert
 from app.iam import (
+    compute_effective_user_grants,
     get_directory_user_by_id,
     resolve_directory_user,
     user_can_access_asset,
@@ -50,6 +51,12 @@ from app.iam import (
 )
 from app.jit_service import find_active_jit_grant, record_config_snapshot
 from app.lateral_guard import inspect_lateral_movement
+from app.mcp_hub import (
+    call_imported_mcp_tool,
+    get_imported_tool_with_server,
+    list_active_imported_tools_for_gateway,
+    validate_imported_tool_params,
+)
 from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
     RISK_LEVEL_ORDER,
@@ -542,10 +549,11 @@ async def execute_mcp_tool(
         )
         return _mcp_text_result(kill_msg, is_error=True)
 
-    # 00B. AI Prompt Injection & Jailbreak Firewall on incoming tool arguments
+    # 00B. AI Prompt Injection & Jailbreak Firewall on incoming tool arguments (built-in & imported MCP tools)
     inspect_blob = " \n ".join(
-        str(arguments.get(k) or "")
-        for k in ("command", "sql", "reason", "user_prompt", "agent_reasoning", "endpoint_path")
+        str(v)
+        for v in (arguments or {}).values()
+        if isinstance(v, (str, int, float))
     )
     pi_hit = inspect_prompt_injection(inspect_blob)
     if pi_hit:
@@ -901,6 +909,14 @@ async def execute_mcp_tool(
         dir_pre = "upload" if tool_name == "bastion_upload_file" else "download"
         call_summary = f"FILE {dir_pre.upper()}: {rp_pre[:120]}"
         est_level, _ = classify_file_transfer(dir_pre, rp_pre)
+    else:
+        imp_pre = get_imported_tool_with_server(tool_name)
+        if imp_pre:
+            t_pre, s_pre, _ = imp_pre
+            call_summary = f"MCP[{s_pre['name']}]: {t_pre['orig_name']}"
+            est_level = t_pre["risk_level"]
+            if not s_pre["enabled"] or not t_pre["enabled"] or validate_imported_tool_params(t_pre, arguments):
+                est_level = "BLOCKED"
 
     # Build effective agent context for MFA (if matched user requires feishu_otp, route OTP to that user's Feishu open_id / email!)
     mfa_agent_ctx = dict(agent)
@@ -950,9 +966,8 @@ async def execute_mcp_tool(
                 is_error=(mfa_challenge.get("status") == "MFA_DELIVERY_FAILED"),
             )
 
-    effective_max_risk = _effective_max_risk(
-        agent["max_risk_level"], dir_user["max_risk_level"] if dir_user else None
-    )
+    user_eff_risk = compute_effective_user_grants(dir_user)["effective_max_risk_level"] if dir_user else None
+    effective_max_risk = _effective_max_risk(agent["max_risk_level"], user_eff_risk)
     if active_jit:
         jit_lvl = active_jit["elevated_risk_level"]
         if RISK_LEVEL_ORDER.get(jit_lvl, 1) > RISK_LEVEL_ORDER.get(effective_max_risk, 1):
@@ -2244,6 +2259,248 @@ async def execute_mcp_tool(
             json.dumps({"status": "CONTEXT_RECORDED", "conversation_id": c_id, "session_id": session_id}, ensure_ascii=False)
         )
 
+    # 8. Custom Imported MCP Tool Dispatch (Fine-Grained Sub-Tool Risk, Param ABAC & Four-Eyes Approval)
+    imported_bundle = get_imported_tool_with_server(tool_name)
+    if imported_bundle:
+        t_cfg, s_cfg, _ = imported_bundle
+        mcp_asset_label = f"MCP:{s_cfg['name']}"
+
+        if not s_cfg["enabled"] or not t_cfg["enabled"]:
+            dis_msg = f"拒绝调用：自定义 MCP 工具 [{tool_name}] 或所属服务 [{s_cfg['name']}] 已被管理员停用"
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=mcp_asset_label,
+                protocol="mcp",
+                tool_name=tool_name,
+                action_summary=dis_msg,
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt=dis_msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(dis_msg, is_error=True)
+
+        # 8A. Parameter-Level ABAC Whitelist / Regex / Enum Guard
+        param_hit = validate_imported_tool_params(t_cfg, arguments)
+        if param_hit:
+            p_code, p_reason = param_hit
+            record_agent_security_violation(agent["id"], agent["name"], p_reason)
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="param_guard_block",
+                method_or_tool=tool_name,
+                risk_level="BLOCKED",
+                summary=f"[{p_code}] {p_reason}",
+                payload_obj={"rule_code": p_code, "arguments": _sanitize_json_obj(arguments)},
+                is_blocked=True,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=mcp_asset_label,
+                protocol="mcp",
+                tool_name=tool_name,
+                action_summary=f"[{p_code}] {p_reason}",
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt=p_reason,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(f"[{p_code}] {p_reason}", is_error=True)
+
+        # 8B. Global Lockdown Mode Check & Sub-Tool Risk Level Evaluation
+        t_risk = (t_cfg.get("risk_level") or "L1").upper()
+        dg_state = get_danger_guard_settings()
+        if t_risk == "L3" and dg_state.get("enabled") and (dg_state.get("config") or {}).get("block_all_l3"):
+            lk_msg = f"【重保封网高危自动拦截模式已开启】当前禁止执行 L3 级自定义 MCP 变更工具 [{tool_name}]"
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=mcp_asset_label,
+                protocol="mcp",
+                tool_name=tool_name,
+                action_summary=lk_msg,
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt=lk_msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(lk_msg, is_error=True)
+
+        pol = evaluate_policy(
+            agent_max_level=effective_max_risk,
+            require_l3_approval=bool(agent.get("require_l3_approval") or t_cfg.get("require_approval")),
+            classified_level=t_risk,
+            reason=f"自定义 MCP [{s_cfg['name']} -> {t_cfg['orig_name']}]",
+        )
+        pol_msg = pol.reason
+        needs_appr = bool(pol.requires_approval or t_cfg.get("require_approval"))
+        if needs_appr and pol.allowed and not pol.requires_approval:
+            pol_msg = f"该自定义 MCP 子工具 [{tool_name}] 被配置为强制人工审批复核"
+
+        if not pol.allowed:
+            record_agent_security_violation(agent["id"], agent["name"], pol_msg)
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="policy_decision",
+                method_or_tool=tool_name,
+                risk_level="BLOCKED",
+                summary=pol_msg,
+                is_blocked=True,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=mcp_asset_label,
+                protocol="mcp",
+                tool_name=tool_name,
+                action_summary=pol_msg,
+                request_payload=req_json_str,
+                risk_level="BLOCKED",
+                decision="blocked",
+                status_code=403,
+                output_excerpt=pol_msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(pol_msg, is_error=True)
+
+        if t_risk == "L3" and not (active_jit and active_jit.get("bypass_change_window")):
+            win_ok, win_msg = is_within_change_window()
+            if not win_ok:
+                record_audit_log(
+                    session_id=session_id,
+                    conversation_id=conv_id,
+                    agent_id=agent["id"],
+                    agent_name=actor_label,
+                    asset_name=mcp_asset_label,
+                    protocol="mcp",
+                    tool_name=tool_name,
+                    action_summary=win_msg,
+                    request_payload=req_json_str,
+                    risk_level="BLOCKED",
+                    decision="blocked",
+                    status_code=403,
+                    output_excerpt=win_msg,
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+                return _mcp_text_result(win_msg, is_error=True)
+
+        clean_custom_args = {k: v for k, v in (arguments or {}).items() if k not in ("operator_user", "conversation_id")}
+        if needs_appr:
+            appr_id, four_eyes = _create_approval_ticket(
+                session_id=session_id,
+                conversation_id=conv_id,
+                requester_username=dir_user["username"] if dir_user else "",
+                agent_label=actor_label,
+                agent=agent,
+                asset={"id": 0, "name": mcp_asset_label, "protocol": "mcp"},
+                action_type="imported_mcp_tool",
+                payload={
+                    "qualified_name": tool_name,
+                    "orig_name": t_cfg["orig_name"],
+                    "server_name": s_cfg["name"],
+                    "arguments": clean_custom_args,
+                    "operator_user": dir_user["username"] if dir_user else "",
+                },
+                risk_level=t_risk,
+                reason=pol_msg,
+            )
+            append_session_event(
+                session_id=session_id,
+                direction="bastion_guardrail",
+                event_type="policy_decision",
+                method_or_tool=tool_name,
+                risk_level=t_risk,
+                summary=f"自定义 MCP 变更挂起进入审批队列 (单号 #{appr_id})",
+                payload_obj={"approval_id": appr_id, "four_eyes": four_eyes},
+                is_approval=True,
+            )
+            record_audit_log(
+                session_id=session_id,
+                conversation_id=conv_id,
+                agent_id=agent["id"],
+                agent_name=actor_label,
+                asset_name=mcp_asset_label,
+                protocol="mcp",
+                tool_name=tool_name,
+                action_summary=f"[待审批#{appr_id}] {s_cfg['name']}.{t_cfg['orig_name']}",
+                request_payload=req_json_str,
+                risk_level=t_risk,
+                decision="pending_approval",
+                status_code=202,
+                output_excerpt=pol_msg,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+            return _mcp_text_result(
+                json.dumps(
+                    {
+                        "status": "PENDING_APPROVAL",
+                        "approval_id": appr_id,
+                        "four_eyes_required": four_eyes,
+                        "tool": tool_name,
+                        "message": f"自定义 MCP 高危/变更操作已挂起生成工单 #{appr_id}，待管理员审批通过后由堡垒机自动转发上游 MCP 执行。可调用 bastion_get_approval(approval_id={appr_id}) 查询执行结果。",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+
+        # Execute allowed imported MCP tool on upstream server
+        ok_call, raw_out, dur_ms = await asyncio.to_thread(call_imported_mcp_tool, tool_name, arguments, dir_user)
+        safe_out = _sanitize_remote_output(redact_sensitive_output(raw_out), mcp_asset_label)
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_to_target",
+            event_type="target_execution",
+            method_or_tool=tool_name,
+            risk_level=t_risk,
+            summary=f"转发调用自定义 MCP [{s_cfg['name']} -> {t_cfg['orig_name']}] ({'成功' if ok_call else '失败'}, {dur_ms}ms)",
+            payload_obj={"output_preview": safe_out[:400]},
+            duration_ms=dur_ms,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=conv_id,
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            asset_name=mcp_asset_label,
+            protocol="mcp",
+            tool_name=tool_name,
+            action_summary=f"调用自定义 MCP [{s_cfg['name']}.{t_cfg['orig_name']}]",
+            request_payload=req_json_str,
+            risk_level=t_risk,
+            decision="allowed",
+            status_code=200 if ok_call else 502,
+            output_excerpt=safe_out[:1000],
+            duration_ms=dur_ms,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(safe_out, is_error=not ok_call)
+
     return _mcp_text_result(f"未知的 MCP 工具名称: {tool_name}", is_error=True)
 
 
@@ -2329,14 +2586,18 @@ async def handle_jsonrpc_message(
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         elif method == "tools/list":
-            # Dynamically filter tools according to the matched user's allowed_mcp_tools (or active JIT grant)!
+            # Dynamically merge built-in tools + active imported MCP sub-tools, filtered by user scope!
+            imported_raw = list_active_imported_tools_for_gateway()
+            imported_clean = [{k: v for k, v in ct.items() if k != "_bastion_meta"} for ct in imported_raw]
+            all_tools = [*MCP_TOOLS_SCHEMA, *imported_clean]
+
             if dir_user:
                 has_jit = find_active_jit_grant(agent_id=agent["id"], dir_username=dir_user["username"]) is not None
-                filtered_tools = MCP_TOOLS_SCHEMA if has_jit else [t for t in MCP_TOOLS_SCHEMA if user_can_use_mcp_tool(dir_user, t["name"])]
+                filtered_tools = all_tools if has_jit else [t for t in all_tools if user_can_use_mcp_tool(dir_user, t["name"])]
             elif agent.get("require_user_match") or header_user_hint:
                 filtered_tools = [t for t in MCP_TOOLS_SCHEMA if t["name"] in ("bastion_authenticate_user", "bastion_verify_mfa")]
             else:
-                filtered_tools = MCP_TOOLS_SCHEMA
+                filtered_tools = all_tools
             resp_obj = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": filtered_tools}}
 
         elif method == "tools/call":

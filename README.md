@@ -1,6 +1,6 @@
 # AI Ops Bastion — AI 时代的运维堡垒机
 
-[![Version](https://img.shields.io/badge/version-v1.3.2-blue.svg)](./README.md)
+[![Version](https://img.shields.io/badge/version-v1.4.0-blue.svg)](./README.md)
 [![MLPS 2.0](https://img.shields.io/badge/Compliance-等保2.0三级哈希链审计-ef4444.svg)](./README.md)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20SSE-10b981.svg)](./README.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./README.md)
@@ -88,8 +88,14 @@
 
 ### 14. 双角色登录页与普通用户个人自助工作台 (`v1.3.0+`)
 - **双角色隔离登录入口（员工密码由 AD 域控实时校验 `v1.3.2`）**：登录页支持切换 **「普通用户登录（个人工作台）」** 与 **「管理员登录（平台管控台）」**。普通员工通过 **企业 AD 域账号与域密码实时校验** 或 **飞书机器人推送 6 位动态验证码** 登录专属自助工作台（平台不维护或修改独立的员工门户密码）；普通用户 JWT 会话携带 `portal_session` 作用域隔离标识，严禁访问任何平台管理 API。
-- **个人授权全景查询**：员工登录后可一目了然查阅本人获批的 **服务器/网络/数据库资产（含生效中 JIT 临时提权，自动脱敏隐藏蜜罐与底层密码）**、**允许调用的 MCP 工具**、**运维 Skill (SOP 全文阅读)** 以及个人调用审计流水。
-- **零越权自助签发个人对接 Token**：员工可自行签发、轮换密钥、启停或吊销个人专属 MCP Token（自动强绑定 `bound_user_id`），后端强制校验 Token 风险上限与资产子集绝不超过管理员授予该员工的权限边界，并提供 Claude Code / Cursor / Cline / Antigravity 标准配置一键复制。
+- **个人授权全景查询**：员工登录后可一目了然查阅本人获批的 **服务器/网络/数据库资产（含部门继承与 JIT 临时提权，自动脱敏隐藏蜜罐与底层密码）**、**允许调用的内置与自定义 MCP 工具**、**运维 Skill (SOP 全文阅读)** 以及个人调用审计流水。
+- **零越权自助签发个人对接 Token**：员工可自行签发、轮换密钥、启停或吊销个人专属 MCP Token（自动强绑定 `bound_user_id`），后端强制校验 Token 风险上限与资产子集绝不超过员工本人及所属部门获批的权限边界。
+
+### 15. 自定义 MCP 导入托管仓库、子工具入参级白名单与部门批量继承授权 (`v1.4.0+`)
+- **多模式自定义 MCP 导入与托管**：支持一键粘贴标准 **`mcp.json`（兼容 Claude / Cursor 格式）批量导入**、接入**远程 Streamable HTTP / SSE MCP 服务**（Fernet 加密托管上游鉴权 Header），以及**本地托管 Python / Node Stdio MCP 脚本**（加密注入底层服务账密环境变量，并自动透传经核验的真实员工身份 `X-Bastion-Verified-User` / `BASTION_OPERATOR_USER`）。无需开放整机 WinRM / SSH 即可将“仅限查询/新建域用户的最小权限 AD MCP”安全纳入平台。
+- **子工具级（Tool-Level）独立定级与双人四眼复核**：自动调用上游 `tools/list` 发现全部子工具与 JSON Schema，支持对单个子工具独立启停、配置 `L1 / L2 / L3 / BLOCKED` 风险定级及绑定双人四眼复核（二审通过后由堡垒机自动回调上游自定义 MCP 执行）。
+- **工具入参级（Parameter-Level ABAC）边界约束**：支持对任意子工具参数配置正则白名单（`regex_allow`）、枚举值白名单（`enum_allow`）、高危禁用正则（`regex_deny`）与必填检查（如限制新建 AD 用户的 `ou_path` 仅允许匹配指定部门 OU）。
+- **组织架构「部门级批量继承授权」**：支持在 AD / 飞书多级部门树节点上直接分配可用 MCP 工具、设备资产与部门风险等级，旗下所有子孙部门与员工自动递归继承并在个人自助工作台实时生效。
 
 ---
 

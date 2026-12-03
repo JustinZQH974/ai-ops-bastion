@@ -442,6 +442,10 @@ def init_db() -> None:
                 full_path TEXT NOT NULL DEFAULT '',
                 order_no INTEGER NOT NULL DEFAULT 0,
                 external_dn TEXT NOT NULL DEFAULT '',
+                allowed_mcp_tools TEXT NOT NULL DEFAULT '[]',
+                allowed_asset_ids TEXT NOT NULL DEFAULT '[]',
+                allowed_zones TEXT NOT NULL DEFAULT '[]',
+                max_risk_level TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL,
                 UNIQUE(identity_source, dept_key)
             );
@@ -455,8 +459,54 @@ def init_db() -> None:
                 used INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS imported_mcp_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                transport_type TEXT NOT NULL DEFAULT 'streamable_http',
+                endpoint_url TEXT NOT NULL DEFAULT '',
+                command TEXT NOT NULL DEFAULT '',
+                args_json TEXT NOT NULL DEFAULT '[]',
+                hosted_script_content TEXT NOT NULL DEFAULT '',
+                encrypted_secrets TEXT NOT NULL DEFAULT '',
+                pass_user_header INTEGER NOT NULL DEFAULT 1,
+                timeout_sec INTEGER NOT NULL DEFAULT 30,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                description TEXT NOT NULL DEFAULT '',
+                last_synced_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS imported_mcp_tools (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id INTEGER NOT NULL,
+                server_slug TEXT NOT NULL,
+                orig_name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                input_schema_json TEXT NOT NULL DEFAULT '{}',
+                risk_level TEXT NOT NULL DEFAULT 'L1',
+                require_approval INTEGER NOT NULL DEFAULT 0,
+                param_rules_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                call_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(server_id, orig_name)
+            );
             """
         )
+
+        dept_cols = {r["name"] for r in conn.execute("PRAGMA table_info(directory_departments)").fetchall()}
+        for col_name, col_def in [
+            ("allowed_mcp_tools", "TEXT NOT NULL DEFAULT '[]'"),
+            ("allowed_asset_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("allowed_zones", "TEXT NOT NULL DEFAULT '[]'"),
+            ("max_risk_level", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in dept_cols:
+                conn.execute(f"ALTER TABLE directory_departments ADD COLUMN {col_name} {col_def}")
 
         dir_user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(directory_users)").fetchall()}
         for col_name, col_def in [

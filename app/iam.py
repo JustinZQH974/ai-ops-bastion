@@ -1143,24 +1143,176 @@ def resolve_directory_user(identifier: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def _parse_json_list(raw: Any) -> List[Any]:
+    if isinstance(raw, list):
+        return raw
+    try:
+        v = json.loads(raw or "[]")
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
+def get_department_grant(identity_source: str, dept_key: str) -> Optional[Dict[str, Any]]:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM directory_departments WHERE identity_source = ? AND dept_key = ?",
+            (identity_source.strip().lower(), dept_key.strip()),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["allowed_mcp_tools"] = _parse_json_list(d.get("allowed_mcp_tools"))
+        d["allowed_asset_ids"] = _parse_json_list(d.get("allowed_asset_ids"))
+        d["allowed_zones"] = _parse_json_list(d.get("allowed_zones"))
+        d["max_risk_level"] = (d.get("max_risk_level") or "").strip().upper()
+        return d
+    finally:
+        conn.close()
+
+
+def update_department_grant(
+    *,
+    identity_source: str,
+    dept_key: str,
+    allowed_mcp_tools: List[str],
+    allowed_asset_ids: List[Any],
+    allowed_zones: List[str],
+    max_risk_level: str = "",
+) -> Dict[str, Any]:
+    src = identity_source.strip().lower()
+    dk = dept_key.strip()
+    rk = (max_risk_level or "").strip().upper()
+    if rk and rk not in ("L1", "L2", "L3"):
+        raise ValueError("部门最高风险等级仅支持留空或 L1 / L2 / L3")
+
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            UPDATE directory_departments SET
+                allowed_mcp_tools = ?,
+                allowed_asset_ids = ?,
+                allowed_zones = ?,
+                max_risk_level = ?,
+                updated_at = ?
+            WHERE identity_source = ? AND dept_key = ?
+            """,
+            (
+                json.dumps(allowed_mcp_tools or [], ensure_ascii=False),
+                json.dumps(allowed_asset_ids or [], ensure_ascii=False),
+                json.dumps(allowed_zones or [], ensure_ascii=False),
+                rk,
+                utc_now_iso(),
+                src,
+                dk,
+            ),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ValueError(f"未找到组织架构部门节点 [{src}:{dk}]")
+    finally:
+        conn.close()
+    res = get_department_grant(src, dk)
+    assert res is not None
+    return res
+
+
+def compute_effective_user_grants(dir_user: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Merge an employee's direct grants with inherited grants from all ancestor departments
+    along their organizational hierarchy (`dept_key` -> `parent_key` -> ... -> root).
+    """
+    direct_tools = list(dir_user.get("allowed_mcp_tools") or [])
+    direct_assets = [str(x) for x in (dir_user.get("allowed_asset_ids") or [])]
+    direct_zones = list(dir_user.get("allowed_zones") or [])
+    risk_ord = {"L1": 1, "L2": 2, "L3": 3}
+    ord_to_risk = {1: "L1", 2: "L2", 3: "L3"}
+    max_ord = risk_ord.get(str(dir_user.get("max_risk_level") or "L1").upper(), 1)
+
+    eff_tools: List[str] = list(direct_tools)
+    eff_assets: List[str] = list(direct_assets)
+    eff_zones: List[str] = list(direct_zones)
+    inherited_depts: List[str] = []
+
+    src = (dir_user.get("identity_source") or "").strip().lower()
+    cur_dk = (dir_user.get("dept_key") or "").strip()
+
+    if src and cur_dk:
+        conn = get_conn()
+        try:
+            seen_dks: Set[str] = set()
+            while cur_dk and cur_dk not in seen_dks and len(seen_dks) < 20:
+                seen_dks.add(cur_dk)
+                row = conn.execute(
+                    """
+                    SELECT name, parent_key, allowed_mcp_tools, allowed_asset_ids, allowed_zones, max_risk_level
+                    FROM directory_departments
+                    WHERE identity_source = ? AND dept_key = ?
+                    """,
+                    (src, cur_dk),
+                ).fetchone()
+                if not row:
+                    break
+                dt = [str(x) for x in _parse_json_list(row["allowed_mcp_tools"])]
+                da = [str(x) for x in _parse_json_list(row["allowed_asset_ids"])]
+                dz = [str(x) for x in _parse_json_list(row["allowed_zones"])]
+                dr = (row["max_risk_level"] or "").strip().upper()
+
+                if dt or da or dz or dr:
+                    inherited_depts.append(row["name"])
+                for x in dt:
+                    if x not in eff_tools:
+                        eff_tools.append(x)
+                for x in da:
+                    if x not in eff_assets:
+                        eff_assets.append(x)
+                for x in dz:
+                    if x not in eff_zones:
+                        eff_zones.append(x)
+                if dr in risk_ord and risk_ord[dr] > max_ord:
+                    max_ord = risk_ord[dr]
+
+                cur_dk = (row["parent_key"] or "").strip()
+        finally:
+            conn.close()
+
+    return {
+        "effective_mcp_tools": eff_tools,
+        "effective_asset_ids": eff_assets,
+        "effective_zones": eff_zones,
+        "effective_max_risk_level": ord_to_risk.get(max_ord, "L1"),
+        "inherited_depts": inherited_depts,
+        "direct_asset_ids": direct_assets,
+        "direct_zones": direct_zones,
+    }
+
+
 def user_can_use_mcp_tool(dir_user: Dict[str, Any], tool_name: str) -> bool:
-    """Check if the matched employee is authorized to invoke a specific MCP tool."""
-    # Authentication, MFA unlock & conversation audit context helper tools are always callable
+    """Check if the matched employee (direct + department inheritance) is authorized to invoke `tool_name`."""
     if tool_name in ("bastion_verify_mfa", "bastion_authenticate_user", "bastion_get_approval", "bastion_report_context"):
         return True
-    allowed = dir_user.get("allowed_mcp_tools") or []
-    return "*" in allowed or tool_name in allowed
+    eff = compute_effective_user_grants(dir_user)
+    allowed = eff["effective_mcp_tools"]
+    if "*" in allowed or tool_name in allowed:
+        return True
+    if "__" in tool_name:
+        srv_slug = tool_name.split("__", 1)[0]
+        if f"mcp_server:{srv_slug}" in allowed:
+            return True
+    return False
 
 
 def user_can_access_asset(dir_user: Dict[str, Any], asset: Dict[str, Any]) -> bool:
     """
-    Check if the matched employee is authorized to operate on a specific device/DB asset.
-    Authorized if '*' is granted, OR asset ID is explicitly in allowed_asset_ids, OR asset zone is in allowed_zones.
+    Check if the matched employee (direct + department inheritance) is authorized to operate on `asset`.
     """
     if not asset.get("enabled", True):
         return False
-    allowed_ids = [str(x) for x in (dir_user.get("allowed_asset_ids") or [])]
-    allowed_zones = dir_user.get("allowed_zones") or []
+    eff = compute_effective_user_grants(dir_user)
+    allowed_ids = eff["effective_asset_ids"]
+    allowed_zones = eff["effective_zones"]
 
     if "*" in allowed_ids or "*" in allowed_zones:
         return True
@@ -1261,15 +1413,25 @@ def build_directory_org_tree(source_filter: Optional[str] = None) -> Dict[str, A
 
     nodes_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for d in d_rows:
-        pair = (d["identity_source"], d["dept_key"])
+        dd = dict(d)
+        pair = (dd["identity_source"], dd["dept_key"])
+        d_tools = _parse_json_list(dd.get("allowed_mcp_tools"))
+        d_assets = _parse_json_list(dd.get("allowed_asset_ids"))
+        d_zones = _parse_json_list(dd.get("allowed_zones"))
+        d_risk = (dd.get("max_risk_level") or "").strip().upper()
         nodes_by_pair[pair] = {
-            "id": d["id"],
-            "identity_source": d["identity_source"],
-            "dept_key": d["dept_key"],
-            "name": d["name"],
-            "parent_key": d["parent_key"] or "",
-            "full_path": d["full_path"] or d["name"],
-            "order_no": d["order_no"],
+            "id": dd["id"],
+            "identity_source": dd["identity_source"],
+            "dept_key": dd["dept_key"],
+            "name": dd["name"],
+            "parent_key": dd["parent_key"] or "",
+            "full_path": dd["full_path"] or dd["name"],
+            "order_no": dd["order_no"],
+            "allowed_mcp_tools": d_tools,
+            "allowed_asset_ids": d_assets,
+            "allowed_zones": d_zones,
+            "max_risk_level": d_risk,
+            "has_dept_grant": bool(d_tools or d_assets or d_zones or d_risk),
             "direct_count": direct_counts.get(pair, 0),
             "member_count": 0,
             "children": [],

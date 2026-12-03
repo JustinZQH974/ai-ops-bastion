@@ -18,8 +18,10 @@ from app.ai_defense import (
     ensure_default_ai_defense_settings,
     get_ai_defense_settings,
     llm_proxy_router,
+    sanitize_indirect_prompt_injection,
     save_ai_defense_settings,
 )
+from app.connectors.base import ExecutionResult
 from app.audit_chain import verify_audit_hash_chain
 from app.auth import (
     create_totp_preauth_jwt,
@@ -49,8 +51,10 @@ from app.file_transfer import execute_file_transfer, record_file_transfer_ledger
 from app.iam import (
     authenticate_local_user,
     build_directory_org_tree,
+    compute_effective_user_grants,
     ensure_default_admin_and_providers,
     ensure_manual_department_hierarchy,
+    get_department_grant,
     get_descendant_dept_keys,
     get_provider_settings,
     hash_user_password,
@@ -60,6 +64,7 @@ from app.iam import (
     sync_ad_directory_users,
     sync_feishu_directory_users,
     test_ad_connection,
+    update_department_grant,
     update_provider_settings,
     verify_ad_employee_credentials,
     verify_user_password,
@@ -85,6 +90,17 @@ from app.lateral_guard import (
     save_lateral_guard_settings,
 )
 from app.mcp_gateway import mcp_router
+from app.mcp_hub import (
+    call_imported_mcp_tool,
+    get_imported_server_by_id,
+    import_mcp_servers_from_json,
+    list_imported_mcp_servers,
+    make_qualified_tool_name,
+    normalize_mcp_slug,
+    serialize_imported_tool,
+    sync_imported_mcp_server_tools,
+    validate_imported_tool_params,
+)
 from app.portal import portal_router
 from app.mfa import (
     ensure_default_mfa_provider,
@@ -733,7 +749,79 @@ def change_own_password(req: PasswordChangeRequest, current_user: Dict[str, Any]
 
 @app.get("/api/directory/mcp-tools")
 def list_grantable_mcp_tools(_user: Dict[str, Any] = Depends(require_viewer)):
-    return GRANTABLE_MCP_TOOLS
+    items: List[Dict[str, Any]] = [{**t, "source": "builtin"} for t in GRANTABLE_MCP_TOOLS]
+    for srv in list_imported_mcp_servers(enabled_only=False):
+        items.append(
+            {
+                "name": f"mcp_server:{srv['slug']}",
+                "label": f"[导入MCP整包] {srv['name']} (全部子工具)",
+                "desc": f"授权调用自定义 MCP [{srv['name']}] 下所有已启用的子工具",
+                "source": "imported_server",
+                "server_slug": srv["slug"],
+            }
+        )
+        for tl in srv.get("tools") or []:
+            items.append(
+                {
+                    "name": tl["qualified_name"],
+                    "label": f"[{srv['name']} · {tl['risk_level']}] {tl['orig_name']}",
+                    "desc": tl["description"] or f"子工具标识: {tl['qualified_name']}",
+                    "source": "imported_tool",
+                    "server_slug": srv["slug"],
+                    "risk_level": tl["risk_level"],
+                }
+            )
+    return items
+
+
+class DepartmentGrantUpdateRequest(BaseModel):
+    identity_source: str = Field(..., pattern="^(ad|feishu|manual)$")
+    dept_key: str = Field(..., min_length=1, max_length=300)
+    allowed_mcp_tools: List[str] = Field(default_factory=list)
+    allowed_asset_ids: List[Any] = Field(default_factory=list)
+    allowed_zones: List[str] = Field(default_factory=list)
+    max_risk_level: str = Field(default="", pattern="^(|L1|L2|L3)$")
+
+
+@app.get("/api/directory/departments/grant")
+def api_get_department_grant(
+    source: str = Query(...),
+    dept_key: str = Query(...),
+    _user: Dict[str, Any] = Depends(require_viewer),
+):
+    d = get_department_grant(source, dept_key)
+    if not d:
+        raise HTTPException(status_code=404, detail="未找到该组织部门节点")
+    return d
+
+
+@app.put("/api/directory/departments/grant")
+def api_update_department_grant(
+    req: DepartmentGrantUpdateRequest,
+    actor: Dict[str, Any] = Depends(require_perm("directory:write", "iam:manage")),
+):
+    try:
+        updated = update_department_grant(
+            identity_source=req.identity_source,
+            dept_key=req.dept_key,
+            allowed_mcp_tools=req.allowed_mcp_tools,
+            allowed_asset_ids=req.allowed_asset_ids,
+            allowed_zones=req.allowed_zones,
+            max_risk_level=req.max_risk_level,
+        )
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="department_grant_update",
+            action_summary=f"配置部门级批量继承授权 [{updated['full_path']}] (MCP工具={len(req.allowed_mcp_tools)}项, 资产={len(req.allowed_asset_ids)}项, 等级={req.max_risk_level or '不限'})",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return updated
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/directory/org-tree")
@@ -2284,51 +2372,63 @@ async def review_approval(
                 detail=f"违反高危操作【四眼复核】职责分离原则：二审终核人不能与一审初核人 ({first_uname}) 为同一账号！请切换另一名复核员账号完成终审。",
             )
 
-    # Final Approval Reached -> Execute on Target Asset via Bastion!
-    fetched = get_asset_with_decrypted_creds(ticket["asset_id"])
-    if not fetched:
-        raise HTTPException(status_code=404, detail="关联的目标资产已被删除，无法执行")
-    asset, creds = fetched
+    # Final Approval Reached -> Execute on Target Asset or Upstream Custom MCP via Bastion!
     payload = json.loads(ticket["payload_json"])
-
-    if ticket["action_type"] == "file_upload":
-        before_txt = ""
-        if (payload.get("encoding") or "utf-8").lower() == "utf-8":
-            try:
-                dl_res, _, _ = await asyncio.to_thread(
-                    execute_file_transfer,
-                    asset,
-                    creds,
-                    {"direction": "download", "remote_path": payload.get("remote_path", "")},
-                )
-                if dl_res.success and dl_res.output.startswith("[文件:") and "\n" in dl_res.output:
-                    before_txt = dl_res.output.split("\n", 1)[1]
-            except Exception:
-                before_txt = ""
-
-        exec_res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, payload)
-        if exec_res.success and (payload.get("encoding") or "utf-8").lower() == "utf-8":
-            record_config_snapshot(
-                approval_id=approval_id,
-                session_id=sess_id,
-                asset_id=asset["id"],
-                asset_name=asset["name"],
-                target_path=payload.get("remote_path", ""),
-                before_content=before_txt,
-                after_content=payload.get("content", ""),
-            )
-        conn_ft = get_conn()
-        try:
-            conn_ft.execute(
-                "UPDATE file_transfers SET status = ?, file_size = ?, sha256_hash = ? WHERE approval_id = ?",
-                ("completed" if exec_res.success else "failed", f_size, f_sha, approval_id),
-            )
-            conn_ft.commit()
-        finally:
-            conn_ft.close()
+    if ticket["action_type"] == "imported_mcp_tool":
+        asset = {"id": None, "name": ticket["asset_name"], "protocol": ticket["protocol"]}
+        op_u = resolve_directory_user(payload.get("operator_user") or "") if payload.get("operator_user") else None
+        ok_mcp, out_mcp, dur_mcp = await asyncio.to_thread(
+            call_imported_mcp_tool,
+            payload.get("qualified_name", ""),
+            payload.get("arguments") or {},
+            op_u,
+        )
+        cleaned_mcp, _ = sanitize_indirect_prompt_injection(out_mcp)
+        exec_res = ExecutionResult(ok_mcp, 0 if ok_mcp else 1, cleaned_mcp, "" if ok_mcp else cleaned_mcp, dur_mcp)
     else:
-        connector = get_connector(asset["protocol"])
-        exec_res = await asyncio.to_thread(connector.execute, asset, creds, payload)
+        fetched = get_asset_with_decrypted_creds(ticket["asset_id"])
+        if not fetched:
+            raise HTTPException(status_code=404, detail="关联的目标资产已被删除，无法执行")
+        asset, creds = fetched
+
+        if ticket["action_type"] == "file_upload":
+            before_txt = ""
+            if (payload.get("encoding") or "utf-8").lower() == "utf-8":
+                try:
+                    dl_res, _, _ = await asyncio.to_thread(
+                        execute_file_transfer,
+                        asset,
+                        creds,
+                        {"direction": "download", "remote_path": payload.get("remote_path", "")},
+                    )
+                    if dl_res.success and dl_res.output.startswith("[文件:") and "\n" in dl_res.output:
+                        before_txt = dl_res.output.split("\n", 1)[1]
+                except Exception:
+                    before_txt = ""
+
+            exec_res, f_size, f_sha = await asyncio.to_thread(execute_file_transfer, asset, creds, payload)
+            if exec_res.success and (payload.get("encoding") or "utf-8").lower() == "utf-8":
+                record_config_snapshot(
+                    approval_id=approval_id,
+                    session_id=sess_id,
+                    asset_id=asset["id"],
+                    asset_name=asset["name"],
+                    target_path=payload.get("remote_path", ""),
+                    before_content=before_txt,
+                    after_content=payload.get("content", ""),
+                )
+            conn_ft = get_conn()
+            try:
+                conn_ft.execute(
+                    "UPDATE file_transfers SET status = ?, file_size = ?, sha256_hash = ? WHERE approval_id = ?",
+                    ("completed" if exec_res.success else "failed", f_size, f_sha, approval_id),
+                )
+                conn_ft.commit()
+            finally:
+                conn_ft.close()
+        else:
+            connector = get_connector(asset["protocol"])
+            exec_res = await asyncio.to_thread(connector.execute, asset, creds, payload)
 
     sanitized_out = redact_sensitive_output(
         (exec_res.output + ("\n" + exec_res.error if exec_res.error else "")).strip()
@@ -2997,6 +3097,383 @@ def api_simulate_lateral_guard(
         "target": "-",
         "reason": f"通过校验：在源资产 [{src_asset['name']} ({src_asset['host']})] 上未发现跨节点横向跳转或越权探测载荷（或当前已关闭横向移动拦截开关）。",
     }
+
+
+# -------------------- v1.4.0: Custom MCP Import Hub & Sub-Tool Fine-Grained Governance --------------------
+
+class McpHubServerUpsertRequest(BaseModel):
+    slug: str = Field(..., min_length=2, max_length=50)
+    name: str = Field(..., min_length=2, max_length=120)
+    transport_type: str = Field(default="streamable_http", pattern="^(streamable_http|sse|stdio)$")
+    endpoint_url: str = ""
+    command: str = ""
+    args: List[str] = Field(default_factory=list)
+    hosted_script_content: str = ""
+    headers: Optional[Dict[str, str]] = None
+    env: Optional[Dict[str, str]] = None
+    pass_user_header: bool = True
+    timeout_sec: int = Field(default=30, ge=3, le=180)
+    description: str = ""
+    enabled: bool = True
+    auto_sync_tools: bool = True
+
+
+class McpHubImportJsonRequest(BaseModel):
+    mcp_json: str = Field(..., min_length=2)
+    auto_probe: bool = True
+
+
+class McpHubManualToolCreateRequest(BaseModel):
+    orig_name: str = Field(..., min_length=1, max_length=80)
+    description: str = ""
+    input_schema: Dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
+    risk_level: str = Field(default="L1", pattern="^(L1|L2|L3|BLOCKED)$")
+    require_approval: bool = False
+    param_rules: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class McpHubToolPolicyUpdateRequest(BaseModel):
+    description: Optional[str] = None
+    risk_level: Optional[str] = Field(default=None, pattern="^(L1|L2|L3|BLOCKED)$")
+    require_approval: Optional[bool] = None
+    param_rules: Optional[List[Dict[str, Any]]] = None
+    enabled: Optional[bool] = None
+
+
+class McpHubToolTestCallRequest(BaseModel):
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/api/mcp-hub/servers")
+def api_list_mcp_hub_servers(_user: Dict[str, Any] = Depends(require_viewer)):
+    return list_imported_mcp_servers(enabled_only=False)
+
+
+@app.post("/api/mcp-hub/import-json", status_code=201)
+async def api_import_mcp_json(
+    req: McpHubImportJsonRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    try:
+        servers = await asyncio.to_thread(import_mcp_servers_from_json, req.mcp_json, req.auto_probe)
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="mcp_hub_import_json",
+            action_summary=f"通过 mcp.json 批量导入自定义 MCP 服务 {len(servers)} 个: {[s['slug'] for s in servers]}",
+            risk_level="L2",
+            decision="allowed",
+            status_code=201,
+        )
+        return {"imported_count": len(servers), "servers": servers}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析或导入 mcp.json 失败: {exc}")
+
+
+@app.post("/api/mcp-hub/servers", status_code=201)
+async def api_create_mcp_hub_server(
+    req: McpHubServerUpsertRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    slug = normalize_mcp_slug(req.slug)
+    now = utc_now_iso()
+    enc_sec = encrypt_credentials({"headers": req.headers or {}, "env": req.env or {}})
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO imported_mcp_servers (
+                slug, name, transport_type, endpoint_url, command, args_json,
+                hosted_script_content, encrypted_secrets, pass_user_header,
+                timeout_sec, enabled, description, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                slug,
+                req.name.strip(),
+                req.transport_type,
+                req.endpoint_url.strip(),
+                req.command.strip(),
+                json.dumps(req.args or [], ensure_ascii=False),
+                req.hosted_script_content,
+                enc_sec,
+                1 if req.pass_user_header else 0,
+                req.timeout_sec,
+                1 if req.enabled else 0,
+                req.description.strip(),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        sid = int(cur.lastrowid)
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"自定义 MCP 标识 [{slug}] 已存在")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+    sync_err = ""
+    if req.auto_sync_tools:
+        try:
+            await asyncio.to_thread(sync_imported_mcp_server_tools, sid)
+        except Exception as exc:
+            sync_err = str(exc)
+
+    srv = get_imported_server_by_id(sid)
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{actor.get('sub', 'admin')}",
+        tool_name="mcp_hub_server_create",
+        action_summary=f"导入/新建自定义 MCP 服务 [{req.name} ({slug})] (模式={req.transport_type})",
+        risk_level="L2",
+        decision="allowed",
+        status_code=201,
+    )
+    return {**(srv or {}), "sync_warning": sync_err}
+
+
+@app.put("/api/mcp-hub/servers/{server_id}")
+def api_update_mcp_hub_server(
+    server_id: int,
+    req: McpHubServerUpsertRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM imported_mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="自定义 MCP 服务不存在")
+        cur_d = dict(row)
+        old_sec = decrypt_credentials(cur_d["encrypted_secrets"]) if cur_d["encrypted_secrets"] else {"headers": {}, "env": {}}
+        new_headers = req.headers if req.headers is not None and len(req.headers) > 0 else old_sec.get("headers", {})
+        new_env = req.env if req.env is not None and len(req.env) > 0 else old_sec.get("env", {})
+        new_enc = encrypt_credentials({"headers": new_headers, "env": new_env})
+
+        conn.execute(
+            """
+            UPDATE imported_mcp_servers SET
+                name = ?, transport_type = ?, endpoint_url = ?, command = ?, args_json = ?,
+                hosted_script_content = ?, encrypted_secrets = ?, pass_user_header = ?,
+                timeout_sec = ?, enabled = ?, description = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                req.name.strip(),
+                req.transport_type,
+                req.endpoint_url.strip(),
+                req.command.strip(),
+                json.dumps(req.args or [], ensure_ascii=False),
+                req.hosted_script_content,
+                new_enc,
+                1 if req.pass_user_header else 0,
+                req.timeout_sec,
+                1 if req.enabled else 0,
+                req.description.strip(),
+                utc_now_iso(),
+                server_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{actor.get('sub', 'admin')}",
+        tool_name="mcp_hub_server_update",
+        action_summary=f"更新自定义 MCP 服务配置 [{req.name}] (#{server_id})",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return get_imported_server_by_id(server_id)
+
+
+@app.delete("/api/mcp-hub/servers/{server_id}")
+def api_delete_mcp_hub_server(
+    server_id: int,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT slug, name FROM imported_mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="自定义 MCP 服务不存在")
+        conn.execute("DELETE FROM imported_mcp_tools WHERE server_id = ?", (server_id,))
+        conn.execute("DELETE FROM imported_mcp_servers WHERE id = ?", (server_id,))
+        conn.commit()
+        s_name = row["name"]
+    finally:
+        conn.close()
+
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{actor.get('sub', 'admin')}",
+        tool_name="mcp_hub_server_delete",
+        action_summary=f"移除自定义 MCP 服务 [{s_name}] (#{server_id})",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return {"deleted": True, "id": server_id}
+
+
+@app.post("/api/mcp-hub/servers/{server_id}/sync-tools")
+async def api_sync_mcp_hub_tools(
+    server_id: int,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    try:
+        res = await asyncio.to_thread(sync_imported_mcp_server_tools, server_id)
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="mcp_hub_sync_tools",
+            action_summary=f"探测同步自定义 MCP (#{server_id}) 子工具列表，发现 {res['synced_count']} 个工具",
+            risk_level="L1",
+            decision="allowed",
+            status_code=200,
+        )
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"探测上游 MCP 工具失败: {exc}")
+
+
+@app.post("/api/mcp-hub/servers/{server_id}/tools", status_code=201)
+def api_manual_add_mcp_hub_tool(
+    server_id: int,
+    req: McpHubManualToolCreateRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    conn = get_conn()
+    try:
+        s_row = conn.execute("SELECT slug, name FROM imported_mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not s_row:
+            raise HTTPException(status_code=404, detail="自定义 MCP 服务不存在")
+        q_name = make_qualified_tool_name(s_row["slug"], req.orig_name)
+        now = utc_now_iso()
+        cur = conn.execute(
+            """
+            INSERT INTO imported_mcp_tools (
+                server_id, server_slug, orig_name, qualified_name, description,
+                input_schema_json, risk_level, require_approval, param_rules_json,
+                enabled, call_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+            """,
+            (
+                server_id,
+                s_row["slug"],
+                req.orig_name.strip(),
+                q_name,
+                req.description.strip(),
+                json.dumps(req.input_schema or {"type": "object", "properties": {}}, ensure_ascii=False),
+                req.risk_level,
+                1 if req.require_approval else 0,
+                json.dumps(req.param_rules or [], ensure_ascii=False),
+                now,
+            ),
+        )
+        conn.commit()
+        t_row = conn.execute("SELECT * FROM imported_mcp_tools WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return serialize_imported_tool(t_row)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            raise HTTPException(status_code=409, detail=f"该 MCP 服务下已存在同名子工具 [{req.orig_name}]")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.put("/api/mcp-hub/tools/{tool_id}")
+def api_update_mcp_hub_tool_policy(
+    tool_id: int,
+    req: McpHubToolPolicyUpdateRequest,
+    actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM imported_mcp_tools WHERE id = ?", (tool_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="子工具不存在")
+        cur = dict(row)
+        new_desc = req.description.strip() if req.description is not None else cur["description"]
+        new_risk = req.risk_level if req.risk_level is not None else cur["risk_level"]
+        new_appr = (1 if req.require_approval else 0) if req.require_approval is not None else cur["require_approval"]
+        new_rules = json.dumps(req.param_rules, ensure_ascii=False) if req.param_rules is not None else cur["param_rules_json"]
+        new_en = (1 if req.enabled else 0) if req.enabled is not None else cur["enabled"]
+
+        conn.execute(
+            """
+            UPDATE imported_mcp_tools SET
+                description = ?, risk_level = ?, require_approval = ?,
+                param_rules_json = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_desc, new_risk, new_appr, new_rules, new_en, utc_now_iso(), tool_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM imported_mcp_tools WHERE id = ?", (tool_id,)).fetchone()
+        record_audit_log(
+            event_category="iam_rbac",
+            agent_id=None,
+            agent_name=f"管理员:{actor.get('sub', 'admin')}",
+            tool_name="mcp_hub_tool_policy",
+            action_summary=f"更新自定义 MCP 子工具 [{cur['qualified_name']}] 策略 (等级={new_risk}, 审批={bool(new_appr)}, 启用={bool(new_en)})",
+            risk_level="L2",
+            decision="allowed",
+            status_code=200,
+        )
+        return serialize_imported_tool(updated)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/mcp-hub/tools/{tool_id}")
+def api_delete_mcp_hub_tool(
+    tool_id: int,
+    _actor: Dict[str, Any] = Depends(require_perm("assets:write", "iam:manage")),
+):
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM imported_mcp_tools WHERE id = ?", (tool_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="子工具不存在")
+        return {"deleted": True, "id": tool_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/mcp-hub/tools/{tool_id}/test")
+async def api_test_mcp_hub_tool(
+    tool_id: int,
+    req: McpHubToolTestCallRequest,
+    _actor: Dict[str, Any] = Depends(require_operator),
+):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM imported_mcp_tools WHERE id = ?", (tool_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="子工具不存在")
+        t_cfg = serialize_imported_tool(row)
+    finally:
+        conn.close()
+
+    param_hit = validate_imported_tool_params(t_cfg, req.arguments)
+    if param_hit:
+        return {"success": False, "blocked_by_param_guard": True, "rule_code": param_hit[0], "output": param_hit[1], "duration_ms": 0}
+
+    ok, out, ms = await asyncio.to_thread(call_imported_mcp_tool, t_cfg["qualified_name"], req.arguments, None)
+    return {"success": ok, "blocked_by_param_guard": False, "output": redact_sensitive_output(out), "duration_ms": ms}
 
 
 @app.get("/api/system/about")

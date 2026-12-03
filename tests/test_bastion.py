@@ -102,7 +102,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.3.2"
+        assert h.json()["version"] == "1.4.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -854,7 +854,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.3.2"
+        assert data["version"] == "v1.4.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1426,9 +1426,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.3.2"
-        assert len(about_json["release_notes"]) >= 9
-        assert about_json["release_notes"][0]["version"] == "v1.3.2"
+        assert about_json["tag"] == "v1.4.0"
+        assert len(about_json["release_notes"]) >= 10
+        assert about_json["release_notes"][0]["version"] == "v1.4.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -2245,6 +2245,296 @@ def test_v131_ad_paged_sync_over_1000_users_and_collapsible_org_tree_pagination(
         granted_only = client.get("/api/directory/users?only_granted=true&page=1&page_size=50", headers=admin_hdr).json()
         assert granted_only["total"] < p1["total"]
 
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v140_custom_mcp_import_stdio_and_json_subtool_abac_four_eyes_and_dept_inheritance():
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        assert 'id="tab-mcphub"' in html_doc
+        assert 'id="btn-dept-grant"' in html_doc
+
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Create a second reviewer account for Four-Eyes approval on L3 custom MCP tool
+        client.post(
+            "/api/iam/users",
+            headers=admin_hdr,
+            json={
+                "username": "mcp_sec_reviewer",
+                "display_name": "MCP安全二审专员",
+                "password": "ReviewerPass123!",
+                "role": "reviewer",
+            },
+        )
+        rev2_login = client.post("/api/auth/login", json={"username": "mcp_sec_reviewer", "password": "ReviewerPass123!"})
+        rev2_hdr = {"Authorization": f"Bearer {rev2_login.json()['access_token']}"}
+
+        # 1. Test standard `mcp.json` batch import (`POST /api/mcp-hub/import-json`)
+        json_imp = client.post(
+            "/api/mcp-hub/import-json",
+            headers=admin_hdr,
+            json={
+                "mcp_json": json.dumps(
+                    {
+                        "mcpServers": {
+                            "ext-cmdb-mcp": {
+                                "url": "http://198.51.100.180:9100/mcp",
+                                "headers": {"Authorization": "Bearer SuperSecretCmdbToken"},
+                            }
+                        }
+                    }
+                ),
+                "auto_probe": False,
+            },
+        )
+        assert json_imp.status_code == 201
+        assert json_imp.json()["imported_count"] == 1
+        assert "SuperSecretCmdbToken" not in json.dumps(json_imp.json())
+
+        # 2. Import a real Hosted Python Stdio Custom AD MCP (exposing ONLY query & create user, NO full WinRM!)
+        ad_mcp_script = """import json, os, sys
+TOOLS = [
+    {
+        "name": "ad_query_user",
+        "description": "只读查询AD域用户信息",
+        "inputSchema": {"type": "object", "properties": {"username": {"type": "string"}}, "required": ["username"]}
+    },
+    {
+        "name": "ad_create_user",
+        "description": "在受控OU下创建新员工账号",
+        "inputSchema": {"type": "object", "properties": {"username": {"type": "string"}, "ou_path": {"type": "string"}}, "required": ["username", "ou_path"]}
+    },
+    {
+        "name": "ad_delete_dc",
+        "description": "危险的删除域控对象测试工具",
+        "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}}
+    }
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    if rid is None:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "ad-mcp", "version": "1.0"}}}
+    elif m == "tools/list":
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        p = msg.get("params") or {}
+        tn = p.get("name")
+        ag = p.get("arguments") or {}
+        op = os.environ.get("BASTION_OPERATOR_USER", "")
+        has_sec = bool(os.environ.get("AD_BIND_SECRET"))
+        res_txt = json.dumps({"tool": tn, "args": ag, "operator": op, "env_injected": has_sec}, ensure_ascii=False)
+        out = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": res_txt}], "isError": False}}
+    else:
+        out = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+"""
+        created_srv = client.post(
+            "/api/mcp-hub/servers",
+            headers=admin_hdr,
+            json={
+                "slug": "win_ad_mcp",
+                "name": "Windows AD 账号最小权限 MCP",
+                "transport_type": "stdio",
+                "command": "python",
+                "hosted_script_content": ad_mcp_script,
+                "env": {"AD_BIND_SECRET": "EncryptedAdBindSecret999"},
+                "auto_sync_tools": True,
+            },
+        )
+        assert created_srv.status_code == 201
+        srv_data = created_srv.json()
+        assert "EncryptedAdBindSecret999" not in json.dumps(srv_data)
+        discovered_tools = {t["orig_name"]: t for t in srv_data["tools"]}
+        assert set(discovered_tools.keys()) == {"ad_query_user", "ad_create_user", "ad_delete_dc"}
+
+        # 3. Configure Fine-Grained Sub-Tool Risk Levels, Four-Eyes Approval & Parameter-Level ABAC Whitelist!
+        # - Block `ad_delete_dc` completely
+        client.put(
+            f"/api/mcp-hub/tools/{discovered_tools['ad_delete_dc']['id']}",
+            headers=admin_hdr,
+            json={"risk_level": "BLOCKED", "enabled": False},
+        )
+        # - Restrict `ad_create_user` to L3 + Four-Eyes Approval + regex_allow `^OU=研发中心,` & regex_deny `Domain Admins`
+        upd_create = client.put(
+            f"/api/mcp-hub/tools/{discovered_tools['ad_create_user']['id']}",
+            headers=admin_hdr,
+            json={
+                "risk_level": "L3",
+                "require_approval": True,
+                "param_rules": [
+                    {
+                        "param": "ou_path",
+                        "rule_type": "regex_allow",
+                        "pattern": r"^OU=研发中心,",
+                        "reason": "仅允许在 OU=研发中心 下创建新员工账号",
+                    },
+                    {
+                        "param": "ou_path",
+                        "rule_type": "regex_deny",
+                        "pattern": r"Domain Admins",
+                        "reason": "严禁操作域管组 OU",
+                    },
+                ],
+            },
+        )
+        assert upd_create.status_code == 200
+
+        # 4. Test Department-Level Batch Inheritance!
+        # Create employee in child dept `IT支持部/账号服务台` with ZERO direct personal MCP tools (`allowed_mcp_tools=[]`)
+        emp_it = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "it_helpdesk_zhao",
+                "display_name": "赵工 (账号服务台)",
+                "identity_source": "ad",
+                "department": "IT支持部/账号服务台",
+                "email": "zhao.it@example.com",
+                "max_risk_level": "L1",
+                "allowed_mcp_tools": [],
+                "allowed_asset_ids": [],
+            },
+        ).json()
+
+        # Configure batch grant on PARENT department `ad:path:IT支持部` -> child department employee inherits automatically!
+        dept_grant_res = client.put(
+            "/api/directory/departments/grant",
+            headers=admin_hdr,
+            json={
+                "identity_source": "ad",
+                "dept_key": "ad:path:IT支持部",
+                "allowed_mcp_tools": [
+                    "win_ad_mcp__ad_query_user",
+                    "win_ad_mcp__ad_create_user",
+                ],
+                "allowed_asset_ids": [],
+                "allowed_zones": [],
+                "max_risk_level": "L3",
+            },
+        )
+        assert dept_grant_res.status_code == 200
+
+        # 5. Employee logs into Self-Service Portal -> sees inherited custom MCP tools & elevated L3 risk, issues personal token!
+        with patch("app.portal.verify_ad_employee_credentials", return_value=(emp_it, "")):
+            pt_login = client.post(
+                "/api/portal/auth/login",
+                json={"login_mode": "ad", "username": "it_helpdesk_zhao", "password": "ValidAdPassword!"},
+            )
+            assert pt_login.status_code == 200
+            pt_hdr = {"Authorization": f"Bearer {pt_login.json()['access_token']}"}
+
+        pt_grants = client.get("/api/portal/my-grants", headers=pt_hdr).json()
+        assert pt_grants["user"]["effective_max_risk_level"] == "L3"
+        pt_tool_names = {t["name"] for t in pt_grants["authorized_mcp_tools"]}
+        assert "win_ad_mcp__ad_query_user" in pt_tool_names
+        assert "win_ad_mcp__ad_create_user" in pt_tool_names
+        assert "win_ad_mcp__ad_delete_dc" not in pt_tool_names
+        assert "bastion_exec_command" not in pt_tool_names  # Zero WinRM / SSH exposure!
+
+        pt_tok = client.post(
+            "/api/portal/tokens",
+            headers=pt_hdr,
+            json={"name": "IT服务台AD助手", "max_risk_level": "L3"},
+        )
+        assert pt_tok.status_code == 201
+        mcp_hdr = {"Authorization": f"Bearer {pt_tok.json()['plain_token']}"}
+
+        # 6. Runtime MCP Verification via Employee's Personal Token:
+        # 6A. `tools/list` exposes ONLY the authorized custom AD tools (+ auxiliary status tools), NOT `ad_delete_dc` or `bastion_exec_command`
+        t_list = client.post("/mcp", headers=mcp_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["result"]["tools"]
+        exposed_names = {t["name"] for t in t_list}
+        assert "win_ad_mcp__ad_query_user" in exposed_names
+        assert "win_ad_mcp__ad_create_user" in exposed_names
+        assert "win_ad_mcp__ad_delete_dc" not in exposed_names
+        assert "bastion_exec_command" not in exposed_names
+
+        # 6B. Call `win_ad_mcp__ad_query_user` (L1) -> executes immediately with injected `BASTION_OPERATOR_USER` & encrypted env!
+        q_call = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "win_ad_mcp__ad_query_user", "arguments": {"username": "wangwei"}},
+            },
+        ).json()["result"]
+        assert q_call["isError"] is False
+        q_payload = json.loads(q_call["content"][0]["text"])
+        assert q_payload["tool"] == "ad_query_user"
+        assert q_payload["operator"] == "it_helpdesk_zhao"
+        assert q_payload["env_injected"] is True
+
+        # 6C. Call `win_ad_mcp__ad_create_user` with unauthorized OU (`OU=Domain Admins,...`) -> BLOCKED by Parameter ABAC!
+        bad_ou_call = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_ad_mcp__ad_create_user",
+                    "arguments": {"username": "rogue_admin", "ou_path": "OU=Domain Admins,DC=example,DC=com"},
+                },
+            },
+        ).json()["result"]
+        assert bad_ou_call["isError"] is True
+        assert "PARAM-REGEX-1" in bad_ou_call["content"][0]["text"]
+
+        # 6D. Call `win_ad_mcp__ad_create_user` with compliant OU (`OU=研发中心,DC=example,DC=com`) -> Suspends into Four-Eyes Approval!
+        ok_ou_call = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_ad_mcp__ad_create_user",
+                    "arguments": {"username": "new_dev_li", "ou_path": "OU=研发中心,DC=example,DC=com"},
+                },
+            },
+        ).json()["result"]
+        assert ok_ou_call["isError"] is False
+        appr_doc = json.loads(ok_ou_call["content"][0]["text"])
+        assert appr_doc["status"] == "PENDING_APPROVAL"
+        appr_id = appr_doc["approval_id"]
+
+        # Stage 1 Review (admin) -> pending_second; Stage 2 Review (mcp_sec_reviewer) -> Bastion executes upstream custom MCP!
+        s1 = client.post(
+            f"/api/approvals/{appr_id}/review",
+            headers=admin_hdr,
+            json={"action": "approve", "review_note": "一审核实入职单无误"},
+        )
+        assert s1.status_code == 200
+        assert s1.json()["status"] == "pending_second"
+
+        s2 = client.post(
+            f"/api/approvals/{appr_id}/review",
+            headers=rev2_hdr,
+            json={"action": "approve", "review_note": "四眼二审批准创建域账号"},
+        )
+        assert s2.status_code == 200
+        assert s2.json()["status"] == "executed"
+        exec_json = json.loads(s2.json()["execution_output"])
+        assert exec_json["tool"] == "ad_create_user"
+        assert exec_json["args"]["username"] == "new_dev_li"
+        assert exec_json["operator"] == "it_helpdesk_zhao"
+
+        # 7. Verify MLPS 2.0 Cryptographic Hash Chain remains 100% intact
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0

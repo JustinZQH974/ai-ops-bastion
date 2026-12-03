@@ -5,11 +5,23 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、员工自助门户（AD 域实时认证）与个人 Token 签发、AD/飞书万级组织架构分页同步、跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、部门级继承授权、员工自助门户（AD 实时认证）、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.4.0",
+        "date": "2026-12-03",
+        "type": "Enterprise MCP Hub & Fine-Grained ABAC",
+        "title": "支持自定义 MCP 导入与托管、子工具级独立授权审批、工具入参白名单约束及组织部门级批量继承授权",
+        "highlights": [
+            "新增「自定义 MCP 导入与编排中心」：支持一键粘贴标准 mcp.json（Claude/Cursor 格式）批量导入、接入远程 Streamable HTTP / SSE MCP 服务（加密托管请求头），以及托管本地 Python/Node Stdio MCP 脚本（加密注入环境变量）。",
+            "子工具级（Tool-Level）精细化管控：自动探测外部 MCP 的全部子工具与 Schema，支持逐个子工具独立启停、配置 L1/L2/L3/BLOCKED 风险定级及绑定双人四眼复核审批（二审通过后由堡垒机自动代调用上游 MCP）。",
+            "工具入参级（Parameter-Level ABAC）边界约束：支持对任意子工具的指定参数设置正则白名单、枚举白名单与高危禁用正则（如限制 AD 新建用户的目标 OU 范围）。",
+            "组织架构「部门级批量授权」继承机制：支持在 AD / 飞书多级部门树节点上直接配置可用 MCP 工具、设备资产与部门风险等级，旗下所有子部门与员工自动递归继承并在个人自助工作台中实时可见。",
+        ],
+    },
     {
         "version": "v1.3.2",
         "date": "2026-12-03",

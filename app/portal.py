@@ -31,6 +31,7 @@ from app.database import (
     utc_now_iso,
 )
 from app.iam import (
+    compute_effective_user_grants,
     resolve_directory_user,
     user_can_access_asset,
     user_can_use_mcp_tool,
@@ -38,6 +39,7 @@ from app.iam import (
 )
 from app.jit_service import find_active_jit_grant, list_jit_grants
 from app.mcp_gateway import MCP_TOOLS_SCHEMA
+from app.mcp_hub import list_active_imported_tools_for_gateway
 from app.mfa import send_feishu_mfa_notification
 from app.policy import RISK_LEVEL_ORDER
 
@@ -266,7 +268,11 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
     finally:
         conn.close()
 
-    # 1. Authorized Assets (permanent user grants + active JIT grants; never expose honeypots or raw credentials!)
+    eff_grants = compute_effective_user_grants(me)
+    direct_ids = set(eff_grants["direct_asset_ids"])
+    direct_zones = set(eff_grants["direct_zones"])
+
+    # 1. Authorized Assets (direct + department-inherited + active JIT grants; never expose honeypots or raw credentials!)
     my_assets: List[Dict[str, Any]] = []
     for r in asset_rows:
         a = serialize_asset(r, include_cred_meta=False)
@@ -276,6 +282,11 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
         jit_grant = find_active_jit_grant(agent_id=0, dir_username=me["username"], asset_id=a["id"])
         if not perm_ok and not jit_grant:
             continue
+        is_direct = ("*" in direct_ids) or ("*" in direct_zones) or (str(a["id"]) in direct_ids) or (a.get("zone") in direct_zones)
+        if perm_ok:
+            g_type = "permanent" if is_direct else "department_inherited"
+        else:
+            g_type = "jit_temporary"
         ext = a.get("extra_config") or {}
         item: Dict[str, Any] = {
             "id": a["id"],
@@ -287,13 +298,14 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
             "port": a["port"],
             "zone": a["zone"],
             "description": a["description"],
-            "grant_type": "permanent" if perm_ok else "jit_temporary",
+            "grant_type": g_type,
+            "inherited_depts": eff_grants["inherited_depts"] if g_type == "department_inherited" else [],
             "jit_ticket": jit_grant["ticket_no"] if jit_grant else None,
             "jit_expires_at": jit_grant["expires_at"] if jit_grant else None,
         }
         my_assets.append(item)
 
-    # 2. Authorized MCP Tools
+    # 2. Authorized MCP Tools (built-in Bastion tools + imported custom MCP sub-tools!)
     internal_helper_tools = {"bastion_authenticate_user", "bastion_verify_mfa"}
     my_tools: List[Dict[str, Any]] = []
     for t in MCP_TOOLS_SCHEMA:
@@ -304,7 +316,25 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
             my_tools.append(
                 {
                     "name": t["name"],
+                    "source": "builtin",
+                    "server_name": "内置堡垒机网关",
+                    "risk_level": "动态定级",
                     "description": t["description"],
+                    "parameters": props,
+                }
+            )
+
+    for ct in list_active_imported_tools_for_gateway():
+        if user_can_use_mcp_tool(me, ct["name"]):
+            props = [k for k in (((ct.get("inputSchema") or {}).get("properties") or {}).keys()) if k != "operator_user"]
+            meta = ct.get("_bastion_meta") or {}
+            my_tools.append(
+                {
+                    "name": ct["name"],
+                    "source": "imported",
+                    "server_name": meta.get("server_name") or meta.get("server_slug") or "自定义 MCP",
+                    "risk_level": meta.get("risk_level") or "L1",
+                    "description": ct["description"],
                     "parameters": props,
                 }
             )
@@ -334,8 +364,14 @@ def portal_get_my_grants(me: Dict[str, Any] = Depends(require_portal_user)):
         if g["grantee_type"] == "user" and g["grantee_ident"].lower() == me["username"].lower()
     ]
 
+    me_enriched = {
+        **me,
+        "effective_max_risk_level": eff_grants["effective_max_risk_level"],
+        "inherited_depts": eff_grants["inherited_depts"],
+    }
+
     return {
-        "user": me,
+        "user": me_enriched,
         "summary": {
             "assets_count": len(my_assets),
             "mcp_tools_count": len(my_tools),
@@ -374,12 +410,14 @@ def _validate_personal_token_scope(
     requested_risk: str,
     requested_asset_ids: Optional[List[Any]] = None,
 ) -> List[Any]:
-    user_max_ord = RISK_LEVEL_ORDER.get(me["max_risk_level"].upper(), 1)
+    eff_grants = compute_effective_user_grants(me)
+    eff_max_risk = eff_grants["effective_max_risk_level"]
+    user_max_ord = RISK_LEVEL_ORDER.get(eff_max_risk.upper(), 1)
     req_ord = RISK_LEVEL_ORDER.get(requested_risk.upper(), 1)
     if req_ord > user_max_ord:
         raise HTTPException(
             status_code=400,
-            detail=f"权限收敛保护：个人 Token 最高风险等级 ({requested_risk}) 不能超过管理员赋予您本人的最高等级 ({me['max_risk_level']})",
+            detail=f"权限收敛保护：个人 Token 最高风险等级 ({requested_risk}) 不能超过您本人及所属部门获批的最高等级 ({eff_max_risk})",
         )
 
     if not requested_asset_ids or "*" in [str(x) for x in requested_asset_ids]:

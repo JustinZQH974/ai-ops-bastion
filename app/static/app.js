@@ -202,6 +202,7 @@ window.switchTabProgrammatically = function (tab) {
   if (tab === "assets") loadAssets();
   if (tab === "directory") loadDirectoryCenter();
   if (tab === "agents") loadAgents();
+  if (tab === "mcphub") loadMcpHub();
   if (tab === "guardrails") loadDangerGuardrails();
   if (tab === "aidefense") loadAiDefenseCenter();
   if (tab === "skills") loadSkills();
@@ -2089,11 +2090,14 @@ window.selectOrgSourceFilter = function (src) {
 window.selectOrgDeptNode = function (deptKey, fullLabel, nodeSource = "", mapKey = "") {
   selectedOrgDeptKey = deptKey || "";
   selectedOrgDeptLabel = fullLabel || "全部组织架构节点";
+  window._selectedOrgNodeSource = nodeSource || selectedOrgSource || "ad";
   dirCurrentPage = 1;
   if (mapKey) {
     expandedOrgKeys.add(mapKey);
   }
+  const canWriteDir = userHasPerm("directory:write") || userHasPerm("iam:manage");
   document.getElementById("dir-clear-dept-btn")?.classList.toggle("hidden", !selectedOrgDeptKey);
+  document.getElementById("btn-dept-grant")?.classList.toggle("hidden", !selectedOrgDeptKey || !canWriteDir);
   renderOrgTreeView();
   loadDirectoryUsersOnly(nodeSource || selectedOrgSource);
 };
@@ -2153,7 +2157,7 @@ function renderOrgTreeNodesHtml(nodes) {
             ${toggleHtml}
             <button type="button" class="org-node-btn ${isAct ? "active" : ""}" onclick="selectOrgDeptNode('${safeKey}', '${safeFull}', '${safeSrc}', '${safeMk}')">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(n.full_path || n.name)}">
-                ${srcTag}${escapeHtml(n.name)}
+                ${srcTag}${escapeHtml(n.name)}${n.has_dept_grant ? ' <span style="color:var(--emerald);font-size:10px;font-weight:700;" title="该部门已配置批量继承权限">★已授权</span>' : ""}
               </span>
               <span class="org-count-pill ${cnt === 0 ? "zero" : ""}">${cnt}</span>
             </button>
@@ -2172,7 +2176,9 @@ function renderOrgTreeView() {
   if (banner) {
     banner.textContent = `当前范围：${selectedOrgDeptLabel}`;
   }
+  const canWriteDir = userHasPerm("directory:write") || userHasPerm("iam:manage");
   document.getElementById("dir-clear-dept-btn")?.classList.toggle("hidden", !selectedOrgDeptKey);
+  document.getElementById("btn-dept-grant")?.classList.toggle("hidden", !selectedOrgDeptKey || !canWriteDir);
   if (!box || !cachedOrgTreeData) return;
 
   if (deptBadge) {
@@ -4218,7 +4224,9 @@ function renderPortalAssetsTable() {
         <td><code>${escapeHtml(a.zone)}</code></td>
         <td>${
           a.grant_type === "permanent"
-            ? '<span class="pill pill-l1">常驻人员授权</span>'
+            ? '<span class="pill pill-l1">常驻个人授权</span>'
+            : a.grant_type === "department_inherited"
+            ? `<span class="pill pill-proto">部门继承授权 (${escapeHtml((a.inherited_depts || []).join("/") || "所属部门")})</span>`
             : `<span class="pill pill-l2">JIT 临时提权 (${escapeHtml(a.jit_ticket || "")} 至 ${escapeHtml(a.jit_expires_at || "")})</span>`
         }</td>
         <td style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(a.description || "-")}</td>
@@ -4238,7 +4246,13 @@ function renderPortalCapabilities() {
       ? tools
           .map(
             (t) => `<tr>
-              <td><code style="font-weight:700;color:var(--primary);">${escapeHtml(t.name)}</code></td>
+              <td>
+                <code style="font-weight:700;color:var(--primary);">${escapeHtml(t.name)}</code>
+                <div style="margin-top:3px;">
+                  <span class="pill ${t.source === "imported" ? "pill-l3" : "pill-proto"}" style="font-size:10.5px;">${escapeHtml(t.server_name || "内置网关")}</span>
+                  ${t.risk_level ? `<span class="pill pill-l1" style="font-size:10.5px;">${escapeHtml(t.risk_level)}</span>` : ""}
+                </div>
+              </td>
               <td class="mono" style="font-size:12px;">${escapeHtml((t.parameters || []).join(", ") || "无入参")}</td>
               <td style="font-size:13px;">${escapeHtml(t.description)}</td>
             </tr>`
@@ -4295,12 +4309,13 @@ window.loadPortalMyLogs = async function () {
 
 window.openCreatePersonalTokenModal = function () {
   const u = currentPortalUser || {};
-  const maxOrd = { L1: 1, L2: 2, L3: 3 }[u.max_risk_level || "L1"] || 1;
+  const effRisk = u.effective_max_risk_level || u.max_risk_level || "L1";
+  const maxOrd = { L1: 1, L2: 2, L3: 3 }[effRisk] || 1;
   const myAssets = cachedPortalGrants?.authorized_assets || [];
 
   const riskOptions = [
     `<option value="L1">L1 — 仅允许只读巡检与查询（最安全推荐）</option>`,
-    maxOrd >= 2 ? `<option value="L2">L2 — 允许网络诊断与 SQL EXPLAIN</option>` : "",
+    maxOrd >= 2 ? `<option value="L2">L2 — 允许网络诊断与中风险调用</option>` : "",
     maxOrd >= 3 ? `<option value="L3">L3 — 允许发起受控变更（仍受审批/护栏约束）</option>` : "",
   ].join("");
 
@@ -4308,7 +4323,7 @@ window.openCreatePersonalTokenModal = function () {
     ? [
         `<label class="check-card">
           <input type="checkbox" class="pt-tok-asset" value="*" checked />
-          <div><strong>* 本人获批的全部资产</strong><div style="color:var(--text-muted);">跟随管理员分配给我的资产范围自动同步</div></div>
+          <div><strong>* 本人及所属部门获批的全部资产</strong><div style="color:var(--text-muted);">跟随管理员分配给我的资产范围自动同步</div></div>
         </label>`,
         ...myAssets.map(
           (a) => `<label class="check-card">
@@ -4317,13 +4332,13 @@ window.openCreatePersonalTokenModal = function () {
           </label>`
         ),
       ].join("")
-    : `<div style="color:var(--text-muted);font-size:12.5px;">您当前暂无指定单机资产，签发后将在管理员为您授权资产后自动生效。</div>`;
+    : `<div style="color:var(--text-muted);font-size:12.5px;">您当前暂无指定单机资产，但仍可调用已授权给您或所属部门的自定义业务 MCP 工具。</div>`;
 
   openModal(
     "自助签发个人专属 MCP 对接 Token",
     `
     <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
-      权限收敛机制：个人签发的 Token 将自动强绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，其最高风险等级不可超过管理员授予您的上限（<strong>${escapeHtml(u.max_risk_level || "L1")}</strong>），且仅可操作您本人获批的资产与 MCP 工具。
+      权限收敛机制：个人签发的 Token 将自动强绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，其最高风险等级不可超过您本人及部门获批上限（<strong>${escapeHtml(effRisk)}</strong>），且仅可操作获批的资产与 MCP 工具。
     </div>
     <div class="form-row">
       <div class="form-group">
@@ -4504,6 +4519,819 @@ window.viewPortalSkill = async function (slug) {
       `,
       true
     );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- v1.4.0: Custom MCP Hub, Sub-Tool ABAC & Department Batch Grants -------------------- */
+let cachedMcpHubServers = [];
+
+window.loadMcpHub = async function () {
+  const box = document.getElementById("mcphub-servers-container");
+  if (!box) return;
+  try {
+    const servers = await apiFetch("/api/mcp-hub/servers");
+    cachedMcpHubServers = servers;
+    // Invalidate grantable tools cache so newly imported MCP tools appear in user/department modals
+    cachedGrantableTools = [];
+
+    if (!servers.length) {
+      box.innerHTML = `
+        <div class="panel-box" style="text-align:center;padding:38px 24px;">
+          <h3 style="margin-bottom:8px;">尚未导入自定义 MCP 服务</h3>
+          <p style="color:var(--text-muted);font-size:13.5px;max-width:660px;margin:0 auto 18px;">
+            您可以把自研的专用 MCP（例如<strong>仅包含「查询域用户」与「新建域用户」功能的 Windows AD 专用 MCP</strong>）导入到堡垒机托管，按单个子工具配置风险等级、四眼复核审批与参数正则白名单，再授权给指定部门或员工使用，无需暴露危险的整机 WinRM / SSH 权限！
+          </p>
+          <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
+            <button class="btn btn-secondary" onclick="openImportMcpJsonModal()">粘贴 mcp.json 批量导入</button>
+            <button class="btn btn-primary" onclick="openUpsertMcpServerModal()">+ 新建 / 托管自定义 MCP（含 AD 示例模板）</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const transportBadge = {
+      streamable_http: '<span class="pill pill-proto">远程 Streamable HTTP</span>',
+      sse: '<span class="pill pill-l2">远程 HTTP + SSE</span>',
+      stdio: '<span class="pill pill-l3">本地托管 Stdio 进程</span>',
+    };
+
+    box.innerHTML = servers
+      .map((s) => {
+        const tools = s.tools || [];
+        const targetInfo =
+          s.transport_type === "stdio"
+            ? s.hosted_script_content
+              ? `内置托管脚本 (${s.slug}.py)`
+              : `${s.command} ${(s.args || []).join(" ")}`
+            : s.endpoint_url;
+
+        const toolsRows = tools.length
+          ? tools
+              .map((t) => {
+                const props = Object.keys((t.inputSchema || {}).properties || {});
+                const rulesCnt = (t.param_rules || []).length;
+                return `<tr>
+                  <td>
+                    <code style="font-weight:700;color:var(--primary);">${escapeHtml(t.qualified_name)}</code>
+                    <div class="mono" style="font-size:11.5px;color:var(--text-muted);">原名: ${escapeHtml(t.orig_name)}</div>
+                  </td>
+                  <td style="font-size:12.5px;">${escapeHtml(t.description || "-")}</td>
+                  <td class="mono" style="font-size:11.5px;">${escapeHtml(props.join(", ") || "无入参")}</td>
+                  <td>
+                    ${riskPill(t.risk_level)}
+                    ${t.require_approval ? '<span class="pill pill-l3" style="margin-left:4px;">强制审批</span>' : ""}
+                  </td>
+                  <td>
+                    ${
+                      rulesCnt > 0
+                        ? `<span class="pill pill-l2">${rulesCnt} 条参数约束</span>`
+                        : '<span style="font-size:12px;color:var(--text-muted);">未设限制</span>'
+                    }
+                  </td>
+                  <td class="mono">${t.call_count ?? 0}</td>
+                  <td>${t.enabled ? '<span class="pill pill-l1">启用</span>' : '<span class="pill pill-blocked">停用</span>'}</td>
+                  <td style="white-space:nowrap;">
+                    <button class="btn btn-primary btn-sm" onclick="openMcpToolPolicyModal(${s.id}, ${t.id})">细粒度策略 / 入参约束</button>
+                    <button class="btn btn-secondary btn-sm" onclick="openTestMcpToolModal(${s.id}, ${t.id})">在线测试</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteMcpHubTool(${t.id})">删除</button>
+                  </td>
+                </tr>`;
+              })
+              .join("")
+          : `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:16px;">尚未发现子工具，可点击右上角「探测同步子工具 (tools/list)」或「+ 手动注册子工具」</td></tr>`;
+
+        return `
+          <div class="panel-box">
+            <div class="panel-title" style="flex-wrap:wrap;gap:10px;">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong style="font-size:15px;">${escapeHtml(s.name)}</strong>
+                  <code class="mono">${escapeHtml(s.slug)}</code>
+                  ${transportBadge[s.transport_type] || transportBadge.streamable_http}
+                  ${s.enabled ? '<span class="pill pill-l1">运行启用</span>' : '<span class="pill pill-blocked">已停用</span>'}
+                  ${s.secret_summary?.has_headers ? '<span class="pill pill-proto">加密Header已托管</span>' : ""}
+                  ${s.secret_summary?.has_env ? '<span class="pill pill-proto">加密Env已托管</span>' : ""}
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:3px;">
+                  目标端点/命令：<code class="mono">${escapeHtml(targetInfo)}</code>
+                  ${s.description ? ` · ${escapeHtml(s.description)}` : ""}
+                  ${s.last_synced_at ? ` · 最近探测: ${escapeHtml(s.last_synced_at)}` : ""}
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-secondary btn-sm" onclick="syncMcpHubTools(${s.id})">探测同步子工具 (tools/list)</button>
+                <button class="btn btn-secondary btn-sm" onclick="openManualAddMcpToolModal(${s.id})">+ 手动注册子工具</button>
+                <button class="btn btn-secondary btn-sm" onclick="openUpsertMcpServerModal(${s.id})">编辑 MCP</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteMcpHubServer(${s.id})">移除</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>网关暴露工具名 (Qualified)</th>
+                    <th>功能说明</th>
+                    <th>Schema 参数</th>
+                    <th>风险定级 / 审批</th>
+                    <th>参数白名单约束 (ABAC)</th>
+                    <th>调用数</th>
+                    <th>状态</th>
+                    <th>子工具管控</th>
+                  </tr>
+                </thead>
+                <tbody>${toolsRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openImportMcpJsonModal = function () {
+  const sampleJson = JSON.stringify(
+    {
+      mcpServers: {
+        "ad-account-mcp": {
+          url: "http://127.0.0.1:9100/mcp",
+          headers: {
+            Authorization: "Bearer upstream_secret_token",
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+  openModal(
+    "粘贴标准 mcp.json 批量导入自定义 MCP 服务",
+    `
+    <div class="login-arch-note" style="margin-top:0;margin-bottom:12px;">
+      完全兼容 Claude Desktop / Claude Code / Cursor / Cline 的 <code>mcpServers</code> JSON 格式（同时支持远程 <code>url + headers</code> 与本地 <code>command + args + env</code>）。所有密钥与环境变量将自动由 Fernet 加密落盘。
+    </div>
+    <div class="form-group">
+      <label>粘贴 mcp.json 配置内容</label>
+      <textarea id="mcp-import-json-txt" rows="12" class="mono">${escapeHtml(sampleJson)}</textarea>
+    </div>
+    <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+      <input type="checkbox" id="mcp-import-autoprobe" checked /> 导入后立即连接上游自动探测子工具列表 (tools/list)
+    </label>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitImportMcpJson()">立即解析并导入</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitImportMcpJson = async function () {
+  const mcp_json = document.getElementById("mcp-import-json-txt")?.value || "";
+  const auto_probe = !!document.getElementById("mcp-import-autoprobe")?.checked;
+  try {
+    const res = await apiFetch("/api/mcp-hub/import-json", {
+      method: "POST",
+      body: JSON.stringify({ mcp_json, auto_probe }),
+    });
+    showToast(`成功导入 ${res.imported_count} 个自定义 MCP 服务`);
+    closeModal();
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.onMcpHubTransportChange = function () {
+  const tp = document.getElementById("mh-transport")?.value || "streamable_http";
+  const isStdio = tp === "stdio";
+  document.getElementById("mh-http-box")?.classList.toggle("hidden", isStdio);
+  document.getElementById("mh-stdio-box")?.classList.toggle("hidden", !isStdio);
+};
+
+window.fillSampleAdMcpScript = function () {
+  document.getElementById("mh-slug").value = "win_ad_user_mcp";
+  document.getElementById("mh-name").value = "Windows AD 用户只读查询与受控开户 MCP";
+  document.getElementById("mh-transport").value = "stdio";
+  document.getElementById("mh-desc").value = "仅暴露查询域用户与在指定OU下新建普通域用户2个最小权限工具，彻底替代高风险整机WinRM授权";
+  onMcpHubTransportChange();
+  document.getElementById("mh-script").value = `#!/usr/bin/env python3
+"""Minimal Stdio MCP Server for Controlled Windows AD User Query & Creation."""
+import json, os, sys
+
+TOOLS = [
+    {
+        "name": "ad_query_user",
+        "description": "按域账号或邮箱只读查询 AD 员工基本信息与所属部门 OU",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"username": {"type": "string", "description": "域账号 sAMAccountName"}},
+            "required": ["username"],
+        },
+    },
+    {
+        "name": "ad_create_user",
+        "description": "在受控组织单元 (OU) 下创建新入职普通域账号（不含任何域管提权能力）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "username": {"type": "string", "description": "新员工域账号"},
+                "display_name": {"type": "string", "description": "员工姓名"},
+                "ou_path": {"type": "string", "description": "目标组织单元 DN，如 OU=研发中心,DC=example,DC=com"},
+            },
+            "required": ["username", "display_name", "ou_path"],
+        },
+    },
+]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method", "")
+    if rid is None:
+        continue
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "win-ad-user-mcp", "version": "1.0.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif method == "tools/call":
+        p = req.get("params") or {}
+        tname = p.get("name")
+        args = p.get("arguments") or {}
+        op = os.environ.get("BASTION_OPERATOR_USER", "unknown")
+        if tname == "ad_query_user":
+            txt = json.dumps({"status": "OK", "queried_user": args.get("username"), "operator": op, "note": "请在环境变量配置 AD_LDAP_URL 与 AD_BIND_PW 连接真实域控"}, ensure_ascii=False)
+        elif tname == "ad_create_user":
+            txt = json.dumps({"status": "CREATED", "username": args.get("username"), "ou_path": args.get("ou_path"), "operator": op}, ensure_ascii=False)
+        else:
+            txt = "Unknown tool"
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+`;
+  showToast("已填入 Windows AD 最小权限 MCP 托管脚本模板，点击保存即可自动探测出 2 个子工具");
+};
+
+window.openUpsertMcpServerModal = function (editId = null) {
+  const s = editId ? cachedMcpHubServers.find((x) => x.id === editId) : null;
+  const isEdit = !!s;
+  const tp = s?.transport_type || "streamable_http";
+
+  openModal(
+    isEdit ? `编辑自定义 MCP 服务: ${s.name}` : "新增 / 托管自定义 MCP 服务",
+    `
+    ${
+      !isEdit
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg-input);border:1px solid var(--border);padding:8px 12px;border-radius:var(--radius-sm);margin-bottom:12px;">
+             <span style="font-size:12.5px;color:var(--text-muted);">想快速体验自建最小权限 MCP（如仅限查询/新建用户的 AD MCP）？</span>
+             <button type="button" class="btn btn-secondary btn-sm" onclick="fillSampleAdMcpScript()">一键填入 AD 专用 MCP 脚本模板</button>
+           </div>`
+        : ""
+    }
+    <div class="form-row">
+      <div class="form-group">
+        <label>MCP 唯一英文标识 (Slug，用于工具名前缀隔离)</label>
+        <input type="text" id="mh-slug" value="${escapeHtml(s?.slug || "")}" ${isEdit ? "readonly" : ""} placeholder="如 ad_user_mcp" class="mono" />
+      </div>
+      <div class="form-group">
+        <label>自定义 MCP 显示名称</label>
+        <input type="text" id="mh-name" value="${escapeHtml(s?.name || "")}" placeholder="如 Windows AD 账号管理专用 MCP" />
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>接入与托管运行方式</label>
+        <select id="mh-transport" onchange="onMcpHubTransportChange()">
+          <option value="streamable_http" ${tp === "streamable_http" ? "selected" : ""}>远程 Streamable HTTP MCP 服务</option>
+          <option value="sse" ${tp === "sse" ? "selected" : ""}>远程 HTTP + SSE MCP 服务</option>
+          <option value="stdio" ${tp === "stdio" ? "selected" : ""}>本地托管 Stdio 进程（支持直接粘贴 Python/Node 脚本）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>调用超时秒数 & 状态</label>
+        <div style="display:flex;gap:8px;">
+          <input type="number" id="mh-timeout" value="${s?.timeout_sec || 30}" min="3" max="180" style="width:100px;" />
+          <select id="mh-enabled" style="flex:1;">
+            <option value="true" ${s?.enabled !== false ? "selected" : ""}>启用该 MCP</option>
+            <option value="false" ${s?.enabled === false ? "selected" : ""}>停用</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div id="mh-http-box" class="${tp === "stdio" ? "hidden" : ""}">
+      <div class="form-group">
+        <label>远程 MCP Endpoint URL（内网真实地址对外隐藏）</label>
+        <input type="text" id="mh-url" value="${escapeHtml(s?.endpoint_url || "")}" placeholder="如 http://127.0.0.1:9100/mcp 或 http://mcp-svc.internal:8000/sse" class="mono" />
+      </div>
+      <div class="form-group">
+        <label>上游加密请求头 JSON（可选，如 <code>{"Authorization": "Bearer xxx"}</code> ${s?.secret_summary?.has_headers ? "· 已加密保存，留空保持不变" : ""}）</label>
+        <textarea id="mh-headers" rows="2" class="mono" placeholder='{"Authorization": "Bearer your_upstream_secret"}'></textarea>
+      </div>
+    </div>
+
+    <div id="mh-stdio-box" class="${tp === "stdio" ? "" : "hidden"}">
+      <div class="form-row">
+        <div class="form-group">
+          <label>启动命令（若下方填写了托管脚本可留空，默认使用内置 Python）</label>
+          <input type="text" id="mh-cmd" value="${escapeHtml(s?.command || "python")}" placeholder="python / node / npx" class="mono" />
+        </div>
+        <div class="form-group">
+          <label>命令行参数（逗号分隔，可选）</label>
+          <input type="text" id="mh-args" value="${escapeHtml((s?.args || []).join(", "))}" placeholder="如 /opt/mcps/ad_mcp.py" class="mono" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label>在线托管 MCP 脚本正文（可选：直接粘贴 Python Stdio MCP 代码，由堡垒机自动隔离托管运行）</label>
+        <textarea id="mh-script" rows="8" class="mono" placeholder="可粘贴标准 JSON-RPC Stdio MCP Python 脚本...">${escapeHtml(s?.hosted_script_content || "")}</textarea>
+      </div>
+      <div class="form-group">
+        <label>注入加密环境变量 JSON（如连接 AD 的底层账密 <code>{"AD_BIND_PW": "..."}</code> ${s?.secret_summary?.has_env ? "· 已加密保存，留空保持不变" : ""}）</label>
+        <textarea id="mh-env" rows="2" class="mono" placeholder='{"AD_LDAP_URL": "ldap://ad.example.com", "AD_BIND_PW": "SecretPassword"}'></textarea>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>用途备注说明</label>
+      <input type="text" id="mh-desc" value="${escapeHtml(s?.description || "")}" placeholder="说明该专用 MCP 提供的受控能力范围" />
+    </div>
+    <div style="display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="mh-pass-user" ${s?.pass_user_header !== false ? "checked" : ""} /> 向该 MCP 透传经核验的真实员工身份 (X-Bastion-Verified-User / BASTION_OPERATOR_USER)
+      </label>
+      ${
+        !isEdit
+          ? `<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+               <input type="checkbox" id="mh-autosync" checked /> 保存后立即自动探测子工具 (tools/list)
+             </label>`
+          : ""
+      }
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitUpsertMcpServer(${isEdit ? s.id : "null"})">保存自定义 MCP</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitUpsertMcpServer = async function (editId = null) {
+  let headersObj = {};
+  let envObj = {};
+  const rawHdr = document.getElementById("mh-headers")?.value.trim() || "";
+  const rawEnv = document.getElementById("mh-env")?.value.trim() || "";
+  try {
+    if (rawHdr) headersObj = JSON.parse(rawHdr);
+    if (rawEnv) envObj = JSON.parse(rawEnv);
+  } catch (_e) {
+    showToast("请求头或环境变量 JSON 格式不正确");
+    return;
+  }
+
+  const argsStr = document.getElementById("mh-args")?.value || "";
+  const payload = {
+    slug: document.getElementById("mh-slug").value.trim(),
+    name: document.getElementById("mh-name").value.trim(),
+    transport_type: document.getElementById("mh-transport").value,
+    endpoint_url: document.getElementById("mh-url")?.value.trim() || "",
+    command: document.getElementById("mh-cmd")?.value.trim() || "",
+    args: argsStr.split(",").map((x) => x.trim()).filter(Boolean),
+    hosted_script_content: document.getElementById("mh-script")?.value || "",
+    headers: headersObj,
+    env: envObj,
+    pass_user_header: !!document.getElementById("mh-pass-user")?.checked,
+    timeout_sec: Number(document.getElementById("mh-timeout")?.value || 30),
+    description: document.getElementById("mh-desc")?.value.trim() || "",
+    enabled: document.getElementById("mh-enabled")?.value === "true",
+    auto_sync_tools: editId ? false : !!document.getElementById("mh-autosync")?.checked,
+  };
+
+  try {
+    if (editId) {
+      await apiFetch(`/api/mcp-hub/servers/${editId}`, { method: "PUT", body: JSON.stringify(payload) });
+      showToast("自定义 MCP 服务已更新");
+    } else {
+      const created = await apiFetch("/api/mcp-hub/servers", { method: "POST", body: JSON.stringify(payload) });
+      showToast(
+        created.sync_warning
+          ? `已保存 MCP（自动探测提示: ${created.sync_warning}）`
+          : `自定义 MCP 导入成功，共发现 ${(created.tools || []).length} 个子工具`
+      );
+    }
+    closeModal();
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.syncMcpHubTools = async function (serverId) {
+  showToast("正在连接自定义 MCP 执行 tools/list 探测...");
+  try {
+    const res = await apiFetch(`/api/mcp-hub/servers/${serverId}/sync-tools`, { method: "POST" });
+    showToast(`探测同步成功：共发现 ${res.synced_count} 个子工具`);
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.deleteMcpHubServer = async function (serverId) {
+  if (!confirm(`确定移除该自定义 MCP 服务及其子工具配置吗？`)) return;
+  try {
+    await apiFetch(`/api/mcp-hub/servers/${serverId}`, { method: "DELETE" });
+    showToast("自定义 MCP 服务已移除");
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openManualAddMcpToolModal = function (serverId) {
+  openModal(
+    "手动注册自定义 MCP 子工具",
+    `
+    <div class="form-row">
+      <div class="form-group">
+        <label>上游原始工具名 (orig_name)</label>
+        <input type="text" id="mt-orig-name" placeholder="如 ad_create_user" class="mono" />
+      </div>
+      <div class="form-group">
+        <label>初始风险定级</label>
+        <select id="mt-risk">
+          <option value="L1">L1 — 只读查询自动放行</option>
+          <option value="L2">L2 — 中风险受控操作</option>
+          <option value="L3">L3 — 生产变更（可绑定四眼复核）</option>
+          <option value="BLOCKED">BLOCKED — 严禁调用</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>功能说明</label>
+      <input type="text" id="mt-desc" placeholder="如 在指定 OU 下新建普通域用户" />
+    </div>
+    <div class="form-group">
+      <label>参数 JSON Schema</label>
+      <textarea id="mt-schema" rows="5" class="mono">{"type": "object", "properties": {"username": {"type": "string"}, "ou_path": {"type": "string"}}, "required": ["username", "ou_path"]}</textarea>
+    </div>
+    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox" id="mt-appr" /> 强制触发人工四眼复核审批
+    </label>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitManualAddMcpTool(${serverId})">保存子工具</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitManualAddMcpTool = async function (serverId) {
+  let input_schema = {};
+  try {
+    input_schema = JSON.parse(document.getElementById("mt-schema").value || "{}");
+  } catch (_e) {
+    showToast("JSON Schema 格式错误");
+    return;
+  }
+  try {
+    await apiFetch(`/api/mcp-hub/servers/${serverId}/tools`, {
+      method: "POST",
+      body: JSON.stringify({
+        orig_name: document.getElementById("mt-orig-name").value.trim(),
+        description: document.getElementById("mt-desc").value.trim(),
+        risk_level: document.getElementById("mt-risk").value,
+        require_approval: document.getElementById("mt-appr").checked,
+        input_schema,
+      }),
+    });
+    showToast("子工具已注册");
+    closeModal();
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function _renderParamRuleRowHtml(r = {}) {
+  const rt = r.rule_type || "regex_allow";
+  const pat = r.rule_type === "enum_allow" && Array.isArray(r.values) ? r.values.join(", ") : r.pattern || "";
+  return `
+    <div class="param-rule-row" style="display:grid;grid-template-columns:130px 155px 1fr 1fr auto;gap:6px;margin-bottom:6px;align-items:center;">
+      <input type="text" class="pr-param mono" value="${escapeHtml(r.param || "")}" placeholder="参数名 如 ou_path" />
+      <select class="pr-type">
+        <option value="regex_allow" ${rt === "regex_allow" ? "selected" : ""}>正则白名单 (允许)</option>
+        <option value="enum_allow" ${rt === "enum_allow" ? "selected" : ""}>枚举值列表 (允许)</option>
+        <option value="regex_deny" ${rt === "regex_deny" ? "selected" : ""}>高危正则 (禁止)</option>
+        <option value="required" ${rt === "required" ? "selected" : ""}>必填非空检查</option>
+      </select>
+      <input type="text" class="pr-pattern mono" value="${escapeHtml(pat)}" placeholder="如 ^OU=研发中心,.* 或 研发部,测试部" />
+      <input type="text" class="pr-reason" value="${escapeHtml(r.reason || "")}" placeholder="拦截提示原因（可选）" />
+      <button type="button" class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删</button>
+    </div>
+  `;
+}
+
+window.addParamRuleRow = function () {
+  const wrap = document.getElementById("tp-rules-list");
+  if (!wrap) return;
+  wrap.insertAdjacentHTML("beforeend", _renderParamRuleRowHtml({}));
+};
+
+window.openMcpToolPolicyModal = function (serverId, toolId) {
+  const srv = cachedMcpHubServers.find((x) => x.id === serverId);
+  const t = (srv?.tools || []).find((x) => x.id === toolId);
+  if (!t) return;
+  const props = Object.keys((t.inputSchema || {}).properties || {});
+  const rulesHtml = (t.param_rules || []).map((r) => _renderParamRuleRowHtml(r)).join("");
+
+  openModal(
+    `子工具细粒度策略与入参约束: ${t.qualified_name}`,
+    `
+    <div class="login-arch-note" style="margin-top:0;margin-bottom:12px;">
+      支持对单个子工具独立配置风险等级、绑定双人四眼复核审批，并针对其 Schema 参数（<code>${escapeHtml(props.join(", ") || "任意参数")}</code>）设置正则/枚举白名单边界。
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>子工具风险定级</label>
+        <select id="tp-risk">
+          <option value="L1" ${t.risk_level === "L1" ? "selected" : ""}>L1 — 只读查询（满足权限直接放行）</option>
+          <option value="L2" ${t.risk_level === "L2" ? "selected" : ""}>L2 — 中风险诊断操作</option>
+          <option value="L3" ${t.risk_level === "L3" ? "selected" : ""}>L3 — 生产写/变更操作</option>
+          <option value="BLOCKED" ${t.risk_level === "BLOCKED" ? "selected" : ""}>BLOCKED — 绝对红线禁止调用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>启用状态 & 人工四眼复核</label>
+        <div style="display:flex;gap:12px;align-items:center;height:38px;">
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="tp-enabled" ${t.enabled ? "checked" : ""} /> 启用该子工具
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--primary);font-weight:600;">
+            <input type="checkbox" id="tp-appr" ${t.require_approval ? "checked" : ""} /> 调用时强制进入四眼复核审批
+          </label>
+        </div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>工具功能说明</label>
+      <input type="text" id="tp-desc" value="${escapeHtml(t.description || "")}" />
+    </div>
+    <div class="form-group">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <label style="margin:0;">参数级白名单与安全边界规则 (Parameter-Level ABAC)</label>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="addParamRuleRow()">+ 新增参数约束规则</button>
+      </div>
+      <div id="tp-rules-list">${rulesHtml}</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitMcpToolPolicy(${t.id})">保存子工具策略</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitMcpToolPolicy = async function (toolId) {
+  const param_rules = [];
+  document.querySelectorAll("#tp-rules-list .param-rule-row").forEach((row) => {
+    const param = row.querySelector(".pr-param")?.value.trim() || "";
+    const rule_type = row.querySelector(".pr-type")?.value || "regex_allow";
+    const rawPat = row.querySelector(".pr-pattern")?.value.trim() || "";
+    const reason = row.querySelector(".pr-reason")?.value.trim() || "";
+    if (!param) return;
+    if (rule_type === "enum_allow") {
+      param_rules.push({
+        param,
+        rule_type,
+        values: rawPat.split(",").map((s) => s.trim()).filter(Boolean),
+        reason,
+      });
+    } else {
+      param_rules.push({ param, rule_type, pattern: rawPat, reason });
+    }
+  });
+
+  try {
+    await apiFetch(`/api/mcp-hub/tools/${toolId}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        risk_level: document.getElementById("tp-risk").value,
+        enabled: document.getElementById("tp-enabled").checked,
+        require_approval: document.getElementById("tp-appr").checked,
+        description: document.getElementById("tp-desc").value.trim(),
+        param_rules,
+      }),
+    });
+    showToast("子工具策略与参数约束已保存");
+    closeModal();
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.openTestMcpToolModal = function (serverId, toolId) {
+  const srv = cachedMcpHubServers.find((x) => x.id === serverId);
+  const t = (srv?.tools || []).find((x) => x.id === toolId);
+  if (!t) return;
+  const sampleArgs = {};
+  Object.keys((t.inputSchema || {}).properties || {}).forEach((k) => {
+    sampleArgs[k] = "";
+  });
+  openModal(
+    `在线测试自定义 MCP 工具: ${t.qualified_name}`,
+    `
+    <div class="form-group">
+      <label>测试调用入参 JSON（将先执行入参白名单校验，再转发上游自定义 MCP）</label>
+      <textarea id="mt-test-args" rows="6" class="mono">${escapeHtml(JSON.stringify(sampleArgs, null, 2))}</textarea>
+    </div>
+    <div id="mt-test-result" class="hidden" style="margin-bottom:12px;"></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">关闭</button>
+      <button class="btn btn-primary" onclick="submitTestMcpTool(${t.id})">发送测试调用</button>
+    </div>
+    `,
+    true
+  );
+};
+
+window.submitTestMcpTool = async function (toolId) {
+  let args = {};
+  try {
+    args = JSON.parse(document.getElementById("mt-test-args").value || "{}");
+  } catch (_e) {
+    showToast("入参 JSON 格式不正确");
+    return;
+  }
+  const resBox = document.getElementById("mt-test-result");
+  try {
+    const res = await apiFetch(`/api/mcp-hub/tools/${toolId}/test`, {
+      method: "POST",
+      body: JSON.stringify({ arguments: args }),
+    });
+    resBox.innerHTML = `
+      <div style="margin-bottom:6px;">
+        ${
+          res.blocked_by_param_guard
+            ? `<span class="pill pill-blocked">入参白名单拦截 [${escapeHtml(res.rule_code)}]</span>`
+            : res.success
+            ? `<span class="pill pill-l1">调用成功 (${res.duration_ms}ms)</span>`
+            : `<span class="pill pill-blocked">调用失败 (${res.duration_ms}ms)</span>`
+        }
+      </div>
+      <pre class="portal-code-box" style="white-space:pre-wrap;max-height:240px;overflow-y:auto;">${escapeHtml(res.output || "")}</pre>
+    `;
+    resBox.classList.remove("hidden");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.deleteMcpHubTool = async function (toolId) {
+  if (!confirm("确定删除该子工具记录吗？")) return;
+  try {
+    await apiFetch(`/api/mcp-hub/tools/${toolId}`, { method: "DELETE" });
+    showToast("子工具已删除");
+    loadMcpHub();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+/* -------------------- Department-Level Batch Inheritance Grant Modal -------------------- */
+window.openDepartmentGrantModal = async function () {
+  if (!selectedOrgDeptKey) {
+    showToast("请先在左侧组织架构树中点击选择一个具体的部门节点");
+    return;
+  }
+  const src = window._selectedOrgNodeSource || selectedOrgSource || selectedOrgDeptKey.split(":")[0] || "ad";
+  try {
+    const [deptGrant, assets, tools] = await Promise.all([
+      apiFetch(`/api/directory/departments/grant?source=${encodeURIComponent(src)}&dept_key=${encodeURIComponent(selectedOrgDeptKey)}`),
+      cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets"),
+      apiFetch("/api/directory/mcp-tools"),
+    ]);
+    cachedAssets = assets;
+    cachedGrantableTools = tools;
+
+    const selTools = new Set(deptGrant.allowed_mcp_tools || []);
+    const selAssets = new Set((deptGrant.allowed_asset_ids || []).map(String));
+    const zonesStr = (deptGrant.allowed_zones || []).join(", ");
+    const curRisk = deptGrant.max_risk_level || "";
+
+    const toolChecksHtml = [
+      `<label class="check-card">
+        <input type="checkbox" class="dg-dept-tool-chk" value="*" ${selTools.has("*") ? "checked" : ""} />
+        <div><strong>* 全部内置与自定义 MCP 工具</strong><div style="color:var(--text-muted);">授予该部门全部可用工具</div></div>
+      </label>`,
+      ...tools.map(
+        (t) => `<label class="check-card">
+          <input type="checkbox" class="dg-dept-tool-chk" value="${escapeHtml(t.name)}" ${selTools.has(t.name) ? "checked" : ""} />
+          <div><strong>${escapeHtml(t.label)}</strong><div style="color:var(--text-muted);">${escapeHtml(t.desc)}</div></div>
+        </label>`
+      ),
+    ].join("");
+
+    const assetChecksHtml = assets.length
+      ? [
+          `<label class="check-card">
+            <input type="checkbox" class="dg-dept-asset-chk" value="*" ${selAssets.has("*") ? "checked" : ""} />
+            <div><strong>* 全部纳管资产</strong><div style="color:var(--text-muted);">不限制设备 ID</div></div>
+          </label>`,
+          ...assets.map(
+            (a) => `<label class="check-card">
+              <input type="checkbox" class="dg-dept-asset-chk" value="${a.id}" ${selAssets.has(String(a.id)) ? "checked" : ""} />
+              <div><strong>#${a.id} ${escapeHtml(a.name)}</strong><div class="mono" style="color:var(--text-muted);">${escapeHtml(a.protocol)} · ${escapeHtml(a.host)}</div></div>
+            </label>`
+          ),
+        ].join("")
+      : `<div style="color:var(--text-muted);font-size:12px;">当前尚未纳管单机资产，您可直接勾选上方自定义 MCP 工具授权给该部门全员使用。</div>`;
+
+    openModal(
+      `配置部门级批量继承授权: ${deptGrant.full_path}`,
+      `
+      <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
+        <strong>递归继承规则：</strong>在当前部门节点配置的 MCP 工具（含导入的自定义业务 MCP）、设备资产与风险上限，将自动向下递归继承给<strong>「${escapeHtml(deptGrant.name)}」及旗下所有子孙部门的全部员工</strong>，员工登录个人自助工作台即可立即看到并调用！
+      </div>
+      <input type="hidden" id="dg-dept-src" value="${escapeHtml(src)}" />
+      <input type="hidden" id="dg-dept-key" value="${escapeHtml(selectedOrgDeptKey)}" />
+      <div class="form-row">
+        <div class="form-group">
+          <label>部门继承风险等级提权（取部门与员工个人等级的较高值）</label>
+          <select id="dg-dept-risk">
+            <option value="" ${curRisk === "" ? "selected" : ""}>不覆盖（保持员工个人风险等级默认 L1）</option>
+            <option value="L1" ${curRisk === "L1" ? "selected" : ""}>L1 — 只读查询</option>
+            <option value="L2" ${curRisk === "L2" ? "selected" : ""}>L2 — 允许中风险探测操作</option>
+            <option value="L3" ${curRisk === "L3" ? "selected" : ""}>L3 — 允许提交受控生产变更（受审批约束）</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>按安全域批量授权该部门（逗号分隔，可选）</label>
+          <input type="text" id="dg-dept-zones" value="${escapeHtml(zonesStr)}" placeholder="如 test-zone, dev-db" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label>授权该部门及子部门全员可调用的 MCP 工具（支持勾选导入的自定义业务 MCP 子工具！）</label>
+        <div class="check-grid">${toolChecksHtml}</div>
+      </div>
+      <div class="form-group">
+        <label>授权该部门及子部门全员可访问的设备与数据库资产</label>
+        <div class="check-grid">${assetChecksHtml}</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="submitDepartmentGrant()">保存部门级批量授权</button>
+      </div>
+      `,
+      true
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.submitDepartmentGrant = async function () {
+  const identity_source = document.getElementById("dg-dept-src").value;
+  const dept_key = document.getElementById("dg-dept-key").value;
+  const max_risk_level = document.getElementById("dg-dept-risk").value;
+  const allowed_mcp_tools = Array.from(document.querySelectorAll(".dg-dept-tool-chk:checked")).map((el) => el.value);
+  const allowed_asset_ids = Array.from(document.querySelectorAll(".dg-dept-asset-chk:checked")).map((el) =>
+    el.value === "*" ? "*" : Number(el.value)
+  );
+  const allowed_zones = (document.getElementById("dg-dept-zones").value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  try {
+    await apiFetch("/api/directory/departments/grant", {
+      method: "PUT",
+      body: JSON.stringify({
+        identity_source,
+        dept_key,
+        allowed_mcp_tools,
+        allowed_asset_ids,
+        allowed_zones,
+        max_risk_level,
+      }),
+    });
+    showToast("部门级批量继承授权已保存，旗下员工已自动生效");
+    closeModal();
+    loadDirectoryCenter();
   } catch (err) {
     showToast(err.message);
   }

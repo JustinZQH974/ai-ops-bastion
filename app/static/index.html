@@ -127,7 +127,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.3.2</span>
+            <span id="sidebar-version" class="version-pill">v1.4.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -163,6 +163,14 @@
               <span class="nav-btn-inner">
                 <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></svg>
                 <span>智能体 MCP 授权</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button class="nav-btn" data-tab="mcphub" data-group="组织与授权">
+              <span class="nav-btn-inner">
+                <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+                <span>自定义 MCP 导入仓库</span>
               </span>
             </button>
           </li>
@@ -599,6 +607,7 @@
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <strong style="font-size:14.5px;">人员 — MCP 工具 — 资产授权清单</strong>
                     <span id="dir-active-dept-banner" class="pill pill-proto" style="font-weight:500;">当前范围：全部组织架构节点</span>
+                    <button type="button" id="btn-dept-grant" class="btn btn-primary btn-sm hidden" onclick="openDepartmentGrantModal()">配置本部门批量继承授权</button>
                     <button type="button" id="dir-clear-dept-btn" class="org-mini-btn hidden" onclick="selectOrgDeptNode('', '全部组织架构节点')">返回全部节点</button>
                   </div>
                   <span class="pill pill-l1 mono" id="dir-count-badge">共 0 名人员</span>
@@ -671,6 +680,23 @@
               </table>
             </div>
           </div>
+        </section>
+
+        <!-- Tab 3.2: Custom MCP Import Hub & Sub-Tool Fine-Grained ABAC (v1.4.0) -->
+        <section id="tab-mcphub" class="tab-section hidden">
+          <div class="page-header">
+            <div>
+              <h2>自定义 MCP 导入与细粒度编排仓库</h2>
+              <p>导入您自研或第三方的专用业务 MCP（如仅限查询/新建域用户的 Windows AD 专用 MCP），按单个子工具定级、绑定四眼复核与入参正则白名单，并授权给指定部门或员工使用</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-secondary" onclick="loadMcpHub()">刷新仓库</button>
+              <button class="btn btn-secondary" onclick="openImportMcpJsonModal()">粘贴 mcp.json 批量导入</button>
+              <button class="btn btn-primary" onclick="openUpsertMcpServerModal()">+ 新增 / 托管自定义 MCP</button>
+            </div>
+          </div>
+
+          <div id="mcphub-servers-container"></div>
         </section>
 
         <!-- Tab 3.5: High-Risk Operation Interceptor -->
@@ -1541,7 +1567,7 @@
             <div class="panel-box">
               <div class="panel-title">
                 <span>关于 AI Ops Bastion（AI 时代的运维堡垒机）</span>
-                <span id="about-version-tag" class="pill pill-proto mono">v1.3.2</span>
+                <span id="about-version-tag" class="pill pill-proto mono">v1.4.0</span>
               </div>
               <p id="about-desc" style="font-size:13.5px;color:var(--text-main);margin-bottom:14px;line-height:1.65;"></p>
               <div class="stats-grid" id="about-meta-cards" style="margin-bottom:0;"></div>
@@ -1570,7 +1596,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人自助工作台</span>
-            <span id="portal-version-pill" class="version-pill">v1.3.2</span>
+            <span id="portal-version-pill" class="version-pill">v1.4.0</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">查询个人获批设备资产 / MCP 工具 / 运维 Skill · 自助签发专属对接 Token</div>
         </div>
