@@ -113,6 +113,12 @@ def ensure_default_admin_and_providers() -> None:
     finally:
         conn.close()
 
+    # Ensure any previously disabled identity sources have their stale directory data cleaned up on startup
+    active_srcs = get_active_directory_sources()
+    for src in ("ad", "feishu"):
+        if src not in active_srcs:
+            purge_directory_source_data(src)
+
 
 def normalize_person_name(raw_name: str) -> str:
     """
@@ -1362,63 +1368,109 @@ def get_directory_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def _dedupe_same_person_candidates(candidates: List[Any]) -> List[Any]:
+    """
+    Collapse duplicate `directory_users` rows representing the SAME employee synced across
+    multiple enabled identity sources (e.g. AD + Feishu sharing identical username, email, or open_id).
+    """
+    src_rank = {"ad": 1, "feishu": 2, "manual": 3}
+    ordered = sorted(
+        candidates,
+        key=lambda r: (src_rank.get(str(r["identity_source"]).lower(), 9), r["id"]),
+    )
+    distinct: List[Any] = []
+    for cand in ordered:
+        c_user = (cand["username"] or "").strip().lower()
+        c_mail = (cand["email"] or "").strip().lower()
+        c_oid = (cand["feishu_open_id"] or "").strip()
+        is_same = False
+        for rep in distinct:
+            r_user = (rep["username"] or "").strip().lower()
+            r_mail = (rep["email"] or "").strip().lower()
+            r_oid = (rep["feishu_open_id"] or "").strip()
+            if (c_user and r_user and c_user == r_user) or (c_mail and r_mail and c_mail == r_mail) or (
+                c_oid and r_oid and c_oid == r_oid
+            ):
+                is_same = True
+                break
+        if not is_same:
+            distinct.append(cand)
+    return distinct
+
+
 def resolve_directory_user_with_reason(identifier: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Match an active directory_user by username, email, feishu_open_id, external_id, or display_name.
-    If matched by display_name and multiple homonym employees exist, block safely and return a disambiguation prompt.
+    Match an active directory_user (from currently enabled identity sources) by username, email,
+    feishu_open_id, external_id, or display_name.
+    Deduplicates the same person across AD + Feishu, and only blocks when genuinely distinct
+    homonym employees share the same display_name.
     """
     ident = (identifier or "").strip()
     if not ident:
         return None, "人员标识不能为空"
     short = ident.split("\\")[-1].strip()
+    active_sources = sorted(get_active_directory_sources())
+    src_ph = ",".join("?" for _ in active_sources)
+
     conn = get_conn()
     try:
         row = conn.execute(
-            """
+            f"""
             SELECT * FROM directory_users
-            WHERE enabled = 1 AND (
+            WHERE enabled = 1 AND identity_source IN ({src_ph}) AND (
                 LOWER(username) = LOWER(?) OR
                 LOWER(username) = LOWER(?) OR
                 (email != '' AND LOWER(email) = LOWER(?)) OR
                 (feishu_open_id != '' AND feishu_open_id = ?) OR
                 (external_id != '' AND LOWER(external_id) = LOWER(?))
             )
-            ORDER BY id ASC LIMIT 1
+            ORDER BY CASE identity_source WHEN 'ad' THEN 1 WHEN 'feishu' THEN 2 ELSE 3 END, id ASC
+            LIMIT 1
             """,
-            (ident, short, ident, ident, ident),
+            (*active_sources, ident, short, ident, ident, ident),
         ).fetchone()
         if row:
             conn.execute("UPDATE directory_users SET last_active_at = ? WHERE id = ?", (utc_now_iso(), row["id"]))
             conn.commit()
             return serialize_directory_user(row), ""
 
-        # Fallback: match by exact or normalized display_name
+        # Fallback: match by exact or normalized display_name across active identity sources
         exact_name_rows = conn.execute(
-            "SELECT * FROM directory_users WHERE enabled = 1 AND LOWER(display_name) = LOWER(?) ORDER BY id ASC",
-            (ident,),
+            f"""
+            SELECT * FROM directory_users
+            WHERE enabled = 1 AND identity_source IN ({src_ph}) AND LOWER(display_name) = LOWER(?)
+            ORDER BY id ASC
+            """,
+            (*active_sources, ident),
         ).fetchall()
         candidates = list(exact_name_rows)
         if not candidates:
             clean_ident = normalize_person_name(ident)
             if clean_ident:
                 all_active = conn.execute(
-                    "SELECT * FROM directory_users WHERE enabled = 1 AND display_name != '' ORDER BY id ASC"
+                    f"""
+                    SELECT * FROM directory_users
+                    WHERE enabled = 1 AND identity_source IN ({src_ph}) AND display_name != ''
+                    ORDER BY id ASC
+                    """,
+                    active_sources,
                 ).fetchall()
                 candidates = [
                     r for r in all_active if normalize_person_name(r["display_name"]).lower() == clean_ident.lower()
                 ]
 
-        if len(candidates) == 1:
-            chosen = candidates[0]
+        distinct_people = _dedupe_same_person_candidates(candidates)
+        if len(distinct_people) == 1:
+            chosen = distinct_people[0]
             conn.execute("UPDATE directory_users SET last_active_at = ? WHERE id = ?", (utc_now_iso(), chosen["id"]))
             conn.commit()
             return serialize_directory_user(chosen), ""
-        if len(candidates) > 1:
+        if len(distinct_people) > 1:
             dept_hints = "、".join(
-                sorted({(r["department"] or r["username"]) for r in candidates})[:4]
+                sorted({(r["department"] or r["username"]) for r in distinct_people})[:4]
             )
             return None, (
-                f"企业授权目录存在 {len(candidates)} 名同名员工「{ident}」（涉及：{dept_hints}），"
+                f"企业授权目录存在 {len(distinct_people)} 名同名员工「{ident}」（涉及：{dept_hints}），"
                 "为防止动态令牌误发，请改用精准的 AD 域账号（如 firstname.lastname）或企业邮箱"
             )
         return None, f"在企业授权人员目录中未找到已启用的员工 [{ident}]"

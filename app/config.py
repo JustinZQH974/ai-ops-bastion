@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、批量资产导入、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.6.2",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "修复个人门户按姓名登录时因 AD 与飞书双源并存或残留导致误报「存在 2 名同名员工」的 Bug",
+        "highlights": [
+            "人员身份解析 `resolve_directory_user_with_reason` 仅检索当前已启用身份源中的员工，彻底屏蔽已停用身份源的残留干扰，并在应用启动时自动清理已停用身份源的历史同步数据。",
+            "支持跨 AD 与飞书同一员工自动去重合并（相同账号 `username`、企业邮箱或 `open_id` 判定为同一人并优先选用 AD 档案），仅当确实存在两名不同账号的同名员工时才触发重名安全阻断。",
+        ],
+    },
     {
         "version": "v1.6.1",
         "date": "2026-12-03",

@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.6.1"
+        assert h.json()["version"] == "1.6.2"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.6.1"
+        assert data["version"] == "v1.6.2"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.6.1"
-        assert len(about_json["release_notes"]) >= 17
-        assert about_json["release_notes"][0]["version"] == "v1.6.1"
+        assert about_json["tag"] == "v1.6.2"
+        assert len(about_json["release_notes"]) >= 18
+        assert about_json["release_notes"][0]["version"] == "v1.6.2"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3348,3 +3348,93 @@ def test_v161_disabled_identity_source_removed_from_org_tree_and_users():
 
         # AD and Manual sources remain intact
         assert any(n["identity_source"] == "ad" for n in tree_after["trees"])
+
+
+def test_v162_portal_name_login_deduplicates_same_person_across_ad_and_feishu():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Enable BOTH AD and Feishu simultaneously and create the SAME employee in both sources
+        client.put("/api/iam/providers/ad", headers=admin_hdr, json={"enabled": True, "config": {}, "secrets": {}})
+        client.put("/api/iam/providers/feishu", headers=admin_hdr, json={"enabled": True, "config": {}, "secrets": {}})
+
+        client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "ming.wang",
+                "display_name": "王明",
+                "identity_source": "ad",
+                "department": "基础架构组",
+                "email": "ming.wang@example.com",
+            },
+        )
+        client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "ming.wang",
+                "display_name": "王明",
+                "identity_source": "feishu",
+                "department": "基础架构组",
+                "email": "ming.wang@example.com",
+                "feishu_open_id": "ou_wangming_fs",
+            },
+        )
+
+        # Configure Feishu Bot for Portal OTP
+        client.put(
+            "/api/iam/providers/mcp_mfa",
+            headers=admin_hdr,
+            json={"enabled": False, "config": {"app_id": "cli_v162"}, "secrets": {"app_secret": "SecV162"}},
+        )
+
+        sent_cards = []
+
+        def _post_mfa(url, json=None, **kwargs):
+            m = MagicMock()
+            if "tenant_access_token" in url:
+                m.json.return_value = {"code": 0, "tenant_access_token": "tat_v162", "expire": 7200}
+            elif "/im/v1/messages" in url:
+                sent_cards.append(json)
+                m.json.return_value = {"code": 0, "msg": "success"}
+            else:
+                m.json.return_value = {"code": 0, "data": {"user_list": [{"user_id": "ou_wangming_fs"}]}}
+            return m
+
+        def _get_mfa(url, params=None, **kwargs):
+            m = MagicMock()
+            if "/departments/" in url:
+                m.json.return_value = {"code": 0, "data": {"items": [], "has_more": False}}
+            else:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "items": [{"open_id": "ou_wangming_fs", "name": "王明", "enterprise_email": "ming.wang@example.com"}],
+                        "has_more": False,
+                    },
+                }
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.side_effect = _post_mfa
+        mock_http.get.side_effect = _get_mfa
+
+        # Logging in by Chinese name '王明' MUST NOT fail with "存在 2 名同名员工" — it's the SAME employee!
+        with patch("app.mfa.httpx.Client", return_value=mock_http):
+            send_r = client.post("/api/portal/auth/feishu-send-code", json={"identifier": "王明"})
+            assert send_r.status_code == 200
+            assert send_r.json()["username"] == "ming.wang"
+
+        otp_code = re.search(r"\*\*`(\d{6})`\*\*", sent_cards[-1]["content"]).group(1)
+        login_r = client.post(
+            "/api/portal/auth/login",
+            json={"login_mode": "feishu_otp", "username": "王明", "otp_code": otp_code},
+        )
+        assert login_r.status_code == 200
+        assert login_r.json()["user"]["identity_source"] == "ad"
+
+        # Leave Feishu disabled at end for clean state
+        client.put("/api/iam/providers/feishu", headers=admin_hdr, json={"enabled": False, "config": {}, "secrets": {}})
