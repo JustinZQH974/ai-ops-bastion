@@ -466,6 +466,12 @@ function renderSecurityPosture(posture, kpis) {
       tab: "aidefense",
     },
     {
+      name: "智能体跳板横向移动拦截",
+      sub: `拓扑感知防跨机跳转 · 累计阻断跳板 ${kpis.lateral_intercepted || 0} 次`,
+      on: posture.lateral_guard_enabled !== false,
+      tab: "guardrails",
+    },
+    {
       name: "等保 2.0 哈希链防篡改存储",
       sub: `SHA-256 链 + WORM 触发器保护 · 文件传输 ${kpis.file_transfers || 0} 次`,
       on: posture.mlps20_worm_active !== false,
@@ -2997,11 +3003,14 @@ async function loadDangerGuardrails() {
   try {
     const proto = document.getElementById("dg-proto-filter")?.value || "";
     const qs = proto ? `?protocol=${encodeURIComponent(proto)}` : "";
-    const [overview, rules] = await Promise.all([
+    const [overview, rules, lmSettings, assets] = await Promise.all([
       apiFetch("/api/guardrails/settings"),
       apiFetch(`/api/guardrails/rules${qs}`),
+      apiFetch("/api/lateral-guard/settings"),
+      cachedAssets.length ? Promise.resolve(cachedAssets) : apiFetch("/api/assets"),
     ]);
     cachedDangerRules = rules;
+    cachedAssets = assets;
 
     document.getElementById("dg-enabled").checked = !!overview.enabled;
     const cfg = overview.config || {};
@@ -3016,9 +3025,28 @@ async function loadDangerGuardrails() {
     document.getElementById("dg-stat-custom").textContent = st.custom_rules ?? 0;
     document.getElementById("dg-stat-hits").textContent = st.total_hits ?? 0;
 
-    const isAdmin = currentUser?.role === "admin";
-    document.getElementById("btn-save-dg").classList.toggle("hidden", !isAdmin);
-    document.getElementById("btn-add-danger-rule").classList.toggle("hidden", !isAdmin);
+    // Populate Lateral Movement Guard switch & sub-policies
+    const lmCfg = lmSettings.config || {};
+    document.getElementById("lm-enabled").checked = !!lmSettings.enabled;
+    document.getElementById("lm-unauth-asset").checked = lmCfg.block_unauthorized_asset_targets !== false;
+    document.getElementById("lm-jump-cmd").checked = lmCfg.block_jump_commands !== false;
+    document.getElementById("lm-priv-ip").checked = lmCfg.block_unregistered_private_ip_targets !== false;
+    document.getElementById("lm-scan-sock").checked = lmCfg.block_port_scan_and_raw_socket !== false;
+    document.getElementById("lm-db-link").checked = lmCfg.block_db_cross_link !== false;
+    document.getElementById("lm-upload-script").checked = lmCfg.inspect_uploaded_scripts !== false;
+    document.getElementById("lm-stat-hits").textContent = `累计阻断跳板: ${lmCfg.total_intercepted || 0} 次`;
+
+    const simSel = document.getElementById("lm-sim-asset");
+    if (simSel) {
+      simSel.innerHTML = assets.length
+        ? assets.map((a) => `<option value="${a.id}">#${a.id} ${escapeHtml(a.name)} (${escapeHtml(a.host)})</option>`).join("")
+        : `<option value="">请先纳管至少 1 台资产</option>`;
+    }
+
+    const canWriteGuard = userHasPerm("guardrails:write") || userHasPerm("iam:manage");
+    document.getElementById("btn-save-dg").classList.toggle("hidden", !canWriteGuard);
+    document.getElementById("btn-save-lm")?.classList.toggle("hidden", !canWriteGuard);
+    document.getElementById("btn-add-danger-rule").classList.toggle("hidden", !canWriteGuard);
 
     const tbody = document.getElementById("dg-rules-tbody");
     tbody.innerHTML = rules
@@ -3271,7 +3299,14 @@ window.saveAiDefenseForm = async function () {
     });
     document.getElementById("af-llm-key").value = "";
     document.getElementById("af-llm-key-hint").textContent = res.secret_summary?.has_llm_upstream_api_key ? "（已加密托管）" : "";
-    showToast("AI 原生防御与 /llm/v1 代理网关策略已保存生效");
+    const sysLmChk = document.getElementById("sys-lm-enabled");
+    if (sysLmChk) {
+      await apiFetch("/api/lateral-guard/settings", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: sysLmChk.checked, config: {} }),
+      });
+    }
+    showToast("AI 原生防御、横向移动拦截与 /llm/v1 代理网关策略已保存生效");
   } catch (err) {
     showToast(err.message);
   }
@@ -3524,19 +3559,23 @@ window.loadSettingsCenter = async function () {
     const tasks = [
       apiFetch("/api/security/policies"),
       apiFetch("/api/ai-defense/settings"),
+      apiFetch("/api/lateral-guard/settings"),
       apiFetch("/api/system/about"),
     ];
     if (canIam) {
       tasks.push(apiFetch("/api/iam/providers"));
     }
 
-    const [secPol, aiDef, aboutInfo, prov] = await Promise.all(tasks);
+    const [secPol, aiDef, lmSet, aboutInfo, prov] = await Promise.all(tasks);
 
-    // 1. General security policies + AI defense
+    // 1. General security policies + AI defense + Lateral Guard toggle
     if (secPol) {
       document.getElementById("sys-pol-four-eyes").checked = !!secPol.four_eyes_enabled;
       document.getElementById("sys-pol-totp").checked = !!secPol.enforce_console_totp;
       document.getElementById("sys-pol-retention").value = secPol.audit_retention_days || 180;
+    }
+    if (lmSet && document.getElementById("sys-lm-enabled")) {
+      document.getElementById("sys-lm-enabled").checked = !!lmSet.enabled;
     }
     populateAiDefenseForm(aiDef);
 
@@ -3627,6 +3666,57 @@ function renderSystemAbout(info) {
       .join("");
   }
 }
+
+window.saveLateralGuardSettings = async function () {
+  try {
+    const enabled = document.getElementById("lm-enabled").checked;
+    const res = await apiFetch("/api/lateral-guard/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled,
+        config: {
+          block_unauthorized_asset_targets: document.getElementById("lm-unauth-asset").checked,
+          block_jump_commands: document.getElementById("lm-jump-cmd").checked,
+          block_unregistered_private_ip_targets: document.getElementById("lm-priv-ip").checked,
+          block_port_scan_and_raw_socket: document.getElementById("lm-scan-sock").checked,
+          block_db_cross_link: document.getElementById("lm-db-link").checked,
+          inspect_uploaded_scripts: document.getElementById("lm-upload-script").checked,
+        },
+      }),
+    });
+    const sysLmChk = document.getElementById("sys-lm-enabled");
+    if (sysLmChk) sysLmChk.checked = !!res.enabled;
+    showToast(`智能体跳板横向移动拦截已${res.enabled ? "开启" : "关闭"}并保存子策略`);
+    loadDangerGuardrails();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.runLateralGuardSim = async function () {
+  const aid = Number(document.getElementById("lm-sim-asset")?.value || 0);
+  if (!aid) {
+    showToast("请先选择一台源跳板资产");
+    return;
+  }
+  const box = document.getElementById("lm-sim-result");
+  try {
+    const res = await apiFetch("/api/lateral-guard/simulate", {
+      method: "POST",
+      body: JSON.stringify({
+        source_asset_id: aid,
+        operator_user: document.getElementById("lm-sim-user")?.value.trim() || "",
+        command: document.getElementById("lm-sim-cmd")?.value || "",
+      }),
+    });
+    box.innerHTML = res.blocked
+      ? `<span class="pill pill-blocked">拦截 [${escapeHtml(res.rule_code)}]</span> &nbsp; <strong>${escapeHtml(res.vector)}</strong>：<span>${escapeHtml(res.reason)}</span>`
+      : `<span class="pill pill-l1">允许通过</span> &nbsp; <span>${escapeHtml(res.reason)}</span>`;
+    box.classList.remove("hidden");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
 
 /* Boot */
 if (authToken) {

@@ -81,7 +81,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.1.0</span>
+            <span id="sidebar-version" class="version-pill">v1.2.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -644,6 +644,69 @@
             </div>
           </div>
 
+          <!-- 新增：智能体跳板机横向移动识别与阻断引擎 -->
+          <div class="panel-box" style="border-color:var(--border-strong);">
+            <div class="panel-title">
+              <div>
+                <span>智能体跳板机横向移动识别与阻断引擎（管理员可随时开关）</span>
+                <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px;">
+                  防止智能体将已授权主机当作跳板机（Pivot / Jumpbox），通过二次 SSH/隧道、内网扫描、跨库 dblink 或客户端工具越权访问未授权机器
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <span class="pill pill-blocked mono" id="lm-stat-hits">累计阻断跳板: 0 次</span>
+                <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--primary);font-weight:700;font-size:14px;">
+                  <input type="checkbox" id="lm-enabled" /> 启用跳板横向移动拦截
+                </label>
+              </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:13px;margin-bottom:14px;">
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-unauth-asset" /> 拓扑感知拦截：自动比对资产库与人员/智能体授权清单，拦截借道访问未授权资产 IP/域名
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-jump-cmd" /> 远程跳转与隧道阻断：拦截二次 ssh / scp / sftp / WinRM / PsExec 及 -L/-R/-D/-J 代理隧道
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-priv-ip" /> 零信任内网收敛：拦截通过当前主机向其他未纳管内网 IP 发起跨节点连接（放行 127.0.0.1 与本机自检）
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-scan-sock" /> 扫描与套接字阻断：拦截 nmap / masscan / nc / socat / /dev/tcp 原始套接字与内联脚本嗅探
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-db-link" /> 数据库跨库穿透阻断：拦截 PostgreSQL dblink、SQL Server OPENROWSET 与 Oracle DBLINK 跳板
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="lm-upload-script" /> 上传脚本深度检测：扫描受控文件上传（bastion_upload_file）脚本内容中的横向跳板载荷
+              </label>
+            </div>
+
+            <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin-bottom:12px;">
+              <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:var(--text-muted);">在线跳板横向移动识别演练（选择一台已授权跳板机，测试智能体借道命令是否被精准识别）</div>
+              <div style="display:grid;grid-template-columns:210px 160px 1fr auto;gap:8px;align-items:end;">
+                <div>
+                  <label for="lm-sim-asset">模拟源跳板主机</label>
+                  <select id="lm-sim-asset"></select>
+                </div>
+                <div>
+                  <label for="lm-sim-user">模拟操作员工（可选）</label>
+                  <input type="text" id="lm-sim-user" placeholder="如 wangwei" />
+                </div>
+                <div>
+                  <label for="lm-sim-cmd">待测跨机/跳板指令</label>
+                  <input type="text" id="lm-sim-cmd" value="ssh -D 1080 root@198.51.100.99" class="mono" />
+                </div>
+                <button type="button" class="btn btn-secondary" onclick="runLateralGuardSim()">测试跳板识别</button>
+              </div>
+              <div id="lm-sim-result" class="hidden" style="margin-top:10px;font-size:13px;"></div>
+            </div>
+
+            <div style="display:flex;justify-content:flex-end;">
+              <button id="btn-save-lm" class="btn btn-primary" onclick="saveLateralGuardSettings()">保存横向移动拦截开关与子策略</button>
+            </div>
+          </div>
+
           <div class="panel-box">
             <div class="panel-title">
               <span>多协议危险操作特征规则库</span>
@@ -1062,6 +1125,9 @@
                 </label>
                 <label style="display:flex;align-items:center;gap:8px;color:var(--text-main);cursor:pointer;">
                   <input type="checkbox" id="af-auto-breaker" /> 失控智能体连续违规自动熔断（时间窗内高危阻断超阈值自动冻结 Token）
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;color:var(--primary);font-weight:600;cursor:pointer;">
+                  <input type="checkbox" id="sys-lm-enabled" /> 启用智能体跳板机横向移动识别与阻断（防止借道已授权主机访问未授权机器）
                 </label>
               </div>
 

@@ -49,6 +49,7 @@ from app.iam import (
     verify_ad_employee_credentials,
 )
 from app.jit_service import find_active_jit_grant, record_config_snapshot
+from app.lateral_guard import inspect_lateral_movement
 from app.mfa import check_or_issue_mfa_challenge, verify_mfa_challenge_code
 from app.policy import (
     RISK_LEVEL_ORDER,
@@ -864,10 +865,32 @@ async def execute_mcp_tool(
         fetched_pre = get_asset_with_decrypted_creds(aid)
         if fetched_pre:
             est_level, _ = classify_command(fetched_pre[0]["protocol"], cmd_preview)
+            if est_level != "BLOCKED" and inspect_lateral_movement(
+                action_type="command",
+                protocol=fetched_pre[0]["protocol"],
+                content=cmd_preview,
+                current_asset=fetched_pre[0],
+                agent=agent,
+                dir_user=dir_user,
+                record_hit=False,
+            ):
+                est_level = "BLOCKED"
     elif tool_name == "bastion_exec_sql":
         sql_preview = (arguments.get("sql") or "").strip()
         call_summary = f"SQL: {sql_preview[:140]}"
         est_level, _ = classify_sql_query(sql_preview)
+        aid = int(arguments.get("asset_id") or 0)
+        fetched_pre = get_asset_with_decrypted_creds(aid)
+        if fetched_pre and est_level != "BLOCKED" and inspect_lateral_movement(
+            action_type="sql",
+            protocol="sql",
+            content=sql_preview,
+            current_asset=fetched_pre[0],
+            agent=agent,
+            dir_user=dir_user,
+            record_hit=False,
+        ):
+            est_level = "BLOCKED"
     elif tool_name == "bastion_call_api":
         m_pre = (arguments.get("method") or "GET").upper().strip()
         p_pre = (arguments.get("endpoint_path") or "").strip()
@@ -1170,6 +1193,74 @@ async def execute_mcp_tool(
         in_win, win_err = is_within_change_window()
         return None if in_win else win_err
 
+    async def _enforce_lateral_guard(
+        target_asset: Dict[str, Any],
+        act_type: str,
+        raw_text: str,
+        act_summary: str,
+        ev_cat: str = "command",
+    ) -> Optional[Dict[str, Any]]:
+        lm_hit = inspect_lateral_movement(
+            action_type=act_type,
+            protocol=target_asset["protocol"],
+            content=raw_text,
+            current_asset=target_asset,
+            agent=agent,
+            dir_user=dir_user,
+            record_hit=True,
+        )
+        if not lm_hit:
+            return None
+        lm_reason = lm_hit["reason"]
+        if lm_hit["rule_code"] == "LM-HONEYPOT-PIVOT" and ai_def_cfg.get("auto_freeze_on_honeypot", True):
+            freeze_compromised_agent(agent["id"], lm_reason)
+        else:
+            record_agent_security_violation(agent["id"], agent["name"], lm_reason)
+
+        await asyncio.to_thread(
+            send_feishu_danger_alert,
+            agent_name=actor_label,
+            asset_name=target_asset["name"],
+            protocol=target_asset["protocol"],
+            action_text=act_summary[:300],
+            block_reason=lm_reason,
+        )
+        append_session_event(
+            session_id=session_id,
+            direction="bastion_guardrail",
+            event_type="lateral_movement_block",
+            method_or_tool=tool_name,
+            risk_level="BLOCKED",
+            summary=lm_reason,
+            payload_obj={
+                "source_asset": target_asset["name"],
+                "rule_code": lm_hit["rule_code"],
+                "vector": lm_hit["vector"],
+                "target": lm_hit["target"],
+            },
+            is_blocked=True,
+        )
+        record_audit_log(
+            session_id=session_id,
+            conversation_id=conv_id,
+            event_category=ev_cat,
+            agent_id=agent["id"],
+            agent_name=actor_label,
+            asset_id=target_asset["id"],
+            asset_name=target_asset["name"],
+            protocol=target_asset["protocol"],
+            tool_name=tool_name,
+            action_summary=f"[横向移动拦截:{lm_hit['rule_code']}] {act_summary[:260]}",
+            request_payload=req_json_str,
+            risk_level="BLOCKED",
+            decision="blocked",
+            status_code=403,
+            output_excerpt=lm_reason,
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
+        return _mcp_text_result(lm_reason, is_error=True)
+
     # 5. Execute CLI Command (SSH / WinRM / Telnet)
     if tool_name == "bastion_exec_command":
         asset_id = int(arguments.get("asset_id") or 0)
@@ -1218,6 +1309,10 @@ async def execute_mcp_tool(
                 f"协议不匹配：资产 [{asset['name']}] 协议为 {asset['protocol']}，请使用匹配的专用工具",
                 is_error=True,
             )
+
+        lm_blocked = await _enforce_lateral_guard(asset, "command", command, command, "command")
+        if lm_blocked:
+            return lm_blocked
 
         classified_lvl, cls_reason = classify_command(asset["protocol"], command, record_hit=True)
         decision = evaluate_policy(
@@ -1635,6 +1730,10 @@ async def execute_mcp_tool(
                 is_error=True,
             )
 
+        lm_sql_blocked = await _enforce_lateral_guard(asset, "sql", sql, sql, "command")
+        if lm_sql_blocked:
+            return lm_sql_blocked
+
         classified_lvl, cls_reason = classify_sql_query(sql, record_hit=True)
         decision = evaluate_policy(
             agent_max_level=effective_max_risk,
@@ -1848,6 +1947,29 @@ async def execute_mcp_tool(
                 pre_sha256 = hashlib.sha256(pre_bytes).hexdigest()
             except Exception as exc:
                 return _mcp_text_result(f"文件内容编码解析失败: {exc}", is_error=True)
+
+            decoded_text_probe = pre_bytes.decode("utf-8", errors="ignore")
+            lm_up_blocked = await _enforce_lateral_guard(
+                asset, "file_upload", decoded_text_probe, f"{action_desc} (脚本内容检测)", "file_transfer"
+            )
+            if lm_up_blocked:
+                record_file_transfer_ledger(
+                    session_id=session_id,
+                    conversation_id=conv_id,
+                    agent_id=agent["id"],
+                    agent_name=actor_label,
+                    matched_username=dir_user["username"] if dir_user else "",
+                    asset_id=asset["id"],
+                    asset_name=asset["name"],
+                    protocol=asset["protocol"],
+                    direction=direction,
+                    remote_path=remote_path,
+                    file_size=len(pre_bytes),
+                    sha256_hash=pre_sha256,
+                    status="blocked",
+                    client_ip=client_ip,
+                )
+                return lm_up_blocked
 
         classified_lvl, cls_reason = classify_file_transfer(direction, remote_path, len(pre_bytes))
         decision = evaluate_policy(

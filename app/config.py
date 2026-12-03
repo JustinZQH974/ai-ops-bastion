@@ -5,11 +5,23 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、AD/飞书组织架构同步授权、双向提示词注入防火墙、LLM 全上下文代理、JIT 限时提权、蜜罐诱捕与等保 2.0 哈希链四眼复核于一体的企业级安全管控平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、AD/飞书组织架构同步授权、智能体跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理、JIT 限时提权、蜜罐诱捕与等保 2.0 哈希链四眼复核于一体的企业级安全管控平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.2.0",
+        "date": "2026-12-03",
+        "type": "AI Security Feature",
+        "title": "智能体跳板机横向移动识别与阻断引擎（支持管理员一键开关与子策略配置）",
+        "highlights": [
+            "新增拓扑感知型横向移动检测引擎（app/lateral_guard.py），自动比对堡垒机资产清单与当前智能体/员工授权范围，精准识别借道已授权跳板机访问未授权资产的行为。",
+            "四层横向渗透立体拦截：SSH/SCP/WinRM/PsExec 及端口转发隧道（-L/-R/-D/-J）、nmap/nc/socat 与 /dev/tcp 原始套接字嗅探、数据库 dblink/OPENROWSET 跨库穿透、受控上传脚本横向载荷扫描。",
+            "内置本地回环（127.0.0.1/localhost）与当前主机自身地址智能白名单豁免，杜绝本机服务巡检误报。",
+            "支持管理员随时一键开启/关闭横向移动拦截及 6 项子检测开关，并在管控台提供在线跳板横向移动演练沙箱。",
+        ],
+    },
     {
         "version": "v1.1.0",
         "date": "2026-12-03",

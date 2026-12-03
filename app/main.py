@@ -54,6 +54,7 @@ from app.iam import (
     get_descendant_dept_keys,
     get_provider_settings,
     hash_user_password,
+    resolve_directory_user,
     serialize_directory_user,
     serialize_user,
     sync_ad_directory_users,
@@ -76,6 +77,12 @@ from app.jit_service import (
     list_jit_grants,
     record_config_snapshot,
     revoke_jit_grant,
+)
+from app.lateral_guard import (
+    ensure_default_lateral_guard,
+    get_lateral_guard_settings,
+    inspect_lateral_movement,
+    save_lateral_guard_settings,
 )
 from app.mcp_gateway import mcp_router
 from app.mfa import (
@@ -112,6 +119,7 @@ async def lifespan(app: FastAPI):
     ensure_default_mfa_provider()
     ensure_default_danger_guard()
     ensure_default_ai_defense_settings()
+    ensure_default_lateral_guard()
     yield
 
 
@@ -379,6 +387,18 @@ class JitGrantCreateRequest(BaseModel):
     reason: str = Field(..., min_length=2, max_length=300)
 
 
+class LateralGuardSettingsRequest(BaseModel):
+    enabled: bool = True
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class LateralSimulateRequest(BaseModel):
+    source_asset_id: int
+    agent_id: Optional[int] = None
+    operator_user: str = ""
+    command: str = ""
+
+
 # -------------------- Public Health & Console Local Auth Endpoints --------------------
 
 GRANTABLE_MCP_TOOLS = [
@@ -397,6 +417,7 @@ GRANTABLE_MCP_TOOLS = [
 def health_check():
     pol = get_security_policy()
     ai_def = get_ai_defense_settings(decrypt_secret=False)["config"]
+    lg = get_lateral_guard_settings()
     return {
         "status": "healthy",
         "name": APP_NAME,
@@ -407,9 +428,11 @@ def health_check():
         "directory_sources": ["ad", "feishu", "manual"],
         "mlps_20_audit_chain": True,
         "four_eyes_approval": pol["four_eyes_enabled"],
+        "lateral_movement_guard": lg["enabled"],
         "ai_native_defense": {
             "prompt_firewall": bool(ai_def.get("prompt_firewall_enabled", True)),
             "indirect_output_sanitizer": bool(ai_def.get("sanitize_indirect_output", True)),
+            "lateral_movement_guard": lg["enabled"],
             "panic_kill_switch": bool(ai_def.get("panic_kill_switch", False)),
             "llm_context_proxy": "/llm/v1/chat/completions",
         },
@@ -1381,6 +1404,7 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
     ad = get_provider_settings("ad", decrypt_secret=False)
     fs = get_provider_settings("feishu", decrypt_secret=False)
     ai_def = get_ai_defense_settings(decrypt_secret=False)["config"]
+    lg = get_lateral_guard_settings()
     active_jits = len(list_jit_grants(active_only=True))
 
     conn = get_conn()
@@ -1500,9 +1524,11 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "active_jit_grants": active_jits,
                 "honeypot_assets": conn.execute("SELECT COUNT(*) AS c FROM assets WHERE is_honeypot = 1").fetchone()["c"],
                 "config_snapshots": conn.execute("SELECT COUNT(*) AS c FROM config_snapshots").fetchone()["c"],
+                "lateral_intercepted": int(lg["config"].get("total_intercepted") or 0),
             },
             "posture": {
                 "danger_guard_enabled": dg["enabled"],
+                "lateral_guard_enabled": lg["enabled"],
                 "block_all_l3": bool(dg["config"].get("block_all_l3")),
                 "mcp_mfa_enabled": mfa["enabled"],
                 "ad_dir_enabled": ad["enabled"],
@@ -2854,6 +2880,73 @@ def api_list_config_snapshots(
     _user: Dict[str, Any] = Depends(require_perm("audits:view")),
 ):
     return list_config_snapshots(limit=limit)
+
+
+@app.get("/api/lateral-guard/settings")
+def api_get_lateral_guard_settings(_user: Dict[str, Any] = Depends(require_viewer)):
+    return get_lateral_guard_settings()
+
+
+@app.put("/api/lateral-guard/settings")
+def api_update_lateral_guard_settings(
+    req: LateralGuardSettingsRequest,
+    user: Dict[str, Any] = Depends(require_perm("guardrails:write", "iam:manage")),
+):
+    updated = save_lateral_guard_settings(req.enabled, req.config)
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=None,
+        agent_name=f"管理员:{user.get('sub', 'admin')}",
+        tool_name="lateral_guard_update",
+        action_summary=f"更新智能体跳板横向移动拦截开关：{'已开启' if updated['enabled'] else '已关闭'}",
+        risk_level="L2",
+        decision="allowed",
+        status_code=200,
+    )
+    return updated
+
+
+@app.post("/api/lateral-guard/simulate")
+def api_simulate_lateral_guard(
+    req: LateralSimulateRequest,
+    _user: Dict[str, Any] = Depends(require_viewer),
+):
+    fetched = get_asset_with_decrypted_creds(req.source_asset_id)
+    if not fetched:
+        raise HTTPException(status_code=404, detail="所选源跳板资产不存在")
+    src_asset, _ = fetched
+
+    sim_agent = {"id": 0, "name": "演练模拟智能体", "allowed_zones": ["*"], "allowed_asset_ids": ["*"]}
+    if req.agent_id:
+        conn = get_conn()
+        try:
+            arow = conn.execute("SELECT * FROM agents WHERE id = ?", (req.agent_id,)).fetchone()
+            if arow:
+                sim_agent = serialize_agent(arow)
+        finally:
+            conn.close()
+
+    dir_user = resolve_directory_user(req.operator_user.strip()) if req.operator_user.strip() else None
+    act_type = "sql" if src_asset["protocol"] == "sql" else "command"
+
+    hit = inspect_lateral_movement(
+        action_type=act_type,
+        protocol=src_asset["protocol"],
+        content=req.command,
+        current_asset=src_asset,
+        agent=sim_agent,
+        dir_user=dir_user,
+        record_hit=False,
+    )
+    if hit:
+        return {"blocked": True, **hit}
+    return {
+        "blocked": False,
+        "rule_code": "PASS",
+        "vector": "未检测到跳板横向移动行为",
+        "target": "-",
+        "reason": f"通过校验：在源资产 [{src_asset['name']} ({src_asset['host']})] 上未发现跨节点横向跳转或越权探测载荷（或当前已关闭横向移动拦截开关）。",
+    }
 
 
 @app.get("/api/system/about")

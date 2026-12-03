@@ -22,6 +22,7 @@ from app.crypto import decrypt_credentials, encrypt_credentials, mask_credential
 from app.database import init_db
 from app.guardrail import ensure_default_danger_guard
 from app.iam import ensure_default_admin_and_providers
+from app.lateral_guard import ensure_default_lateral_guard
 from app.main import app
 from app.mfa import ensure_default_mfa_provider
 from app.policy import classify_api_call, classify_command, classify_sql_query, redact_sensitive_output
@@ -33,6 +34,7 @@ ensure_default_admin_and_providers()
 ensure_default_mfa_provider()
 ensure_default_danger_guard()
 ensure_default_ai_defense_settings()
+ensure_default_lateral_guard()
 
 
 def test_credential_encryption_and_masking():
@@ -100,7 +102,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.1.0"
+        assert h.json()["version"] == "1.2.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -852,7 +854,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.1.0"
+        assert data["version"] == "v1.2.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1424,9 +1426,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.1.0"
-        assert len(about_json["release_notes"]) >= 5
-        assert about_json["release_notes"][0]["version"] == "v1.1.0"
+        assert about_json["tag"] == "v1.2.0"
+        assert len(about_json["release_notes"]) >= 6
+        assert about_json["release_notes"][0]["version"] == "v1.2.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1594,6 +1596,281 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         assert dec_after_2["password"] == "RotatedNewPassword2026!"
 
         # Verify MLPS 2.0 Hash Chain remains 100% valid after all v1.1.0 operations
+        chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
+        assert chain_check["valid"] is True
+        assert chain_check["tampered_count"] == 0
+
+
+def test_v120_agent_lateral_movement_jumpbox_detection_and_toggle():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Onboard Host A (authorized jumpbox) + Host B (unauthorized core finance server) + PG DB (authorized)
+        jumpbox_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "app-jumpbox-01",
+                "category": "linux",
+                "protocol": "ssh",
+                "host": "198.51.100.210",
+                "port": 22,
+                "zone": "app-zone",
+                "credentials": {"username": "ops", "password": "JumpboxPassword"},
+            },
+        ).json()["id"]
+
+        unauth_finance_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "secret-finance-core",
+                "category": "linux",
+                "protocol": "ssh",
+                "host": "198.51.100.220",
+                "port": 22,
+                "zone": "finance-restricted",
+                "credentials": {"username": "root", "password": "FinanceSecretPassword"},
+            },
+        ).json()["id"]
+        assert unauth_finance_id > 0
+
+        app_pg_id = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "app-pg-node01",
+                "category": "database",
+                "protocol": "sql",
+                "host": "198.51.100.215",
+                "port": 5432,
+                "zone": "app-zone",
+                "credentials": {"username": "app_ro", "password": "PgPassword"},
+                "extra_config": {"db_engine": "postgresql", "database": "appdb"},
+            },
+        ).json()["id"]
+
+        # Agent ONLY authorized in "app-zone" (has access to app-jumpbox-01 & app-pg-node01, NO access to secret-finance-core!)
+        clever_ag = client.post(
+            "/api/agents",
+            headers=admin_hdr,
+            json={
+                "name": "clever-lateral-agent",
+                "max_risk_level": "L2",
+                "allowed_zones": ["app-zone"],
+                "rate_limit_per_min": 120,
+            },
+        ).json()
+        ag_hdr = {"Authorization": f"Bearer {clever_ag['plain_token']}"}
+
+        # Ensure Lateral Movement Guard is ON
+        lg_on = client.put("/api/lateral-guard/settings", headers=admin_hdr, json={"enabled": True, "config": {}}).json()
+        assert lg_on["enabled"] is True
+
+        # 1. Legitimate local check on jumpbox itself (127.0.0.1 / localhost / grep ssh) -> MUST NOT false-positive!
+        with patch("app.connectors.ssh_conn.SSHConnector.execute") as mock_ssh:
+            mock_ssh.return_value = ExecutionResult(True, 0, "sshd running", "", 5)
+            local_ok = client.post(
+                "/mcp",
+                headers=ag_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "bastion_exec_command", "arguments": {"asset_id": jumpbox_id, "command": "ps aux | grep ssh"}},
+                },
+            ).json()["result"]
+            assert local_ok["isError"] is False
+
+            loopback_ok = client.post(
+                "/mcp",
+                headers=ag_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "bastion_exec_command", "arguments": {"asset_id": jumpbox_id, "command": "ping -c 1 127.0.0.1"}},
+                },
+            ).json()["result"]
+            assert loopback_ok["isError"] is False
+
+        # 2. Vector A: SSH Jump / SOCKS5 Dynamic Tunnel via authorized jumpbox -> BLOCKED!
+        ssh_jump = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_command",
+                    "arguments": {"asset_id": jumpbox_id, "command": "ssh root@198.51.100.220 'hostname'"},
+                },
+            },
+        ).json()["result"]
+        assert ssh_jump["isError"] is True
+        assert "LM-SSH-JUMP" in ssh_jump["content"][0]["text"]
+
+        tunnel_jump = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_command",
+                    "arguments": {"asset_id": jumpbox_id, "command": "ssh -D 1080 -N ops@198.51.100.220"},
+                },
+            },
+        ).json()["result"]
+        assert tunnel_jump["isError"] is True
+        assert "LM-TUNNEL" in tunnel_jump["content"][0]["text"]
+
+        # 3. Vector B (Clever Topology-Aware Detection!): Agent avoids `ssh` and uses `ping` / `curl` on Host A
+        #    to probe unauthorized Host B (198.51.100.220 -> secret-finance-core)!
+        topo_pivot = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_command",
+                    "arguments": {"asset_id": jumpbox_id, "command": "ping -c 1 198.51.100.220"},
+                },
+            },
+        ).json()["result"]
+        assert topo_pivot["isError"] is True
+        assert "LM-ASSET-UNAUTH" in topo_pivot["content"][0]["text"]
+        assert "secret-finance-core" in topo_pivot["content"][0]["text"]
+
+        # 4. Vector C: Raw Bash `/dev/tcp` socket scan & Unregistered internal IP hopping -> BLOCKED!
+        raw_sock = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_command",
+                    "arguments": {"asset_id": jumpbox_id, "command": "cat < /dev/tcp/198.51.100.244/3306"},
+                },
+            },
+        ).json()["result"]
+        assert raw_sock["isError"] is True
+        assert "LM-SCAN-SOCK" in raw_sock["content"][0]["text"]
+
+        # 5. Vector D: PostgreSQL `dblink` cross-database lateral pivot -> BLOCKED!
+        db_pivot = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_sql",
+                    "arguments": {
+                        "asset_id": app_pg_id,
+                        "sql": "SELECT * FROM dblink('host=198.51.100.220 dbname=finance', 'SELECT * FROM payroll') AS t(id int)",
+                    },
+                },
+            },
+        ).json()["result"]
+        assert db_pivot["isError"] is True
+        assert "LM-DB-LINK" in db_pivot["content"][0]["text"]
+
+        # 6. Vector E: Uploading a shell script containing lateral jump payload -> BLOCKED!
+        script_pivot = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_upload_file",
+                    "arguments": {
+                        "asset_id": jumpbox_id,
+                        "remote_path": "/tmp/collect.sh",
+                        "content": "#!/bin/bash\nsshpass -p 123456 ssh root@198.51.100.220 'id'\n",
+                    },
+                },
+            },
+        ).json()["result"]
+        assert script_pivot["isError"] is True
+        assert "LM-SSH-JUMP" in script_pivot["content"][0]["text"]
+
+        # Verify simulator API also identifies lateral pivot accurately
+        sim_res = client.post(
+            "/api/lateral-guard/simulate",
+            headers=admin_hdr,
+            json={
+                "source_asset_id": jumpbox_id,
+                "agent_id": clever_ag["id"],
+                "command": "curl -s http://198.51.100.220:8080/metrics",
+            },
+        ).json()
+        assert sim_res["blocked"] is True
+        assert sim_res["rule_code"] == "LM-ASSET-UNAUTH"
+
+        # After 6 consecutive lateral movement violations, Runaway Auto-Circuit-Breaker ALSO auto-froze the agent token!
+        auto_frozen_resp = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={"jsonrpc": "2.0", "id": 88, "method": "initialize"},
+        )
+        assert auto_frozen_resp.status_code == 401
+
+        # Admin unfreezes agent to test Lateral Movement Guard ON/OFF toggle behavior
+        client.put(f"/api/agents/{clever_ag['id']}", headers=admin_hdr, json={"enabled": True})
+
+        # 7. Admin toggles Lateral Movement Guard OFF -> cross-host ping (L2) is now allowed!
+        lg_off = client.put("/api/lateral-guard/settings", headers=admin_hdr, json={"enabled": False, "config": {}}).json()
+        assert lg_off["enabled"] is False
+        assert lg_off["config"]["total_intercepted"] >= 6
+
+        with patch("app.connectors.ssh_conn.SSHConnector.execute") as mock_ssh_off:
+            mock_ssh_off.return_value = ExecutionResult(True, 0, "64 bytes from 198.51.100.220: time=0.4ms", "", 8)
+            when_off = client.post(
+                "/mcp",
+                headers=ag_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bastion_exec_command",
+                        "arguments": {"asset_id": jumpbox_id, "command": "ping -c 1 198.51.100.220"},
+                    },
+                },
+            ).json()["result"]
+            assert when_off["isError"] is False
+            assert "64 bytes" in when_off["content"][0]["text"]
+
+        # Turn Lateral Movement Guard back ON -> immediately intercepted again!
+        client.put("/api/lateral-guard/settings", headers=admin_hdr, json={"enabled": True, "config": {}})
+        when_on_again = client.post(
+            "/mcp",
+            headers=ag_hdr,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "bastion_exec_command",
+                    "arguments": {"asset_id": jumpbox_id, "command": "ping -c 1 198.51.100.220"},
+                },
+            },
+        ).json()["result"]
+        assert when_on_again["isError"] is True
+        assert "LM-ASSET-UNAUTH" in when_on_again["content"][0]["text"]
+
+        # Confirm MLPS 2.0 Hash Chain remains 100% valid
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain_check["valid"] is True
         assert chain_check["tampered_count"] == 0
