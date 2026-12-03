@@ -53,17 +53,17 @@
           <div class="form-group">
             <label for="portal-login-mode">员工身份认证方式</label>
             <select id="portal-login-mode" onchange="onPortalLoginModeChange()">
-              <option value="auto">AD 域账号口令 / 个人门户密码</option>
+              <option value="ad">AD 域账号与域密码认证</option>
               <option value="feishu_otp">飞书机器人推送 6 位动态验证码</option>
             </select>
           </div>
           <div class="form-group">
-            <label for="portal-login-user">员工账号 / 企业邮箱</label>
+            <label for="portal-login-user">AD 域账号 / 企业邮箱</label>
             <input type="text" id="portal-login-user" placeholder="如 wangwei 或 wangwei@company.com" required autocomplete="username" />
           </div>
           <div id="portal-pass-group" class="form-group">
-            <label for="portal-login-pass">登录密码（AD 域口令或门户密码）</label>
-            <input type="password" id="portal-login-pass" placeholder="请输入 AD 域密码或员工门户密码" autocomplete="current-password" />
+            <label for="portal-login-pass">AD 域密码（与企业域控实时校验）</label>
+            <input type="password" id="portal-login-pass" placeholder="请输入您的企业 AD 域密码" autocomplete="current-password" />
           </div>
           <div id="portal-otp-group" class="form-group hidden">
             <label for="portal-login-otp">飞书 6 位动态登录码</label>
@@ -127,7 +127,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v1.3.1</span>
+            <span id="sidebar-version" class="version-pill">v1.3.2</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -1541,7 +1541,7 @@
             <div class="panel-box">
               <div class="panel-title">
                 <span>关于 AI Ops Bastion（AI 时代的运维堡垒机）</span>
-                <span id="about-version-tag" class="pill pill-proto mono">v1.3.1</span>
+                <span id="about-version-tag" class="pill pill-proto mono">v1.3.2</span>
               </div>
               <p id="about-desc" style="font-size:13.5px;color:var(--text-main);margin-bottom:14px;line-height:1.65;"></p>
               <div class="stats-grid" id="about-meta-cards" style="margin-bottom:0;"></div>
@@ -1570,7 +1570,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人自助工作台</span>
-            <span id="portal-version-pill" class="version-pill">v1.3.1</span>
+            <span id="portal-version-pill" class="version-pill">v1.3.2</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">查询个人获批设备资产 / MCP 工具 / 运维 Skill · 自助签发专属对接 Token</div>
         </div>
@@ -1592,7 +1592,6 @@
           </button>
         </div>
         <button type="button" class="btn btn-secondary btn-sm" onclick="loadPortalDashboard()">刷新权限</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="openPortalPasswordModal()">门户密码设置</button>
         <button type="button" class="btn btn-danger btn-sm" onclick="logoutPortal(true)">安全退出</button>
       </div>
     </header>

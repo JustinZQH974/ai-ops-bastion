@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、员工自助门户与个人 Token 签发、AD/飞书万级组织架构分页同步、跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、员工自助门户（AD 域实时认证）与个人 Token 签发、AD/飞书万级组织架构分页同步、跳板横向移动拦截、双向提示词防火墙、LLM 全上下文代理与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.3.2",
+        "date": "2026-12-03",
+        "type": "Security & Auth Alignment",
+        "title": "移除本地个人门户密码修改功能，员工自助工作台密码统一由企业 AD 域实时校验",
+        "highlights": [
+            "彻底移除员工个人自助门户的本地密码设置与修改接口及按钮，杜绝员工密码双轨维护。",
+            "员工登录个人自助工作台时，账号口令统一实时对接企业 Active Directory 域控（支持域账号、UPN 与企业邮箱）进行核验，并保留飞书机器人 6 位动态验证码登录方式。",
+        ],
+    },
     {
         "version": "v1.3.1",
         "date": "2026-12-03",

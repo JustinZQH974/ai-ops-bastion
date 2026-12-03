@@ -126,8 +126,7 @@ def serialize_user(row: Any) -> Dict[str, Any]:
 
 def serialize_directory_user(row: Any) -> Dict[str, Any]:
     d = dict(row)
-    pw_hash = d.pop("portal_password_hash", "")
-    d["has_portal_password"] = bool(pw_hash)
+    d.pop("portal_password_hash", None)
     for jf, fallback in (
         ("allowed_mcp_tools", ["*"]),
         ("allowed_zones", []),
@@ -881,19 +880,28 @@ def verify_ad_employee_credentials(username: str, password: str) -> Tuple[Option
             bind_pw = sec.get("bind_password") or ""
             svc = Connection(server, user=bind_dn, password=bind_pw, authentication=SIMPLE, auto_bind=True, auto_referrals=False, receive_timeout=10)
             filter_tpl = cfg.get("user_filter") or "(|(sAMAccountName={username})(userPrincipalName={username}))"
-            svc.search(search_base=base_dn, search_filter=filter_tpl.replace("{username}", safe_user), attributes=["distinguishedName"])
+            base_flt = filter_tpl.replace("{username}", safe_user)
+            if "@" in raw_user:
+                raw_safe = escape_filter_chars(raw_user)
+                search_flt = f"(|{base_flt}(userPrincipalName={raw_safe})(mail={raw_safe}))"
+            else:
+                search_flt = base_flt
+            svc.search(search_base=base_dn, search_filter=search_flt, attributes=["distinguishedName", "sAMAccountName"])
             if not svc.entries:
                 svc.unbind()
-                return None, f"AD 目录中未找到员工 [{short_user}]"
+                return None, f"AD 目录中未找到员工 [{raw_user}]"
             user_dn = str(svc.entries[0].entry_dn)
+            found_sam = str(getattr(svc.entries[0], "sAMAccountName", "") or "").strip()
             svc.unbind()
 
             uc = Connection(server, user=user_dn, password=password, authentication=SIMPLE, auto_bind=True, auto_referrals=False, receive_timeout=10)
             uc.unbind()
+            if found_sam:
+                short_user = found_sam
 
-        matched = resolve_directory_user(short_user)
+        matched = resolve_directory_user(short_user) or resolve_directory_user(raw_user)
         if not matched:
-            return None, f"AD 凭据正确，但员工 [{short_user}] 尚未在堡垒机分配资产与 MCP 授权"
+            return None, f"AD 凭据正确，但员工 [{short_user}] 尚未同步至堡垒机人员目录"
         return matched, ""
     except Exception as exc:
         return None, f"AD 员工身份核验失败: {exc}"

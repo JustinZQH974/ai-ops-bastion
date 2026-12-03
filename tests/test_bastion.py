@@ -102,7 +102,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.3.1"
+        assert h.json()["version"] == "1.3.2"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -854,7 +854,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.3.1"
+        assert data["version"] == "v1.3.2"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1426,9 +1426,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.3.1"
-        assert len(about_json["release_notes"]) >= 8
-        assert about_json["release_notes"][0]["version"] == "v1.3.1"
+        assert about_json["tag"] == "v1.3.2"
+        assert len(about_json["release_notes"]) >= 9
+        assert about_json["release_notes"][0]["version"] == "v1.3.2"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1927,7 +1927,7 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
             },
         ).json()["id"]
 
-        # Admin creates ordinary employee in Directory with initial portal password, L2 max risk, specific tools & asset
+        # Admin creates ordinary AD employee in Directory with L2 max risk, specific tools & asset (no local portal password)
         emp_rec = client.post(
             "/api/directory/users",
             headers=admin_hdr,
@@ -1947,25 +1947,31 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
                 ],
                 "allowed_asset_ids": [emp_ssh_id],
                 "allowed_skill_categories": ["linux", "network"],
-                "portal_password": "EmpPortalInitPass123!",
             },
         ).json()
-        assert emp_rec["has_portal_password"] is True
+        assert "has_portal_password" not in emp_rec
+        assert "openPortalPasswordModal" not in html_doc
 
-        # 3. Ordinary employee logs into Portal via password mode
-        bad_login = client.post(
-            "/api/portal/auth/login",
-            json={"login_mode": "auto", "username": "emp_portal_zhang", "password": "WrongPassword999"},
-        )
-        assert bad_login.status_code == 401
+        # 3. Ordinary employee logs into Portal via real-time AD domain password verification
+        def _mock_ad_verify(uname: str, pw: str):
+            if uname == "emp_portal_zhang" and pw == "RealAdDomainPass2026!":
+                return emp_rec, ""
+            return None, "AD 域账号或口令验证失败"
 
-        portal_login = client.post(
-            "/api/portal/auth/login",
-            json={"login_mode": "auto", "username": "emp_portal_zhang", "password": "EmpPortalInitPass123!"},
-        )
-        assert portal_login.status_code == 200
-        portal_jwt = portal_login.json()["access_token"]
-        portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
+        with patch("app.portal.verify_ad_employee_credentials", side_effect=_mock_ad_verify):
+            bad_login = client.post(
+                "/api/portal/auth/login",
+                json={"login_mode": "ad", "username": "emp_portal_zhang", "password": "WrongPassword999"},
+            )
+            assert bad_login.status_code == 401
+
+            portal_login = client.post(
+                "/api/portal/auth/login",
+                json={"login_mode": "ad", "username": "emp_portal_zhang", "password": "RealAdDomainPass2026!"},
+            )
+            assert portal_login.status_code == 200
+            portal_jwt = portal_login.json()["access_token"]
+            portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
 
         # Also test Feishu Bot 6-digit OTP login flow for ordinary employees
         client.put(
@@ -2122,12 +2128,13 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
         my_logs = client.get("/api/portal/my-logs", headers=portal_hdr).json()
         assert len(my_logs) >= 3
 
+        # Verify portal password change endpoint is completely removed (404) since passwords come strictly from AD
         pw_chg = client.post(
             "/api/portal/change-password",
             headers=portal_hdr,
-            json={"old_password": "EmpPortalInitPass123!", "new_password": "EmpUpdatedPass456!"},
+            json={"old_password": "x", "new_password": "y"},
         )
-        assert pw_chg.status_code == 200
+        assert pw_chg.status_code == 404
 
         del_res = client.delete(f"/api/portal/tokens/{tok_data['id']}", headers=portal_hdr)
         assert del_res.status_code == 200

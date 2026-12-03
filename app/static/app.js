@@ -2406,7 +2406,7 @@ window.loadDirectoryUsersOnly = async function (overrideSource = null) {
                 <span class="pill pill-proto" style="font-size:10px;padding:1px 5px;">${escapeHtml(String(u.identity_source).toUpperCase())}</span>
               </div>
               <div class="mono" style="font-size:11.5px;color:var(--text-muted);">
-                ${escapeHtml(u.username)}${u.has_portal_password ? ' · <span style="color:var(--emerald);" title="已设置个人自助门户密码">门户密</span>' : ""}
+                ${escapeHtml(u.username)}
               </div>
             </td>
             <td title="${escapeHtml(fullPath)}">
@@ -2574,11 +2574,6 @@ window.openDirectoryUserModal = async function (personId = null) {
       </div>
     </div>
 
-    <div class="form-group">
-      <label>员工个人自助门户登录密码（可选 ${p?.has_portal_password ? "· 已设置密码，留空保持不变" : "· 未设置时员工仍可通过 AD 域口令或飞书动态码登录"}）</label>
-      <input type="password" id="du-portal-pass" placeholder="${p?.has_portal_password ? "留空则保留原门户密码，输入新密码可重置" : "可选设置初始个人门户密码（至少 6 位）"}" autocomplete="new-password" />
-    </div>
-
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" onclick="submitDirectoryUser(${isEdit ? p.id : "null"})">保存人员与资产授权匹配</button>
@@ -2599,7 +2594,6 @@ window.submitDirectoryUser = async function (personId = null) {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const portalPass = document.getElementById("du-portal-pass")?.value || "";
   const payload = {
     username: document.getElementById("du-username").value.trim(),
     display_name: document.getElementById("du-disp").value.trim(),
@@ -2614,9 +2608,6 @@ window.submitDirectoryUser = async function (personId = null) {
     allowed_zones: zones,
     enabled: document.getElementById("du-enabled").value === "true",
   };
-  if (portalPass.trim()) {
-    payload.portal_password = portalPass.trim();
-  }
 
   try {
     if (personId) {
@@ -4513,54 +4504,6 @@ window.viewPortalSkill = async function (slug) {
       `,
       true
     );
-  } catch (err) {
-    showToast(err.message);
-  }
-};
-
-window.openPortalPasswordModal = function () {
-  const hasPass = !!currentPortalUser?.has_portal_password;
-  openModal(
-    hasPass ? "修改个人自助门户登录密码" : "设置个人自助门户登录密码",
-    `
-    <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
-      设置个人门户密码后，您既可使用企业 AD 域密码 / 飞书动态验证码登录，也可直接使用该门户密码登录个人自助工作台。
-    </div>
-    ${
-      hasPass
-        ? `<div class="form-group">
-             <label>当前原门户密码</label>
-             <input type="password" id="pt-old-pass" placeholder="请输入原门户密码" />
-           </div>`
-        : ""
-    }
-    <div class="form-group">
-      <label>新门户密码（至少 6 位）</label>
-      <input type="password" id="pt-new-pass" placeholder="请输入新门户登录密码" />
-    </div>
-    <div class="modal-footer">
-      <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-      <button class="btn btn-primary" onclick="submitPortalPassword()">保存密码</button>
-    </div>
-    `
-  );
-};
-
-window.submitPortalPassword = async function () {
-  const old_password = document.getElementById("pt-old-pass")?.value || "";
-  const new_password = document.getElementById("pt-new-pass")?.value || "";
-  if (new_password.length < 6) {
-    showToast("新门户密码长度至少需要 6 位");
-    return;
-  }
-  try {
-    await portalFetch("/api/portal/change-password", {
-      method: "POST",
-      body: JSON.stringify({ old_password, new_password }),
-    });
-    showToast("个人门户登录密码已更新");
-    closeModal();
-    loadPortalDashboard();
   } catch (err) {
     showToast(err.message);
   }

@@ -31,14 +31,10 @@ from app.database import (
     utc_now_iso,
 )
 from app.iam import (
-    get_provider_settings,
-    hash_user_password,
     resolve_directory_user,
-    serialize_directory_user,
     user_can_access_asset,
     user_can_use_mcp_tool,
     verify_ad_employee_credentials,
-    verify_user_password,
 )
 from app.jit_service import find_active_jit_grant, list_jit_grants
 from app.mcp_gateway import MCP_TOOLS_SCHEMA
@@ -57,15 +53,10 @@ class PortalSendFeishuCodeRequest(BaseModel):
 
 
 class PortalLoginRequest(BaseModel):
-    login_mode: str = Field(default="auto", pattern="^(auto|password|ad|feishu_otp)$")
+    login_mode: str = Field(default="ad", pattern="^(ad|auto|feishu_otp)$")
     username: str = Field(..., min_length=1, max_length=120)
     password: str = ""
     otp_code: str = ""
-
-
-class PortalPasswordChangeRequest(BaseModel):
-    old_password: str = ""
-    new_password: str = Field(..., min_length=6, max_length=128)
 
 
 class PersonalTokenCreateRequest(BaseModel):
@@ -191,57 +182,15 @@ async def portal_user_login(req: PortalLoginRequest, request: Request):
             finally:
                 conn.close()
 
-    elif mode == "ad":
+    else:
+        # AD domain credential verification (single source of truth for employee passwords)
         if not req.password:
-            raise HTTPException(status_code=400, detail="请输入 AD 域密码")
+            raise HTTPException(status_code=400, detail="请输入您的 AD 域密码")
         u_ad, ad_err = await asyncio.to_thread(verify_ad_employee_credentials, ident, req.password)
         if u_ad:
             authenticated_user = u_ad
         else:
             fail_reason = ad_err
-
-    else:
-        # "auto" or "password": check portal_password_hash first; if AD user or AD enabled, also support live AD bind
-        if not req.password:
-            raise HTTPException(status_code=400, detail="请输入登录密码")
-        short = ident.split("\\")[-1].strip()
-        conn = get_conn()
-        try:
-            row = conn.execute(
-                """
-                SELECT * FROM directory_users
-                WHERE enabled = 1 AND (
-                    LOWER(username) = LOWER(?) OR LOWER(username) = LOWER(?) OR
-                    (email != '' AND LOWER(email) = LOWER(?))
-                )
-                ORDER BY id ASC LIMIT 1
-                """,
-                (ident, short, ident),
-            ).fetchone()
-        finally:
-            conn.close()
-
-        if row and row["portal_password_hash"] and verify_user_password(req.password, row["portal_password_hash"]):
-            c2 = get_conn()
-            try:
-                c2.execute("UPDATE directory_users SET last_active_at = ? WHERE id = ?", (utc_now_iso(), row["id"]))
-                c2.commit()
-                refreshed = c2.execute("SELECT * FROM directory_users WHERE id = ?", (row["id"],)).fetchone()
-                authenticated_user = serialize_directory_user(refreshed)
-            finally:
-                c2.close()
-        else:
-            ad_cfg = get_provider_settings("ad", decrypt_secret=False)
-            if ad_cfg.get("enabled") and (not row or row["identity_source"] == "ad" or mode == "auto"):
-                u_ad, ad_err = await asyncio.to_thread(verify_ad_employee_credentials, ident, req.password)
-                if u_ad:
-                    authenticated_user = u_ad
-                else:
-                    fail_reason = ad_err if (row and row["identity_source"] == "ad") else "员工账号或门户密码错误"
-            elif row and not row["portal_password_hash"]:
-                fail_reason = "该员工账号尚未设置个人门户密码，请使用飞书动态码/AD域密码登录，或联系管理员为您设置初始门户密码"
-            else:
-                fail_reason = "员工账号不存在、已停用或密码错误"
 
     if not authenticated_user:
         record_audit_log(
@@ -301,37 +250,6 @@ def portal_user_logout(request: Request, me: Dict[str, Any] = Depends(require_po
 @portal_router.get("/me")
 def portal_get_me(me: Dict[str, Any] = Depends(require_portal_user)):
     return me
-
-
-@portal_router.post("/change-password")
-def portal_change_own_password(req: PortalPasswordChangeRequest, me: Dict[str, Any] = Depends(require_portal_user)):
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT portal_password_hash FROM directory_users WHERE id = ?", (me["id"],)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="员工账号不存在")
-        cur_hash = row["portal_password_hash"] or ""
-        if cur_hash and not verify_user_password(req.old_password, cur_hash):
-            raise HTTPException(status_code=400, detail="当前原门户密码验证不正确")
-        conn.execute(
-            "UPDATE directory_users SET portal_password_hash = ?, updated_at = ? WHERE id = ?",
-            (hash_user_password(req.new_password), utc_now_iso(), me["id"]),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    record_audit_log(
-        event_category="login",
-        agent_id=None,
-        agent_name=f"员工:{me['username']}",
-        tool_name="portal_password_change",
-        action_summary="员工在自助门户更新个人登录密码",
-        risk_level="L1",
-        decision="allowed",
-        status_code=200,
-    )
-    return {"updated": True}
 
 
 # -------------------- 2. My Authorized Assets, MCP Tools & Ops Skills --------------------
