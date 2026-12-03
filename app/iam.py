@@ -955,7 +955,7 @@ def verify_ad_employee_credentials(username: str, password: str) -> Tuple[Option
 
 def _feishu_dept_id_type(did: str) -> str:
     d = (did or "").strip()
-    if not d or d == "0" or d.startswith("od_"):
+    if not d or d == "0" or d.startswith(("od-", "od_")):
         return "open_department_id"
     return "department_id"
 

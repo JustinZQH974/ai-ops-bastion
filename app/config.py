@@ -5,11 +5,20 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.5.3",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "修复飞书 open_department_id (od-xxx) 识别错误导致授权部门下成员未拉全的 Bug",
+        "highlights": [
+            "修复 `_feishu_dept_id_type` 仅识别 `od_` 下划线而未识别飞书真实 `od-` 连字符前缀的问题，确保授权部门下的全部成员均可正常通过 `open_department_id` 拉取。",
+        ],
+    },
     {
         "version": "v1.5.2",
         "date": "2026-12-03",
