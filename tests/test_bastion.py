@@ -103,7 +103,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.5.3"
+        assert h.json()["version"] == "1.5.4"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -886,7 +886,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v1.5.3"
+        assert data["version"] == "v1.5.4"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1458,9 +1458,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v1.5.3"
-        assert len(about_json["release_notes"]) >= 14
-        assert about_json["release_notes"][0]["version"] == "v1.5.3"
+        assert about_json["tag"] == "v1.5.4"
+        assert len(about_json["release_notes"]) >= 15
+        assert about_json["release_notes"][0]["version"] == "v1.5.4"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3100,3 +3100,117 @@ def test_v152_feishu_scopes_fallback_when_root_dept_unauthorized():
             )
             assert mfa_sync.status_code == 200
             assert mfa_sync.json()["synced_contacts"] == 2
+
+
+def test_v154_feishu_top_level_root_is_highest_readable_dept():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # Case A: Configured `department_id="0"`, scopes returns `od-infra-top` (plus an overlapping user_id already in `od-infra-top`)
+        # -> Dummy `飞书企业组织 (fs:0)` MUST be dropped, and `基础架构组` promoted directly to depth=0 root!
+        client.put(
+            "/api/iam/providers/feishu",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {"app_id": "cli_fs_v154", "department_id": "0", "default_max_risk_level": "L1"},
+                "secrets": {"app_secret": "FsSecretV154"},
+            },
+        )
+
+        def _fs_v154_get(url, params=None, headers=None, **kwargs):
+            m = MagicMock()
+            p = params or {}
+            if "/departments/0/children" in url:
+                m.json.return_value = {"code": 40004, "msg": "no dept authority error"}
+            elif "/contact/v3/scopes" in url:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "department_ids": ["od-infra-top"],
+                        "user_ids": ["ou_fs_u1"],
+                        "has_more": False,
+                    },
+                }
+            elif url.endswith("/contact/v3/departments/od-infra-top"):
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "department": {
+                            "open_department_id": "od-infra-top",
+                            "name": "基础架构组",
+                            "parent_department_id": "0",
+                        }
+                    },
+                }
+            elif "/departments/od-infra-top/children" in url:
+                m.json.return_value = {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "open_department_id": "od-infra-sub",
+                                "name": "云平台小队",
+                                "parent_department_id": "od-infra-top",
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                }
+            elif "/users/find_by_department" in url or url.endswith("/contact/v3/users"):
+                did = p.get("department_id", "")
+                if did == "od-infra-top":
+                    m.json.return_value = {
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {
+                                    "open_id": "ou_fs_u1",
+                                    "user_id": "u1",
+                                    "name": "张架构",
+                                    "enterprise_email": "jiagou.zhang@example.com",
+                                    "department_ids": ["od-infra-top"],
+                                }
+                            ],
+                            "has_more": False,
+                        },
+                    }
+                else:
+                    m.json.return_value = {"code": 0, "data": {"items": [], "has_more": False}}
+            else:
+                m.json.return_value = {"code": 0, "data": {}}
+            return m
+
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.return_value = MagicMock(json=lambda: {"code": 0, "tenant_access_token": "tat_v154"})
+        mock_http.get.side_effect = _fs_v154_get
+
+        with patch("app.iam.httpx.Client", return_value=mock_http):
+            r1 = client.post("/api/directory/sync/feishu", headers=admin_hdr)
+            assert r1.status_code == 200
+
+        tree = client.get("/api/directory/org-tree?source=feishu", headers=admin_hdr).json()
+        assert len(tree["trees"]) == 1
+        top_node = tree["trees"][0]
+        assert top_node["name"] == "基础架构组"
+        assert top_node["dept_key"] == "fs:od-infra-top"
+        assert top_node["children"][0]["name"] == "云平台小队"
+
+        # Case B: Admin explicitly configures `department_id="od-infra-top"` -> root node is still `基础架构组` (NOT `飞书企业组织`)!
+        client.put(
+            "/api/iam/providers/feishu",
+            headers=admin_hdr,
+            json={
+                "enabled": True,
+                "config": {"app_id": "cli_fs_v154", "department_id": "od-infra-top", "default_max_risk_level": "L1"},
+                "secrets": {},
+            },
+        )
+        with patch("app.iam.httpx.Client", return_value=mock_http):
+            r2 = client.post("/api/directory/sync/feishu", headers=admin_hdr)
+            assert r2.status_code == 200
+        tree2 = client.get("/api/directory/org-tree?source=feishu", headers=admin_hdr).json()
+        assert tree2["trees"][0]["name"] == "基础架构组"
+        assert tree2["trees"][0]["member_count"] == 1

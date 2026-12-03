@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 集多协议 MCP 网关、自定义 MCP 聚合导入与细粒度入参管控、飞书应用机器人按姓名一对一动态令牌 MFA、部门级继承授权、员工自助门户、跳板横向移动拦截、双向提示词防火墙与等保 2.0 哈希链四眼复核于一体的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v1.5.4",
+        "date": "2026-12-03",
+        "type": "Bugfix",
+        "title": "优化飞书组织架构树：以可读取的最高部门（或指定根部门）作为顶级节点，不再虚构全公司根节点",
+        "highlights": [
+            "当管理员配置了指定最高部门 ID（`od-xxx` 或 `department_id`）时，自动读取该部门真实中文名称作为飞书组织树顶级根节点，不再硬编码显示「飞书企业组织」。",
+            "当使用默认 `0` 但应用仅获授权读取部分部门（`/contact/v3/scopes`）且无全局根部门权限时，自动移除空的虚拟 `飞书企业组织 (fs:0)` 节点，直接将可读取的最高层级部门提升为顶级组织架构。",
+        ],
+    },
     {
         "version": "v1.5.3",
         "date": "2026-12-03",

@@ -974,8 +974,23 @@ def fetch_feishu_org_and_users(
     """
     auth_hdr = {"Authorization": f"Bearer {tenant_token}"}
     root_did = (root_dept_id or "0").strip() or "0"
+    init_root_name = root_label
+    if root_did != "0":
+        try:
+            rmeta = client.get(
+                f"{feishu_base}/open-apis/contact/v3/departments/{root_did}",
+                params={"department_id_type": _feishu_dept_id_type(root_did)},
+                headers=auth_hdr,
+            ).json()
+            if rmeta.get("code") == 0:
+                d_obj = (rmeta.get("data") or {}).get("department") or {}
+                if d_obj.get("name"):
+                    init_root_name = str(d_obj["name"]).strip()
+        except Exception:
+            pass
+
     dept_meta: Dict[str, Dict[str, Any]] = {
-        root_did: {"key": f"fs:{root_did}", "name": root_label, "parent_id": "", "order": 0}
+        root_did: {"key": f"fs:{root_did}", "name": init_root_name, "parent_id": "", "order": 0}
     }
 
     def _collect_children(parent_did: str) -> Tuple[bool, str]:
@@ -1074,7 +1089,7 @@ def fetch_feishu_org_and_users(
             for sd in scope_dept_ids:
                 if sd not in dept_meta:
                     d_name = sd
-                    p_id = root_did
+                    p_id = ""
                     try:
                         meta_r = client.get(
                             f"{feishu_base}/open-apis/contact/v3/departments/{sd}",
@@ -1084,7 +1099,8 @@ def fetch_feishu_org_and_users(
                         if meta_r.get("code") == 0:
                             dept_obj = (meta_r.get("data") or {}).get("department") or {}
                             d_name = str(dept_obj.get("name") or sd).strip()
-                            p_id = str(dept_obj.get("parent_department_id") or root_did).strip()
+                            raw_pid = str(dept_obj.get("parent_department_id") or "").strip()
+                            p_id = raw_pid if raw_pid in scope_dept_ids else ""
                     except Exception:
                         pass
                     dept_meta[sd] = {"key": f"fs:{sd}", "name": d_name, "parent_id": p_id, "order": 1}
@@ -1151,8 +1167,10 @@ def fetch_feishu_org_and_users(
                 uobj = (ur.get("data") or {}).get("user") or {}
                 oid = str(uobj.get("open_id") or su).strip()
                 if oid:
+                    u_depts = [str(x).strip() for x in (uobj.get("department_ids") or []) if str(x).strip()]
+                    matched_d = next((d for d in reversed(u_depts) if d in dept_meta and d != root_did), "")
                     u_copy = dict(uobj)
-                    u_copy["_queried_dept_id"] = root_did
+                    u_copy["_queried_dept_id"] = matched_d or root_did
                     users_by_oid[oid] = u_copy
         except Exception:
             pass
@@ -1166,7 +1184,16 @@ def fetch_feishu_org_and_users(
             )
         raise ValueError(f"读取飞书通讯录成员失败: {err_msg}")
 
-    return dept_meta, list(users_by_oid.values()), root_did
+    # If root_did ('0') was unauthorized and no user actually belongs to it, drop the dummy '0' root
+    # so the highest readable department(s) become the true top-level root(s) of the org tree!
+    used_root_did = root_did
+    if not root_child_ok and root_did == "0" and len(dept_meta) > 1:
+        has_root_users = any(u.get("_queried_dept_id") == "0" for u in users_by_oid.values())
+        if not has_root_users:
+            dept_meta.pop("0", None)
+            used_root_did = next(iter(dept_meta.keys()))
+
+    return dept_meta, list(users_by_oid.values()), used_root_did
 
 
 def sync_feishu_directory_users() -> Dict[str, Any]:
@@ -1188,7 +1215,7 @@ def sync_feishu_directory_users() -> Dict[str, Any]:
 
     root_key = f"fs:{dept_id}"
     root_label = "飞书企业组织"
-    seen_fs_keys: Set[str] = {root_key}
+    seen_fs_keys: Set[str] = set()
 
     with httpx.Client(timeout=20) as client:
         tok_resp = client.post(
@@ -1221,7 +1248,8 @@ def sync_feishu_directory_users() -> Dict[str, Any]:
         for did, meta in dept_meta.items():
             full_p = _compute_fs_full_path(did)
             meta["full_path"] = full_p
-            p_key = "" if did == used_root_did else dept_meta.get(meta["parent_id"], dept_meta[used_root_did])["key"]
+            pid = meta["parent_id"]
+            p_key = "" if (not pid or pid == did or pid not in dept_meta) else dept_meta[pid]["key"]
             _upsert_department(
                 identity_source="feishu",
                 dept_key=meta["key"],
