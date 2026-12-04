@@ -4646,8 +4646,11 @@ window.logoutPortal = function (notifyServer = false) {
   window.switchLoginRole("portal");
 };
 
+let currentPortalAssetCat = "all";
+let cachedPortalLogs = [];
+
 window.switchPortalTab = function (ptab) {
-  const validPtab = ["systems", "tokens", "caps", "logs"].includes(ptab) ? ptab : "systems";
+  const validPtab = ["systems", "tokens", "logs"].includes(ptab) ? ptab : "systems";
   localStorage.setItem("bastion_portal_tab", validPtab);
   document.querySelectorAll(".portal-subtab-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.ptab === validPtab);
@@ -4657,6 +4660,27 @@ window.switchPortalTab = function (ptab) {
   if (validPtab === "logs") {
     loadPortalMyLogs();
   }
+};
+
+window.setPortalAssetCategoryFilter = function (cat) {
+  currentPortalAssetCat = cat || "all";
+  document.querySelectorAll("#pt-asset-cat-pills .asset-group-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.pcat === currentPortalAssetCat);
+  });
+  filterPortalAssets();
+};
+
+window.filterPortalAssets = function () {
+  const cat = currentPortalAssetCat || "all";
+  const secSys = document.getElementById("pt-sec-system");
+  const secMcp = document.getElementById("pt-sec-mcp");
+  const secInfra = document.getElementById("pt-sec-infra");
+  if (secSys) secSys.classList.toggle("hidden", cat !== "all" && cat !== "system");
+  if (secMcp) secMcp.classList.toggle("hidden", cat !== "all" && cat !== "mcp");
+  if (secInfra) secInfra.classList.toggle("hidden", cat !== "all" && cat !== "database" && cat !== "device");
+  renderPortalBusinessSystems();
+  renderPortalMcpServers();
+  renderPortalAssetsTable();
 };
 
 async function enterPortal() {
@@ -4718,7 +4742,7 @@ window.loadPortalDashboard = async function () {
     renderPortalMcpServers();
     renderPortalAssetsTable();
     renderPortalTokensTable();
-    renderPortalCapabilities();
+    filterPortalAssets();
   } catch (err) {
     showToast(err.message);
   }
@@ -4734,14 +4758,41 @@ function _portalGrantSourcePill(gType, inheritedDepts, jitTicket, jitExpires) {
   return `<span class="pill pill-l2">JIT 临时授权 (${escapeHtml(jitTicket || "")} 至 ${escapeHtml(jitExpires || "")})</span>`;
 }
 
+function _portalBoundTokensPills(assetId, mcpSlug) {
+  const explicit = mcpSlug
+    ? cachedPortalGrants?.mcp_token_bindings?.[mcpSlug] || []
+    : cachedPortalGrants?.asset_token_bindings?.[String(assetId)] || [];
+  const inherited = cachedPortalGrants?.all_scope_tokens || [];
+  const combined = [...explicit];
+  inherited.forEach((t) => {
+    if (!combined.some((x) => x.id === t.id)) combined.push(t);
+  });
+  if (!combined.length) {
+    return '<span style="font-size:11px;color:var(--text-muted);">暂未绑定个人令牌</span>';
+  }
+  return combined
+    .slice(0, 3)
+    .map((t) => {
+      const icon = t.principal_type === "human" ? "👤" : "🤖";
+      return `<span class="pill ${t.enabled ? "pill-l1" : "pill-blocked"}" style="font-size:10.5px;">${icon} ${escapeHtml(t.name)}</span>`;
+    })
+    .join(" ") + (combined.length > 3 ? ` <span class="org-count-pill">+${combined.length - 3}</span>` : "");
+}
+
 function renderPortalBusinessSystems() {
   const grid = document.getElementById("pt-systems-grid");
   if (!grid) return;
-  const systems = cachedPortalGrants?.authorized_business_systems || [];
+  const kw = (document.getElementById("pt-asset-search")?.value || "").trim().toLowerCase();
+  const systems = (cachedPortalGrants?.authorized_business_systems || []).filter((sys) => {
+    if (!kw) return true;
+    return [sys.name, sys.system_type, sys.portal_url, sys.description, sys.zone].some((v) =>
+      String(v || "").toLowerCase().includes(kw)
+    );
+  });
   if (!systems.length) {
     grid.innerHTML = `
       <div style="grid-column:1 / -1;text-align:center;color:var(--text-muted);padding:24px;border:1px dashed var(--border);border-radius:var(--radius-sm);">
-        当前暂无分配给您的企业业务系统。请联系管理员在「组织架构与人员授权」中为您或所属部门开通对应业务系统访问权限。
+        ${kw ? "没有匹配的个人业务系统。" : "当前暂无分配给您的企业业务系统。请联系管理员在「组织架构与人员授权」中为您或所属部门开通对应业务系统访问权限。"}
       </div>
     `;
     return;
@@ -4773,6 +4824,11 @@ function renderPortalBusinessSystems() {
             <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
               ${escapeHtml(targetUrl)}
             </div>
+            ${
+              sys.api_enabled
+                ? `<div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap;align-items:center;">${_portalBoundTokensPills(sys.id, null)}</div>`
+                : ""
+            }
           </div>
           <div class="biz-sys-card-footer">
             <a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm" style="text-decoration:none;">
@@ -4780,7 +4836,7 @@ function renderPortalBusinessSystems() {
             </a>
             ${
               sys.api_enabled
-                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openCreatePersonalTokenModal({assetId: ${sys.id}, suggestedName: '${escapeHtml(sys.name)}助手'})">创建系统 MCP 令牌</button>`
+                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openCreatePersonalTokenModal({assetId: ${sys.id}, suggestedName: '${escapeHtml(sys.name)}专属令牌'})">⚡ 签发 1:1 令牌</button>`
                 : `<span class="mono" style="font-size:11px;color:var(--text-muted);">安全域: ${escapeHtml(sys.zone)}</span>`
             }
           </div>
@@ -4793,11 +4849,15 @@ function renderPortalBusinessSystems() {
 function renderPortalMcpServers() {
   const grid = document.getElementById("pt-mcp-servers-grid");
   if (!grid) return;
-  const mcps = cachedPortalGrants?.authorized_mcp_servers || [];
+  const kw = (document.getElementById("pt-asset-search")?.value || "").trim().toLowerCase();
+  const mcps = (cachedPortalGrants?.authorized_mcp_servers || []).filter((m) => {
+    if (!kw) return true;
+    return [m.name, m.slug, m.description].some((v) => String(v || "").toLowerCase().includes(kw));
+  });
   if (!mcps.length) {
     grid.innerHTML = `
       <div style="grid-column:1 / -1;text-align:center;color:var(--text-muted);padding:20px;border:1px dashed var(--border);border-radius:var(--radius-sm);">
-        当前暂无授权给您的自定义 MCP 服务资产（若您已获批数据库或设备资产，创建个人 MCP 令牌后仍可直接调用内置网关能力）。
+        ${kw ? "没有匹配的 MCP 服务资产。" : "当前暂无授权给您的自定义 MCP 服务资产（若您已获批数据库或设备资产，创建个人 MCP 令牌后仍可直接调用内置网关能力）。"}
       </div>
     `;
     return;
@@ -4830,11 +4890,14 @@ function renderPortalMcpServers() {
               ${toolPreview || '<span style="font-size:11.5px;color:var(--text-muted);">整包授权</span>'}
               ${tList.length > 4 ? `<span class="org-count-pill">+${tList.length - 4}</span>` : ""}
             </div>
+            <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
+              ${_portalBoundTokensPills(null, m.slug)}
+            </div>
           </div>
           <div class="biz-sys-card-footer">
             <span style="font-size:11.5px;color:var(--text-muted);">传输: ${escapeHtml(m.transport_type)}</span>
-            <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal({mcpSlug: '${escapeHtml(m.slug)}', suggestedName: '${escapeHtml(m.name)}令牌'})">
-              + 创建此 MCP 令牌
+            <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal({mcpSlug: '${escapeHtml(m.slug)}', suggestedName: '${escapeHtml(m.name)}专属令牌'})">
+              ⚡ 签发 1:1 令牌
             </button>
           </div>
         </div>
@@ -4851,27 +4914,59 @@ function renderPortalTokensTable() {
     assetMap[String(a.id)] = `#${a.id} ${a.name}`;
   });
 
-  if (!cachedPortalTokens.length) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:22px;">您尚未创建个人 MCP 接入令牌。点击右上角「+ 自助创建 MCP 接入令牌」即可生成供 Cursor / Claude Code / Dify 等智能体使用的专属密钥。</td></tr>`;
+  const pFilter = document.getElementById("pt-tok-principal-filter")?.value || "all";
+  const bFilter = document.getElementById("pt-tok-binding-filter")?.value || "all";
+
+  const filteredTokens = cachedPortalTokens.filter((t) => {
+    if (pFilter !== "all" && (t.principal_type || "agent") !== pFilter) return false;
+    const bm = t.binding_mode || "one_to_many";
+    if (bFilter === "all_inherit" && bm !== "all") return false;
+    if ((bFilter === "one_to_one" || bFilter === "one_to_many") && bm !== bFilter) return false;
+    return true;
+  });
+
+  if (!filteredTokens.length) {
+    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:22px;">${cachedPortalTokens.length ? "当前筛选条件下无匹配令牌。" : "您尚未创建个人 MCP 接入令牌。点击右上角「+ 创建新 MCP 令牌」即可生成供智能体或个人使用的专属密钥。"}</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = cachedPortalTokens
+  tbody.innerHTML = filteredTokens
     .map((t) => {
+      const pType = t.principal_type || "agent";
+      const pPill =
+        pType === "human"
+          ? '<span class="pill pill-l2" style="font-size:10.5px;">👤 面向人员</span>'
+          : '<span class="pill pill-proto" style="font-size:10.5px;">🤖 面向智能体</span>';
+
+      const bMode = t.binding_mode || "one_to_many";
+      const bPill =
+        bMode === "all"
+          ? '<span class="pill pill-l3" style="font-size:10.5px;">全量继承 (*)</span>'
+          : bMode === "one_to_one"
+          ? '<span class="pill pill-l1" style="font-size:10.5px;">1:1 专属绑定</span>'
+          : '<span class="pill pill-proto" style="font-size:10.5px;">1:N 组合绑定</span>';
+
       const aIds = (t.allowed_asset_ids || []).map(String);
       const mTools = (t.allowed_mcp_tools || []).map(String);
+      const sCats = t.allowed_skill_categories;
       const parts = [];
       if (aIds.includes("*")) {
-        parts.push('<span class="pill pill-l1">本人获批系统/库/设备</span>');
+        parts.push('<span class="pill pill-l1" style="font-size:10.5px;">本人全部系统/库/设备</span>');
       } else if (aIds.length) {
         parts.push(...aIds.map((id) => `<code>${escapeHtml(assetMap[id] || "#" + id)}</code>`));
       }
       if (mTools.includes("*")) {
-        parts.push('<span class="pill pill-proto">本人获批MCP</span>');
+        parts.push('<span class="pill pill-proto" style="font-size:10.5px;">本人全部MCP</span>');
       } else if (mTools.length) {
         parts.push(
           ...mTools.map((mt) => `<code>${escapeHtml(mt.startsWith("mcp_server:") ? "MCP:" + mt.slice(11) : mt)}</code>`)
         );
+      }
+
+      let sopLabel = "SOP: 自动跟随绑定资产";
+      if (Array.isArray(sCats)) {
+        if (sCats.length === 0) sopLabel = "SOP: 已关闭";
+        else if (!sCats.includes("*")) sopLabel = `SOP: ${sCats.join(", ")}`;
       }
 
       const expHtml = t.is_expired
@@ -4880,29 +4975,42 @@ function renderPortalTokensTable() {
         ? `<span class="mono" style="font-size:11.5px;">至 ${escapeHtml(t.expires_at)}</span>`
         : `<span class="pill pill-proto">长期有效</span>`;
 
-      const stHtml = t.is_expired
+      const stHtml = t.admin_frozen
+        ? '<span class="pill pill-blocked">管理员冻结</span>'
+        : t.is_expired
         ? '<span class="pill pill-blocked">已到期</span>'
         : t.enabled
         ? '<span class="pill pill-l1">启用中</span>'
-        : '<span class="pill pill-blocked">已停用</span>';
+        : '<span class="pill pill-blocked">已暂停</span>';
 
       return `<tr>
         <td class="mono">#${t.id}</td>
         <td>
-          <strong>${escapeHtml(t.name)}</strong>
-          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(t.description || "")}</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>${escapeHtml(t.name)}</strong>
+            ${pPill}
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escapeHtml(t.description || "")}</div>
         </td>
         <td class="mono">${escapeHtml(t.token_prefix)}</td>
         <td>${riskPill(t.max_risk_level)}</td>
-        <td style="max-width:260px;">${parts.join(" ") || '<span style="color:var(--text-muted);">未勾选资产</span>'}</td>
+        <td style="max-width:290px;">
+          <div style="margin-bottom:4px;">${bPill}</div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">${parts.join(" ") || '<span style="color:var(--text-muted);">未勾选资产</span>'}</div>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">${escapeHtml(sopLabel)}</div>
+        </td>
         <td>${expHtml}</td>
         <td class="mono" style="font-size:12px;">${escapeHtml(t.last_used_at || "尚未使用")}</td>
         <td>${stHtml}</td>
         <td style="white-space:nowrap;">
           <button class="btn btn-primary btn-sm" onclick="openEditPersonalTokenModal(${t.id})">编辑授权</button>
-          <button class="btn btn-secondary btn-sm" onclick="showPersonalTokenConnectModal(${t.id})">接入配置</button>
+          <button class="btn btn-secondary btn-sm" onclick="showPersonalTokenConnectModal(${t.id})">能力与接入</button>
           <button class="btn btn-secondary btn-sm" onclick="rotatePersonalToken(${t.id})">轮换密钥</button>
-          <button class="btn btn-secondary btn-sm" onclick="togglePersonalToken(${t.id}, ${!t.enabled})">${t.enabled ? "停用" : "启用"}</button>
+          ${
+            t.admin_frozen
+              ? `<button class="btn btn-secondary btn-sm" disabled title="已被管理员或熔断策略冻结，请联系管理员解冻">已冻结</button>`
+              : `<button class="btn btn-secondary btn-sm" onclick="togglePersonalToken(${t.id}, ${!t.enabled})">${t.enabled ? "暂停" : "启用"}</button>`
+          }
           <button class="btn btn-danger btn-sm" onclick="revokePersonalToken(${t.id})">吊销</button>
         </td>
       </tr>`;
@@ -4913,113 +5021,168 @@ function renderPortalTokensTable() {
 function renderPortalAssetsTable() {
   const tbody = document.getElementById("pt-assets-tbody");
   if (!tbody) return;
-  const infraList = [
-    ...(cachedPortalGrants?.authorized_databases || []),
-    ...(cachedPortalGrants?.authorized_devices || []),
-  ];
+  const kw = (document.getElementById("pt-asset-search")?.value || "").trim().toLowerCase();
+  const cat = currentPortalAssetCat || "all";
+  let infraList = [];
+  if (cat === "database") {
+    infraList = [...(cachedPortalGrants?.authorized_databases || [])];
+  } else if (cat === "device") {
+    infraList = [...(cachedPortalGrants?.authorized_devices || [])];
+  } else {
+    infraList = [
+      ...(cachedPortalGrants?.authorized_databases || []),
+      ...(cachedPortalGrants?.authorized_devices || []),
+    ];
+  }
+  if (kw) {
+    infraList = infraList.filter((a) =>
+      [a.name, a.category, a.protocol, a.host, a.zone, a.description].some((v) =>
+        String(v || "").toLowerCase().includes(kw)
+      )
+    );
+  }
   if (!infraList.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:22px;">当前暂无授权给您的数据库或基础设施设备资产。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:22px;">${kw ? "没有匹配的数据库或设备资产。" : "当前暂无授权给您的数据库或基础设施设备资产。"}</td></tr>`;
     return;
   }
   tbody.innerHTML = infraList
     .map(
       (a) => `<tr>
         <td class="mono">#${a.id}</td>
-        <td><strong>${escapeHtml(a.name)}</strong></td>
+        <td>
+          <strong>${escapeHtml(a.name)}</strong>
+          <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(a.description || "")}</div>
+        </td>
         <td>
           <span class="pill pill-proto">${escapeHtml(String(a.protocol).toUpperCase())}${a.db_engine ? " · " + escapeHtml(a.db_engine) : ""}</span>
           <span style="font-size:12px;color:var(--text-muted);margin-left:4px;">${escapeHtml(a.asset_group === "database" ? "数据库" : a.category)}</span>
         </td>
         <td class="mono">${escapeHtml(a.host)}:${a.port}</td>
         <td><code>${escapeHtml(a.zone)}</code></td>
-        <td>${_portalGrantSourcePill(a.grant_type, a.inherited_depts, a.jit_ticket, a.jit_expires_at)}</td>
-        <td style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(a.description || "-")}</td>
+        <td>
+          <div>${_portalGrantSourcePill(a.grant_type, a.inherited_depts, a.jit_ticket, a.jit_expires_at)}</div>
+          <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${_portalBoundTokensPills(a.id, null)}</div>
+        </td>
+        <td style="white-space:nowrap;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal({assetId: ${a.id}, suggestedName: '${escapeHtml(a.name)}专属令牌'})">⚡ 签发 1:1 令牌</button>
+        </td>
       </tr>`
     )
     .join("");
-}
-
-function renderPortalCapabilities() {
-  const toolsTbody = document.getElementById("pt-tools-tbody");
-  const skillsTbody = document.getElementById("pt-skills-tbody");
-  const tools = cachedPortalGrants?.authorized_mcp_tools || [];
-  const skills = cachedPortalGrants?.authorized_skills || [];
-
-  if (toolsTbody) {
-    toolsTbody.innerHTML = tools.length
-      ? tools
-          .map(
-            (t) => `<tr>
-              <td>
-                <code style="font-weight:700;color:var(--primary);">${escapeHtml(t.name)}</code>
-                <div style="margin-top:3px;">
-                  <span class="pill ${t.source === "imported" ? "pill-l3" : "pill-proto"}" style="font-size:10.5px;">${escapeHtml(t.server_name || "内置网关")}</span>
-                  ${t.risk_level ? `<span class="pill pill-l1" style="font-size:10.5px;">${escapeHtml(t.risk_level)}</span>` : ""}
-                </div>
-              </td>
-              <td class="mono" style="font-size:12px;">${escapeHtml((t.parameters || []).join(", ") || "无入参")}</td>
-              <td style="font-size:13px;">${escapeHtml(t.description)}</td>
-            </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">您当前尚未被分配可调用的 MCP 工具</td></tr>`;
-  }
-
-  if (skillsTbody) {
-    skillsTbody.innerHTML = skills.length
-      ? skills
-          .map(
-            (s) => `<tr>
-              <td class="mono"><code>${escapeHtml(s.slug)}</code></td>
-              <td><strong>${escapeHtml(s.title)}</strong></td>
-              <td><span class="pill pill-proto">${escapeHtml(s.category)}</span></td>
-              <td style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(s.description)}</td>
-              <td class="mono" style="font-size:12px;">${escapeHtml(s.updated_at)}</td>
-              <td><button class="btn btn-secondary btn-sm" onclick="viewPortalSkill('${escapeHtml(s.slug)}')">查看 SOP 全文</button></td>
-            </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无授权运维 Skill</td></tr>`;
-  }
 }
 
 window.loadPortalMyLogs = async function () {
   const tbody = document.getElementById("pt-logs-tbody");
   if (!tbody) return;
   try {
-    const logs = await portalFetch("/api/portal/my-logs");
-    if (!logs.length) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:20px;">暂无个人调用与登录记录</td></tr>`;
-      return;
+    cachedPortalLogs = await portalFetch("/api/portal/my-logs");
+    const sel = document.getElementById("pt-logs-token-filter");
+    if (sel) {
+      const prev = sel.value || "";
+      const tokOpts = (cachedPortalTokens || [])
+        .map((t) => `<option value="${t.id}">${escapeHtml(t.name)} (${t.principal_type === "human" ? "人员" : "智能体"})</option>`)
+        .join("");
+      sel.innerHTML = `<option value="">全部个人令牌与登录记录</option>${tokOpts}`;
+      sel.value = prev;
     }
-    tbody.innerHTML = logs
-      .map(
-        (l) => `<tr>
-          <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
-          <td><span class="pill pill-proto">${escapeHtml(l.event_category)}</span></td>
-          <td>${escapeHtml(l.agent_name || "-")}</td>
-          <td>${escapeHtml(l.asset_name || "-")}</td>
-          <td><code>${escapeHtml(l.tool_name || "-")}</code></td>
-          <td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
-          <td>${riskPill(l.risk_level)}</td>
-          <td>${riskPill(l.decision)}</td>
-        </tr>`
-      )
-      .join("");
+    renderPortalFilteredLogs();
   } catch (err) {
     showToast(err.message);
   }
 };
 
+window.renderPortalFilteredLogs = function () {
+  const tbody = document.getElementById("pt-logs-tbody");
+  if (!tbody) return;
+  const tokFilter = document.getElementById("pt-logs-token-filter")?.value || "";
+  const logs = (cachedPortalLogs || []).filter((l) => {
+    if (!tokFilter) return true;
+    return String(l.agent_id || "") === String(tokFilter);
+  });
+  if (!logs.length) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:20px;">${(cachedPortalLogs || []).length ? "该令牌暂无调用记录" : "暂无个人调用与登录记录"}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = logs
+    .map(
+      (l) => `<tr>
+        <td class="mono" style="font-size:12px;">${escapeHtml(l.created_at)}</td>
+        <td><span class="pill pill-proto">${escapeHtml(l.event_category)}</span></td>
+        <td>${escapeHtml(l.agent_name || "-")}</td>
+        <td>${escapeHtml(l.asset_name || "-")}</td>
+        <td><code>${escapeHtml(l.tool_name || "-")}</code></td>
+        <td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(l.action_summary)}">${escapeHtml(l.action_summary)}</td>
+        <td>${riskPill(l.risk_level)}</td>
+        <td>${riskPill(l.decision)}</td>
+      </tr>`
+    )
+    .join("");
+};
+
 window.onPortalTokenScopeModeChange = function () {
   const mode = document.getElementById("pt-tok-scope-mode")?.value || "subset";
   document.getElementById("pt-tok-subset-box")?.classList.toggle("hidden", mode !== "subset");
+  updatePortalTokenModalPreview();
 };
 
-window.toggleAllPortalTokenChecks = function (checked) {
-  document.querySelectorAll(".pt-tok-asset, .pt-tok-mcp").forEach((el) => {
-    el.checked = !!checked;
+window.onPortalTokenSkillModeChange = function () {
+  const smode = document.getElementById("pt-tok-skill-mode")?.value || "follow";
+  document.getElementById("pt-tok-skill-box")?.classList.toggle("hidden", smode !== "custom");
+  updatePortalTokenModalPreview();
+};
+
+window.filterPortalTokenSubset = function () {
+  const kw = (document.getElementById("pt-tok-subset-search")?.value || "").trim().toLowerCase();
+  document.querySelectorAll("#pt-tok-subset-box .check-card").forEach((card) => {
+    const txt = (card.textContent || "").toLowerCase();
+    card.classList.toggle("hidden", !!kw && !txt.includes(kw));
   });
+};
+
+window.toggleAllPortalTokenChecks = function (checked, selector = ".pt-tok-asset, .pt-tok-mcp") {
+  document.querySelectorAll(selector).forEach((el) => {
+    if (!el.closest(".check-card")?.classList.contains("hidden")) {
+      el.checked = !!checked;
+    }
+  });
+  updatePortalTokenModalPreview();
+};
+
+window.updatePortalTokenModalPreview = function () {
+  const box = document.getElementById("pt-tok-live-preview");
+  if (!box) return;
+  const scopeMode = document.getElementById("pt-tok-scope-mode")?.value || "subset";
+  const skillMode = document.getElementById("pt-tok-skill-mode")?.value || "follow";
+  const ptype = document.getElementById("pt-tok-principal")?.value || "agent";
+  const risk = document.getElementById("pt-tok-risk")?.value || "L1";
+  const aCount = document.querySelectorAll(".pt-tok-asset:checked").length;
+  const mCount = document.querySelectorAll(".pt-tok-mcp:checked").length;
+  const totalChecked = aCount + mCount;
+
+  let bindBadge = '<span class="pill pill-l3">全量继承 (*)</span>';
+  if (scopeMode === "subset") {
+    bindBadge =
+      totalChecked === 1
+        ? '<span class="pill pill-l1">1:1 专属绑定</span>'
+        : `<span class="pill pill-proto">1:N 组合绑定（已选 ${totalChecked} 项）</span>`;
+  }
+
+  let sopText = "跟随所选资产类别自动推导";
+  if (skillMode === "custom") {
+    const sChecked = Array.from(document.querySelectorAll(".pt-tok-skill-cat:checked")).map((el) => el.value);
+    sopText = sChecked.length ? `限定类别: ${sChecked.join(", ")}` : "已关闭全部运维 SOP";
+  }
+
+  const pText = ptype === "human" ? "👤 面向人员使用" : "🤖 面向智能体";
+  box.innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <span style="font-size:12px;font-weight:600;">实时生效范围预览：</span>
+      <span class="pill pill-proto">${pText}</span>
+      ${bindBadge}
+      ${riskPill(risk)}
+      <span style="font-size:12px;color:var(--text-muted);">SOP：${escapeHtml(sopText)}</span>
+    </div>
+  `;
 };
 
 window.openCreatePersonalTokenModal = function (preselect = null) {
@@ -5040,6 +5203,7 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
   const myMcps = cachedPortalGrants?.authorized_mcp_servers || [];
   const myDbs = cachedPortalGrants?.authorized_databases || [];
   const myDevs = cachedPortalGrants?.authorized_devices || [];
+  const skillCats = cachedPortalGrants?.skill_categories || [];
 
   const isSubsetPre = !!(preselect && (preselect.assetId || preselect.mcpSlug));
   let initName = preselect?.suggestedName || "";
@@ -5048,11 +5212,17 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
     initName = tok.name.startsWith(prefixTag) ? tok.name.slice(prefixTag.length) : tok.name;
   }
   const initRisk = isEdit ? tok.max_risk_level || "L1" : "L1";
+  const initPrincipal = isEdit ? tok.principal_type || "agent" : "agent";
 
   const tokAssetIds = new Set((tok?.allowed_asset_ids || []).map(String));
   const tokMcpTools = new Set((tok?.allowed_mcp_tools || []).map(String));
   const isEditAll = isEdit && tokAssetIds.has("*") && tokMcpTools.has("*");
   const defaultScopeMode = isEdit ? (isEditAll ? "all" : "subset") : "subset";
+
+  const tokSkillCats = tok?.allowed_skill_categories;
+  const isCustomSkill = isEdit && Array.isArray(tokSkillCats) && !tokSkillCats.includes("*");
+  const defaultSkillMode = isCustomSkill ? "custom" : "follow";
+  const tokSkillSet = new Set((tokSkillCats || []).map((x) => String(x).toLowerCase()));
 
   const totalSelectable = myMcps.length + mySystems.length + myDbs.length + myDevs.length;
 
@@ -5077,12 +5247,18 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
     if (!items.length) return "";
     return `
       <div class="grant-pillar-box" style="margin-bottom:8px;">
-        <div class="grant-pillar-title"><span>${escapeHtml(title)} (${items.length})</span></div>
+        <div class="grant-pillar-title">
+          <span>${escapeHtml(title)} (${items.length})</span>
+          <span style="display:flex;gap:4px;">
+            <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(true, '.${clsName}[data-grp=&quot;${escapeHtml(title)}&quot;]')">本组全选</button>
+            <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(false, '.${clsName}[data-grp=&quot;${escapeHtml(title)}&quot;]')">清空</button>
+          </span>
+        </div>
         <div class="check-grid">
           ${items
             .map(
               (it) => `<label class="check-card">
-                <input type="checkbox" class="${clsName}" value="${escapeHtml(valFn(it))}" ${checkedFn(it) ? "checked" : ""} />
+                <input type="checkbox" class="${clsName}" data-grp="${escapeHtml(title)}" value="${escapeHtml(valFn(it))}" onchange="updatePortalTokenModalPreview()" ${checkedFn(it) ? "checked" : ""} />
                 <div><strong>${escapeHtml(it.name)}</strong><div class="mono" style="color:var(--text-muted);font-size:11px;">${escapeHtml(descFn(it))}</div></div>
               </label>`
             )
@@ -5128,6 +5304,15 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
       ),
     ].join("") || `<div style="color:var(--text-muted);font-size:12.5px;">您当前暂无可勾选的授权资产，请联系管理员分配。</div>`;
 
+  const skillCheckHtml = skillCats.length
+    ? skillCats
+        .map((cat) => {
+          const chk = isCustomSkill ? tokSkillSet.has(String(cat).toLowerCase()) : true;
+          return `<label class="check-card"><input type="checkbox" class="pt-tok-skill-cat" value="${escapeHtml(cat)}" onchange="updatePortalTokenModalPreview()" ${chk ? "checked" : ""} /><div><strong>${escapeHtml(cat)}</strong></div></label>`;
+        })
+        .join("")
+    : `<div style="color:var(--text-muted);font-size:12px;">暂无可选运维 SOP 类别</div>`;
+
   const ttlOptions = isEdit
     ? `
       <option value="keep" selected>保持当前有效期不变${tok.expires_at ? `（至 ${escapeHtml(tok.expires_at)}）` : "（长期有效）"}</option>
@@ -5144,48 +5329,83 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
     `;
 
   openModal(
-    isEdit ? `编辑个人 MCP 令牌授权: ${tok.name}` : "自助创建个人专属 MCP 接入令牌",
+    isEdit ? `编辑个人 MCP 令牌授权范围: ${tok.name}` : "创建个人 MCP 接入令牌（1:1 专属 / 1:N 组合）",
     `
-    <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
-      零越权安全机制：个人令牌自动绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，最高风险等级不超过 <strong>${escapeHtml(effRisk)}</strong>；仅可访问您勾选的授权资产及其对应的运维 SOP。
+    <div class="login-arch-note" style="margin-top:0;margin-bottom:12px;">
+      零越权安全边界：令牌自动绑定实名账号 <code>${escapeHtml(u.username || "")}</code>，面向智能体与面向人员均遵循同等安全策略（最高风险等级不超过 <strong>${escapeHtml(effRisk)}</strong>）。
     </div>
     <div class="form-row">
       <div class="form-group">
-        <label>令牌标识名称（用于区分不同 AI 客户端或用途）</label>
-        <input type="text" id="pt-tok-name" value="${escapeHtml(initName)}" placeholder="如 Cursor办公本 / ClaudeCode排障助手" />
+        <label>令牌名称（用于标识用途或客户端）</label>
+        <input type="text" id="pt-tok-name" value="${escapeHtml(initName)}" placeholder="如 Cursor排障助手 / 张三个人CLI" />
       </div>
       <div class="form-group">
-        <label>该令牌允许的最高操作风险等级</label>
-        <select id="pt-tok-risk">${riskOptions}</select>
-      </div>
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>令牌访问资产范围策略</label>
-        <select id="pt-tok-scope-mode" onchange="onPortalTokenScopeModeChange()">
-          <option value="subset" ${defaultScopeMode === "subset" ? "selected" : ""}>仅限下方勾选的指定业务系统 / MCP / 数据库 / 设备（推荐最小权限）</option>
-          <option value="all" ${defaultScopeMode === "all" ? "selected" : ""}>跟随本人全部已授权资产（含后续管理员新增授权）</option>
+        <label>使用主体类型（同等级权限，仅区分标识与审计）</label>
+        <select id="pt-tok-principal" onchange="updatePortalTokenModalPreview()">
+          <option value="agent" ${initPrincipal === "agent" ? "selected" : ""}>🤖 面向智能体（Claude Code / Cursor / Dify 等）</option>
+          <option value="human" ${initPrincipal === "human" ? "selected" : ""}>👤 面向个人使用（个人 CLI / 调试脚本）</option>
         </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>允许的最高操作风险等级</label>
+        <select id="pt-tok-risk" onchange="updatePortalTokenModalPreview()">${riskOptions}</select>
       </div>
       <div class="form-group">
         <label>令牌有效期</label>
         <select id="pt-tok-ttl">${ttlOptions}</select>
       </div>
     </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>资产绑定模式（1对1 / 1对多 / 全量继承）</label>
+        <select id="pt-tok-scope-mode" onchange="onPortalTokenScopeModeChange()">
+          <option value="subset" ${defaultScopeMode === "subset" ? "selected" : ""}>显式勾选绑定（单选即 1:1 专属，多选即 1:N 组合，推荐）</option>
+          <option value="all" ${defaultScopeMode === "all" ? "selected" : ""}>全量继承（* — 跟随本人全部已授权资产及后续新增授权）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>运维 SOP（Skills）可见范围</label>
+        <select id="pt-tok-skill-mode" onchange="onPortalTokenSkillModeChange()">
+          <option value="follow" ${defaultSkillMode === "follow" ? "selected" : ""}>自动跟随所选资产类别（推荐）</option>
+          <option value="custom" ${defaultSkillMode === "custom" ? "selected" : ""}>手动勾选收敛指定 SOP 类别</option>
+        </select>
+      </div>
+    </div>
     <div id="pt-tok-subset-box" class="form-group ${defaultScopeMode === "subset" ? "" : "hidden"}">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <label style="margin:0;">勾选该令牌允许访问的个人授权资产子集</label>
-        <div style="display:flex;gap:6px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+        <label style="margin:0;">勾选该令牌可访问的管理员授权资产（支持 1:1 或 1:N 组合）</label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="text" id="pt-tok-subset-search" placeholder="过滤资产..." oninput="filterPortalTokenSubset()" style="width:150px;padding:4px 8px;font-size:12px;" />
           <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(true)">全选</button>
           <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(false)">清空</button>
         </div>
       </div>
       ${subsetHtml}
     </div>
-    <div class="form-group">
-      <label>用途备注（可选）</label>
-      <input type="text" id="pt-tok-desc" value="${escapeHtml(tok?.description || "")}" placeholder="如 日常业务系统接口查询与数据库只读排障" />
+    <div id="pt-tok-skill-box" class="form-group ${defaultSkillMode === "custom" ? "" : "hidden"}">
+      <label>手动收敛允许智能体读取的运维 SOP 类别（留空则完全禁用 SOP）</label>
+      <div class="check-grid">${skillCheckHtml}</div>
     </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>用途备注（可选）</label>
+        <input type="text" id="pt-tok-desc" value="${escapeHtml(tok?.description || "")}" placeholder="如 仅用于 WS-AD204 日常状态巡检" />
+      </div>
+      ${
+        isEdit
+          ? `<div class="form-group">
+               <label>令牌启停状态</label>
+               <select id="pt-tok-enabled" ${tok.admin_frozen ? "disabled" : ""}>
+                 <option value="1" ${tok.enabled ? "selected" : ""}>启用中</option>
+                 <option value="0" ${!tok.enabled ? "selected" : ""}>暂停使用</option>
+               </select>
+             </div>`
+          : ""
+      }
+    </div>
+    <div id="pt-tok-live-preview" class="panel-box" style="padding:10px 12px;margin-bottom:12px;"></div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" onclick="submitPersonalTokenForm(${isEdit ? tok.id : "null"})">${isEdit ? "保存授权修改" : "立即创建并生成密钥"}</button>
@@ -5193,6 +5413,7 @@ function _openPersonalTokenModal(editTokenId = null, preselect = null) {
     `,
     true
   );
+  updatePortalTokenModalPreview();
 }
 
 window.submitPersonalTokenForm = async function (editTokenId = null) {
@@ -5201,9 +5422,11 @@ window.submitPersonalTokenForm = async function (editTokenId = null) {
     showToast("请输入至少 2 个字符的令牌名称");
     return;
   }
+  const principal_type = document.getElementById("pt-tok-principal")?.value || "agent";
   const max_risk_level = document.getElementById("pt-tok-risk")?.value || "L1";
   const ttlRaw = document.getElementById("pt-tok-ttl")?.value ?? "30";
   const scopeMode = document.getElementById("pt-tok-scope-mode")?.value || "subset";
+  const skillMode = document.getElementById("pt-tok-skill-mode")?.value || "follow";
   const description = document.getElementById("pt-tok-desc")?.value.trim() || "";
 
   let allowed_asset_ids = ["*"];
@@ -5217,15 +5440,26 @@ window.submitPersonalTokenForm = async function (editTokenId = null) {
     }
   }
 
+  let allowed_skill_categories = ["*"];
+  if (skillMode === "custom") {
+    allowed_skill_categories = Array.from(document.querySelectorAll(".pt-tok-skill-cat:checked")).map((el) => el.value);
+  }
+
   try {
     if (editTokenId) {
       const patchBody = {
         name,
+        principal_type,
         max_risk_level,
         allowed_asset_ids,
         allowed_mcp_tools,
+        allowed_skill_categories,
         description,
       };
+      const enEl = document.getElementById("pt-tok-enabled");
+      if (enEl && !enEl.disabled) {
+        patchBody.enabled = enEl.value === "1";
+      }
       if (ttlRaw !== "keep") {
         patchBody.expires_in_days = Number(ttlRaw);
       }
@@ -5241,9 +5475,11 @@ window.submitPersonalTokenForm = async function (editTokenId = null) {
         method: "POST",
         body: JSON.stringify({
           name,
+          principal_type,
           max_risk_level,
           allowed_asset_ids,
           allowed_mcp_tools,
+          allowed_skill_categories,
           expires_in_days: Number(ttlRaw),
           description,
         }),
@@ -5327,9 +5563,69 @@ window.copyPreText = function (id) {
   showToast("MCP 接入配置已复制到剪贴板");
 };
 
-window.showPersonalTokenConnectModal = function (tokenId) {
+window.showPersonalTokenConnectModal = async function (tokenId) {
   const tok = cachedPortalTokens.find((x) => x.id === tokenId);
-  renderPersonalTokenSecretModal(tok ? tok.name : `#${tokenId}`, "", "个人专属 Token 客户端接入指南");
+  try {
+    const pv = await portalFetch(`/api/portal/tokens/${tokenId}/preview`);
+    const baseUrl = window.location.origin;
+    const mcpJson = JSON.stringify(pv.mcp_config_json, null, 2);
+    const assetsHtml = (pv.bound_assets || []).length
+      ? pv.bound_assets
+          .map((a) => `<span class="pill pill-l1" style="font-size:11px;">#${a.id} ${escapeHtml(a.name)} (${escapeHtml(a.protocol)})</span>`)
+          .join(" ")
+      : '<span style="color:var(--text-muted);font-size:12px;">无绑定设备/数据库/系统资产</span>';
+    const mcpsHtml = (pv.bound_mcp_servers || []).length
+      ? pv.bound_mcp_servers.map((m) => `<span class="pill pill-proto" style="font-size:11px;">${escapeHtml(m.name)} (${escapeHtml(m.slug)})</span>`).join(" ")
+      : "";
+    const toolsHtml = (pv.available_mcp_tools || [])
+      .map((t) => `<code style="font-size:11.5px;">${escapeHtml(t.name)}</code>`)
+      .join(" ");
+    const skillsHtml = (pv.available_skills || []).length
+      ? pv.available_skills
+          .map(
+            (s) =>
+              `<button type="button" class="org-mini-btn" onclick="viewPortalSkill('${escapeHtml(s.slug)}')" title="${escapeHtml(s.description || "")}">[${escapeHtml(s.category)}] ${escapeHtml(s.title)}</button>`
+          )
+          .join(" ")
+      : '<span style="color:var(--text-muted);font-size:12px;">该令牌当前无可读取运维 SOP</span>';
+
+    openModal(
+      `令牌能力与接入配置: ${pv.token?.name || tok?.name || "#" + tokenId}`,
+      `
+      <div class="form-group">
+        <label>生效绑定资产与 MCP 服务</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${assetsHtml} ${mcpsHtml}</div>
+      </div>
+      <div class="form-group">
+        <label>该令牌实际可调用 MCP 工具 (${(pv.available_mcp_tools || []).length} 项)</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${toolsHtml || '<span style="color:var(--text-muted);font-size:12px;">无可用工具</span>'}</div>
+      </div>
+      <div class="form-group">
+        <label>该令牌实际可见运维 SOP (${(pv.available_skills || []).length} 篇，点击可查阅原文)</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${skillsHtml}</div>
+      </div>
+      <div class="form-group">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <label style="margin:0;">标准 MCP 客户端接入配置 (mcp.json)</label>
+          <button class="btn btn-secondary btn-sm" onclick="copyPreText('pt-mcp-cfg-pre')">一键复制配置</button>
+        </div>
+        <pre id="pt-mcp-cfg-pre" class="portal-code-box">${escapeHtml(mcpJson)}</pre>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label>接入端点</label>
+        <div class="portal-code-box">Streamable HTTP : ${escapeHtml(baseUrl)}/mcp
+HTTP + SSE      : ${escapeHtml(baseUrl)}/mcp/sse</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal();openEditPersonalTokenModal(${tokenId})">编辑此令牌授权</button>
+        <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+      </div>
+      `,
+      true
+    );
+  } catch (_err) {
+    renderPersonalTokenSecretModal(tok ? tok.name : `#${tokenId}`, "", "个人专属 Token 客户端接入指南");
+  }
 };
 
 window.rotatePersonalToken = async function (tokenId) {

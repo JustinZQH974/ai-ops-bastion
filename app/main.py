@@ -2684,6 +2684,7 @@ def update_agent(
         c = dict(row)
 
         new_enabled = (1 if req.enabled else 0) if req.enabled is not None else c["enabled"]
+        new_frozen = (0 if req.enabled else 1) if req.enabled is not None else int(c.get("admin_frozen") or 0)
         new_rate = req.rate_limit_per_min if req.rate_limit_per_min is not None else c["rate_limit_per_min"]
         new_appr = (1 if req.require_l3_approval else 0) if req.require_l3_approval is not None else c["require_l3_approval"]
         new_mfa = req.mfa_policy if req.mfa_policy is not None else c.get("mfa_policy", "inherit")
@@ -2695,7 +2696,7 @@ def update_agent(
             UPDATE agents SET
                 require_l3_approval = ?,
                 mfa_policy = ?, mfa_recipient = ?,
-                rate_limit_per_min = ?, enabled = ?, description = ?
+                rate_limit_per_min = ?, enabled = ?, admin_frozen = ?, description = ?
             WHERE id = ?
             """,
             (
@@ -2704,6 +2705,7 @@ def update_agent(
                 new_rec,
                 new_rate,
                 new_enabled,
+                new_frozen,
                 new_desc,
                 agent_id,
             ),

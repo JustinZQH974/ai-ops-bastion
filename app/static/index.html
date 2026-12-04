@@ -130,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v2.0.2</span>
+            <span id="sidebar-version" class="version-pill">v2.1.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -1610,7 +1610,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人门户工作台</span>
-            <span id="portal-version-pill" class="version-pill">v2.0.2</span>
+            <span id="portal-version-pill" class="version-pill">v2.1.0</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">访问个人业务系统 · 查看授权 MCP / 数据库 / 设备资产 · 自助创建 MCP 接入令牌</div>
         </div>
@@ -1680,39 +1680,52 @@
 
       <div class="settings-subnav" role="tablist">
         <button type="button" class="settings-tab-btn portal-subtab-btn active" data-ptab="systems" onclick="switchPortalTab('systems')">
-          我的业务系统与授权资产
+          我的授权资产
         </button>
         <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="tokens" onclick="switchPortalTab('tokens')">
-          我的 MCP 接入令牌（自助创建）
-        </button>
-        <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="caps" onclick="switchPortalTab('caps')">
-          可用 MCP 工具与运维 SOP
+          我的 MCP 令牌
         </button>
         <button type="button" class="settings-tab-btn portal-subtab-btn" data-ptab="logs" onclick="switchPortalTab('logs')">
-          我的个人调用审计记录
+          个人调用审计
         </button>
       </div>
 
-      <!-- Portal Pane 1 (Default Landing): 我的业务系统与授权资产 -->
+      <!-- Portal Pane 1 (Default Landing): 我的授权资产 -->
       <div id="pt-pane-systems" class="portal-pane">
-        <div class="panel-box">
+        <div class="panel-box" style="padding:12px 16px;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;" id="pt-asset-cat-pills">
+              <button type="button" class="asset-group-pill active" data-pcat="all" onclick="setPortalAssetCategoryFilter('all')">全部资产</button>
+              <button type="button" class="asset-group-pill" data-pcat="system" onclick="setPortalAssetCategoryFilter('system')">业务系统</button>
+              <button type="button" class="asset-group-pill" data-pcat="mcp" onclick="setPortalAssetCategoryFilter('mcp')">MCP 服务</button>
+              <button type="button" class="asset-group-pill" data-pcat="database" onclick="setPortalAssetCategoryFilter('database')">数据库</button>
+              <button type="button" class="asset-group-pill" data-pcat="device" onclick="setPortalAssetCategoryFilter('device')">设备主机</button>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="pt-asset-search" placeholder="搜索资产名称 / 地址 / 域..." oninput="filterPortalAssets()" style="min-width:220px;" />
+              <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal()">+ 组合创建 1:N 令牌</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="pt-sec-system" class="panel-box">
           <div class="panel-title">
             <div>
               <span>我的个人业务系统（管理员授权给您或所属部门的业务系统入口）</span>
               <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px;">
-                可直接点击「进入业务系统」一键访问；标有「支持 MCP API」的业务系统可通过您创建的个人 MCP 令牌供智能体安全调用
+                可直接点击「进入业务系统」一键访问；标有「支持 MCP API」的业务系统可一键签发 1:1 专属或 1:N 组合 MCP 令牌
               </div>
             </div>
           </div>
           <div id="pt-systems-grid" class="biz-systems-grid"></div>
         </div>
 
-        <div class="panel-box">
+        <div id="pt-sec-mcp" class="panel-box">
           <div class="panel-title">
             <div>
               <span>我获批接入的 MCP 服务资产</span>
               <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px;">
-                创建个人 MCP 接入令牌后，您的 AI 客户端将自动获得以下授权 MCP 服务的工具调用权限
+                可为单个 MCP 服务快捷签发 1:1 专属令牌，或在「我的 MCP 令牌」中将多个资产组合绑定到同一令牌
               </div>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" onclick="openCreatePersonalTokenModal()">+ 创建 MCP 令牌</button>
@@ -1720,7 +1733,7 @@
           <div id="pt-mcp-servers-grid" class="biz-systems-grid"></div>
         </div>
 
-        <div class="panel-box">
+        <div id="pt-sec-infra" class="panel-box">
           <div class="panel-title">
             <span>我获批可访问的数据库与基础设施设备资产清单</span>
           </div>
@@ -1733,8 +1746,8 @@
                   <th>资产大类 / 协议</th>
                   <th>连接地址与端口</th>
                   <th>所属安全域</th>
-                  <th>授权来源 / JIT 有效期</th>
-                  <th>用途说明</th>
+                  <th>授权来源 / 已绑定令牌</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody id="pt-assets-tbody"></tbody>
@@ -1743,27 +1756,40 @@
         </div>
       </div>
 
-      <!-- Portal Pane 2: 我的 MCP 接入令牌（自助创建与配置） -->
+      <!-- Portal Pane 2: 我的 MCP 令牌（自助创建、1:1/1:N 绑定与在线授权编辑） -->
       <div id="pt-pane-tokens" class="portal-pane hidden">
         <div class="panel-box">
           <div class="panel-title">
             <div>
-              <span>我自行创建的 MCP 接入令牌（明文密钥仅本人生成时可见，支持按资产子集与有效期收敛）</span>
+              <span>我自行创建的 MCP 接入令牌（支持面向智能体 / 面向人员、1:1 专属与 1:N 组合绑定、随时增删收敛范围）</span>
               <div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px;">
-                可直接填入 Claude Code、Cursor、Cline、Antigravity、Dify 等智能体客户端，所有调用自动绑定您的个人权限并记入等保 2.0 审计链
+                明文密钥仅创建/轮换时可见；点击「编辑授权」可随时增加或收敛资产、调整风险等级（不超本人上限）与运维 SOP 范围
               </div>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal()">+ 创建新 MCP 令牌</button>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="pt-tok-principal-filter" onchange="renderPortalTokensTable()" style="width:auto;min-width:125px;">
+                <option value="all">全部主体</option>
+                <option value="agent">仅智能体</option>
+                <option value="human">仅人员使用</option>
+              </select>
+              <select id="pt-tok-binding-filter" onchange="renderPortalTokensTable()" style="width:auto;min-width:130px;">
+                <option value="all">全部绑定模式</option>
+                <option value="one_to_one">1:1 专属绑定</option>
+                <option value="one_to_many">1:N 组合绑定</option>
+                <option value="all_inherit">全量继承 (*)</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" onclick="openCreatePersonalTokenModal()">+ 创建新 MCP 令牌</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>ID</th>
-                  <th>令牌名称 / 用途备注</th>
+                  <th>令牌名称 / 主体 / 备注</th>
                   <th>凭证前缀</th>
-                  <th>允许最高等级</th>
-                  <th>限定资产与 MCP 范围</th>
+                  <th>最高等级</th>
+                  <th>绑定模式与授权范围</th>
                   <th>有效期 / 到期时间</th>
                   <th>最后活跃时间</th>
                   <th>状态</th>
@@ -1776,54 +1802,17 @@
         </div>
       </div>
 
-      <!-- Portal Pane 3: 我的授权 MCP 工具与 Skill -->
-      <div id="pt-pane-caps" class="portal-pane hidden">
-        <div class="panel-box">
-          <div class="panel-title">
-            <span>我获批可调用的堡垒机 MCP 工具列表</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>MCP 工具名称</th>
-                  <th>支持入参</th>
-                  <th>功能说明</th>
-                </tr>
-              </thead>
-              <tbody id="pt-tools-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="panel-box">
-          <div class="panel-title">
-            <span>我可查阅与注入智能体的集中式运维 Skill (SOP 规范)</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Skill 标识 (Slug)</th>
-                  <th>SOP 标题</th>
-                  <th>适用领域</th>
-                  <th>规范摘要</th>
-                  <th>更新时间</th>
-                  <th>查阅</th>
-                </tr>
-              </thead>
-              <tbody id="pt-skills-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <!-- Portal Pane 4: 我的个人调用审计记录 -->
+      <!-- Portal Pane 3: 我的个人调用审计记录 -->
       <div id="pt-pane-logs" class="portal-pane hidden">
         <div class="panel-box">
           <div class="panel-title">
             <span>我的个人智能体调用与登录审计流水（最近 60 条）</span>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="loadPortalMyLogs()">刷新记录</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="pt-logs-token-filter" onchange="renderPortalFilteredLogs()" style="width:auto;min-width:180px;">
+                <option value="">全部个人令牌与登录记录</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="loadPortalMyLogs()">刷新记录</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>

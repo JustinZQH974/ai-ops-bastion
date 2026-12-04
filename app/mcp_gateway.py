@@ -485,8 +485,10 @@ def _agent_allowed_skills(
     dir_user: Optional[Dict[str, Any]] = None,
     category_filter: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    allowed_cats = agent.get("allowed_skill_categories") or ["*"]
-    user_cats = (dir_user.get("allowed_skill_categories") or ["*"]) if dir_user else ["*"]
+    raw_allowed_cats = agent.get("allowed_skill_categories")
+    allowed_cats = ["*"] if raw_allowed_cats is None else raw_allowed_cats
+    raw_user_cats = dir_user.get("allowed_skill_categories") if dir_user else ["*"]
+    user_cats = ["*"] if raw_user_cats is None else raw_user_cats
     scoped_asset_cats = _compute_scoped_skill_categories(agent, dir_user=dir_user)
 
     conn = get_conn()

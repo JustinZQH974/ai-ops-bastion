@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.0.2"
+        assert h.json()["version"] == "2.1.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -989,7 +989,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.0.2"
+        assert data["version"] == "v2.1.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1567,9 +1567,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.0.2"
-        assert len(about_json["release_notes"]) >= 21
-        assert about_json["release_notes"][0]["version"] == "v2.0.2"
+        assert about_json["tag"] == "v2.1.0"
+        assert len(about_json["release_notes"]) >= 22
+        assert about_json["release_notes"][0]["version"] == "v2.1.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -2029,8 +2029,7 @@ def test_v130_employee_portal_login_view_grants_and_self_service_personal_token(
             'id="portal-view"',
             'id="pt-tokens-tbody"',
             'id="pt-assets-tbody"',
-            'id="pt-tools-tbody"',
-            'id="pt-skills-tbody"',
+            'id="pt-logs-tbody"',
         ):
             assert dom_id in html_doc
 
@@ -3990,5 +3989,153 @@ def test_v202_personal_token_asset_skill_scoping_and_portal_token_edit():
         app_js = client.get("/static/app.js").text
         assert "openEditPersonalTokenModal" in app_js
         assert "submitPersonalTokenForm" in app_js
+
+
+def test_v210_portal_workbench_redesign_principal_type_bindings_and_scope_editing():
+    """Verify v2.1.0 personal portal workbench redesign:
+    1) Principal type ('agent' vs 'human') with equal permission ceiling.
+    2) 1:1 exclusive binding vs 1:N multi-asset binding vs '*' full inherit binding_mode.
+    3) Expanding & shrinking bound assets, risk level, and allowed_skill_categories (including [] to disable SOPs).
+    4) Self-pause/resume vs admin_frozen protection (employee cannot unfreeze admin-frozen token).
+    5) GET /api/portal/tokens/{id}/preview & enriched /api/portal/my-grants asset_token_bindings.
+    """
+    from app.auth import create_portal_user_jwt
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Create Windows and Linux assets
+        a_win = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "v210-WS-AD01",
+                "category": "windows",
+                "host": "192.0.2.210",
+                "port": 5985,
+                "protocol": "winrm",
+                "zone": "prod",
+                "credentials": {"username": "ops", "password": "DummyWinPass#1"},
+            },
+        ).json()
+        a_lnx = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "v210-LNX-APP01",
+                "category": "linux",
+                "host": "192.0.2.211",
+                "port": 22,
+                "protocol": "ssh",
+                "zone": "prod",
+                "credentials": {"username": "ops", "password": "DummyLnxPass#1"},
+            },
+        ).json()
+
+        u_obj = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "wb.tester",
+                "display_name": "Workbench Tester",
+                "identity_source": "ad",
+                "department": "基础架构组",
+                "email": "wb.tester@corp.example.com",
+                "max_risk_level": "L2",
+                "allowed_mcp_tools": [],
+                "allowed_asset_ids": [a_win["id"], a_lnx["id"]],
+            },
+        ).json()
+
+        portal_hdr = {"Authorization": f"Bearer {create_portal_user_jwt(u_obj)}"}
+
+        # 2. Create 1:1 token for 'human' principal with L2 (same ceiling as agent)
+        t_human = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={
+                "name": "个人CLI-AD巡检",
+                "principal_type": "human",
+                "max_risk_level": "L2",
+                "allowed_asset_ids": [a_win["id"]],
+                "allowed_mcp_tools": [],
+                "expires_in_days": 30,
+            },
+        )
+        assert t_human.status_code == 201, t_human.text
+        th_data = t_human.json()
+        assert th_data["principal_type"] == "human"
+        assert th_data["binding_mode"] == "one_to_one"
+        assert th_data["max_risk_level"] == "L2"
+
+        # Verify my-grants includes asset_token_bindings
+        grants = client.get("/api/portal/my-grants", headers=portal_hdr).json()
+        assert str(a_win["id"]) in grants["asset_token_bindings"]
+        assert grants["asset_token_bindings"][str(a_win["id"])][0]["principal_type"] == "human"
+        assert "windows" in grants["skill_categories"]
+
+        # 3. Preview endpoint returns 1 asset + windows SOPs
+        pv1 = client.get(f"/api/portal/tokens/{th_data['id']}/preview", headers=portal_hdr).json()
+        assert [a["id"] for a in pv1["bound_assets"]] == [a_win["id"]]
+        assert {s["category"] for s in pv1["available_skills"]} == {"windows"}
+
+        # 4. Expand to 1:N (both assets), switch principal_type to 'agent', shrink risk to L1, and disable SOPs ([])
+        upd = client.put(
+            f"/api/portal/tokens/{th_data['id']}",
+            headers=portal_hdr,
+            json={
+                "name": "智能体双机只读令牌",
+                "principal_type": "agent",
+                "max_risk_level": "L1",
+                "allowed_asset_ids": [a_win["id"], a_lnx["id"]],
+                "allowed_mcp_tools": [],
+                "allowed_skill_categories": [],
+            },
+        )
+        assert upd.status_code == 200, upd.text
+        upd_d = upd.json()
+        assert upd_d["principal_type"] == "agent"
+        assert upd_d["binding_mode"] == "one_to_many"
+        assert upd_d["max_risk_level"] == "L1"
+
+        mcp_hdr = {"Authorization": f"Bearer {th_data['plain_token']}"}
+        skills_empty = json.loads(
+            client.post(
+                "/mcp",
+                headers=mcp_hdr,
+                json={"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "bastion_list_skills", "arguments": {}}},
+            ).json()["result"]["content"][0]["text"]
+        )["skills"]
+        assert skills_empty == []
+
+        # 5. Switch to '*' full inherit & restore SOPs
+        upd_all = client.put(
+            f"/api/portal/tokens/{th_data['id']}",
+            headers=portal_hdr,
+            json={
+                "allowed_asset_ids": ["*"],
+                "allowed_mcp_tools": ["*"],
+                "allowed_skill_categories": ["*"],
+            },
+        ).json()
+        assert upd_all["binding_mode"] == "all"
+
+        # 6. Employee self-pause and resume works, but admin_frozen blocks employee resume
+        assert client.put(f"/api/portal/tokens/{th_data['id']}", headers=portal_hdr, json={"enabled": False}).json()["enabled"] is False
+        assert client.put(f"/api/portal/tokens/{th_data['id']}", headers=portal_hdr, json={"enabled": True}).json()["enabled"] is True
+
+        client.put(f"/api/agents/{th_data['id']}", headers=admin_hdr, json={"enabled": False})
+        blk_resume = client.put(f"/api/portal/tokens/{th_data['id']}", headers=portal_hdr, json={"enabled": True})
+        assert blk_resume.status_code == 403
+
+        # 7. UI checks for 3-tab workbench
+        html_doc = client.get("/").text
+        js_doc = client.get("/static/app.js").text
+        assert 'id="pt-asset-cat-pills"' in html_doc
+        assert 'id="pt-tok-principal-filter"' in html_doc
+        assert 'id="pt-pane-caps"' not in html_doc
+        assert "updatePortalTokenModalPreview" in js_doc
+
 
 

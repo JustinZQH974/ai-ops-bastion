@@ -188,7 +188,7 @@ def freeze_compromised_agent(agent_id: int, freeze_reason: str) -> None:
     conn = get_conn()
     try:
         conn.execute(
-            "UPDATE agents SET enabled = 0, description = ? WHERE id = ?",
+            "UPDATE agents SET enabled = 0, admin_frozen = 1, description = ? WHERE id = ?",
             (f"[已自动熔断冻结] {freeze_reason}"[:250], agent_id),
         )
         conn.commit()

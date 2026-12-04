@@ -564,6 +564,8 @@ def init_db() -> None:
             ("allowed_mcp_tools", "TEXT NOT NULL DEFAULT '[\"*\"]'"),
             ("expires_epoch", "INTEGER NOT NULL DEFAULT 0"),
             ("expires_at", "TEXT NOT NULL DEFAULT ''"),
+            ("principal_type", "TEXT NOT NULL DEFAULT 'agent'"),
+            ("admin_frozen", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col_name not in agent_cols:
                 conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_def}")
@@ -724,8 +726,16 @@ def serialize_agent(row: sqlite3.Row) -> Dict[str, Any]:
     d["expires_at"] = str(d.get("expires_at") or "")
     d["is_expired"] = bool(exp_ep > 0 and int(time.time()) >= exp_ep)
     d["enabled"] = bool(d.get("enabled"))
+    d["admin_frozen"] = bool(d.get("admin_frozen"))
     d["require_l3_approval"] = bool(d.get("require_l3_approval"))
     d["require_user_match"] = bool(d.get("require_user_match"))
+    ptype = str(d.get("principal_type") or "agent").strip().lower()
+    d["principal_type"] = ptype if ptype in ("agent", "human") else "agent"
+
+    is_all = ("*" in d["allowed_asset_ids"]) or ("*" in d["allowed_mcp_tools"])
+    bound_mcp_count = len([x for x in d["allowed_mcp_tools"] if str(x).startswith("mcp_server:")])
+    bound_count = len(d["allowed_asset_ids"]) + bound_mcp_count
+    d["binding_mode"] = "all" if is_all else ("one_to_one" if bound_count == 1 else "one_to_many")
     return d
 
 
