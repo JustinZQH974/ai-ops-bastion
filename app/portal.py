@@ -77,6 +77,7 @@ class PersonalTokenUpdateRequest(BaseModel):
     max_risk_level: Optional[str] = Field(default=None, pattern="^(L1|L2|L3)$")
     allowed_asset_ids: Optional[List[Any]] = None
     allowed_mcp_tools: Optional[List[str]] = None
+    expires_in_days: Optional[int] = Field(default=None, ge=0, le=3650)
     description: Optional[str] = Field(default=None, max_length=200)
     enabled: Optional[bool] = None
 
@@ -691,6 +692,7 @@ def portal_rotate_personal_token(
 def portal_update_personal_token(
     token_id: int,
     req: PersonalTokenUpdateRequest,
+    request: Request,
     me: Dict[str, Any] = Depends(require_portal_user),
 ):
     conn = get_conn()
@@ -726,20 +728,55 @@ def portal_update_personal_token(
             else (cur.get("allowed_mcp_tools") or '["*"]')
         )
 
+        new_exp_epoch = int(cur.get("expires_epoch") or 0)
+        new_exp_at = str(cur.get("expires_at") or "")
+        if req.expires_in_days is not None:
+            exp_days = int(req.expires_in_days)
+            new_exp_epoch = (int(time.time()) + exp_days * 86400) if exp_days > 0 else 0
+            new_exp_at = (
+                datetime.fromtimestamp(new_exp_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if new_exp_epoch > 0
+                else ""
+            )
+
         conn.execute(
             """
             UPDATE agents SET
                 name = ?, max_risk_level = ?, allowed_asset_ids = ?, allowed_mcp_tools = ?,
-                description = ?, enabled = ?
+                expires_epoch = ?, expires_at = ?, description = ?, enabled = ?
             WHERE id = ? AND bound_user_id = ?
             """,
-            (new_name, new_risk, new_assets_json, new_mcps_json, new_desc, new_en, token_id, me["id"]),
+            (
+                new_name,
+                new_risk,
+                new_assets_json,
+                new_mcps_json,
+                new_exp_epoch,
+                new_exp_at,
+                new_desc,
+                new_en,
+                token_id,
+                me["id"],
+            ),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM agents WHERE id = ?", (token_id,)).fetchone()
-        return serialize_agent(updated)
+        data = serialize_agent(updated)
     finally:
         conn.close()
+
+    record_audit_log(
+        event_category="iam_rbac",
+        agent_id=token_id,
+        agent_name=f"员工:{me['username']} ({me['display_name']})",
+        tool_name="portal_token_update",
+        action_summary=f"普通用户更新个人 MCP Token [{new_name}] 授权范围与配置 (等级={new_risk}, 启用={bool(new_en)})",
+        risk_level="L1",
+        decision="allowed",
+        status_code=200,
+        client_ip=request.client.host if request.client else "",
+    )
+    return data
 
 
 @portal_router.delete("/tokens/{token_id}")

@@ -4899,6 +4899,7 @@ function renderPortalTokensTable() {
         <td class="mono" style="font-size:12px;">${escapeHtml(t.last_used_at || "尚未使用")}</td>
         <td>${stHtml}</td>
         <td style="white-space:nowrap;">
+          <button class="btn btn-primary btn-sm" onclick="openEditPersonalTokenModal(${t.id})">编辑授权</button>
           <button class="btn btn-secondary btn-sm" onclick="showPersonalTokenConnectModal(${t.id})">接入配置</button>
           <button class="btn btn-secondary btn-sm" onclick="rotatePersonalToken(${t.id})">轮换密钥</button>
           <button class="btn btn-secondary btn-sm" onclick="togglePersonalToken(${t.id}, ${!t.enabled})">${t.enabled ? "停用" : "启用"}</button>
@@ -5011,12 +5012,28 @@ window.loadPortalMyLogs = async function () {
 };
 
 window.onPortalTokenScopeModeChange = function () {
-  const mode = document.getElementById("pt-tok-scope-mode")?.value || "all";
+  const mode = document.getElementById("pt-tok-scope-mode")?.value || "subset";
   document.getElementById("pt-tok-subset-box")?.classList.toggle("hidden", mode !== "subset");
 };
 
+window.toggleAllPortalTokenChecks = function (checked) {
+  document.querySelectorAll(".pt-tok-asset, .pt-tok-mcp").forEach((el) => {
+    el.checked = !!checked;
+  });
+};
+
 window.openCreatePersonalTokenModal = function (preselect = null) {
+  _openPersonalTokenModal(null, preselect);
+};
+
+window.openEditPersonalTokenModal = function (tokenId) {
+  _openPersonalTokenModal(tokenId, null);
+};
+
+function _openPersonalTokenModal(editTokenId = null, preselect = null) {
   const u = currentPortalUser || {};
+  const tok = editTokenId ? cachedPortalTokens.find((x) => x.id === editTokenId) : null;
+  const isEdit = !!tok;
   const effRisk = u.effective_max_risk_level || u.max_risk_level || "L1";
   const maxOrd = { L1: 1, L2: 2, L3: 3 }[effRisk] || 1;
   const mySystems = (cachedPortalGrants?.authorized_business_systems || []).filter((s) => s.api_enabled);
@@ -5025,12 +5042,35 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
   const myDevs = cachedPortalGrants?.authorized_devices || [];
 
   const isSubsetPre = !!(preselect && (preselect.assetId || preselect.mcpSlug));
-  const initName = preselect?.suggestedName || "";
+  let initName = preselect?.suggestedName || "";
+  if (isEdit) {
+    const prefixTag = `[${u.username || ""}] `;
+    initName = tok.name.startsWith(prefixTag) ? tok.name.slice(prefixTag.length) : tok.name;
+  }
+  const initRisk = isEdit ? tok.max_risk_level || "L1" : "L1";
+
+  const tokAssetIds = new Set((tok?.allowed_asset_ids || []).map(String));
+  const tokMcpTools = new Set((tok?.allowed_mcp_tools || []).map(String));
+  const isEditAll = isEdit && tokAssetIds.has("*") && tokMcpTools.has("*");
+  const defaultScopeMode = isEdit ? (isEditAll ? "all" : "subset") : "subset";
+
+  const totalSelectable = myMcps.length + mySystems.length + myDbs.length + myDevs.length;
+
+  const isAssetChecked = (a) => {
+    if (isEdit) return tokAssetIds.has("*") || tokAssetIds.has(String(a.id));
+    if (isSubsetPre) return preselect?.assetId === a.id;
+    return totalSelectable === 1;
+  };
+  const isMcpChecked = (m) => {
+    if (isEdit) return tokMcpTools.has("*") || tokMcpTools.has(`mcp_server:${m.slug}`);
+    if (isSubsetPre) return preselect?.mcpSlug === m.slug;
+    return totalSelectable === 1;
+  };
 
   const riskOptions = [
-    `<option value="L1">L1 — 仅允许只读巡检与查询（最安全推荐）</option>`,
-    maxOrd >= 2 ? `<option value="L2">L2 — 允许网络诊断与中风险调用</option>` : "",
-    maxOrd >= 3 ? `<option value="L3">L3 — 允许发起受控变更（仍受四眼复核约束）</option>` : "",
+    `<option value="L1" ${initRisk === "L1" ? "selected" : ""}>L1 — 仅允许只读巡检与查询（最安全推荐）</option>`,
+    maxOrd >= 2 ? `<option value="L2" ${initRisk === "L2" ? "selected" : ""}>L2 — 允许网络诊断与中风险调用</option>` : "",
+    maxOrd >= 3 ? `<option value="L3" ${initRisk === "L3" ? "selected" : ""}>L3 — 允许发起受控变更（仍受四眼复核约束）</option>` : "",
   ].join("");
 
   const renderSubGroup = (title, items, clsName, valFn, descFn, checkedFn) => {
@@ -5060,7 +5100,7 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
         "pt-tok-mcp",
         (m) => `mcp_server:${m.slug}`,
         (m) => `${m.slug} (${(m.tools || []).length} 项工具)`,
-        (m) => preselect?.mcpSlug === m.slug || !isSubsetPre
+        isMcpChecked
       ),
       renderSubGroup(
         "支持 API 接入的业务系统",
@@ -5068,7 +5108,7 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
         "pt-tok-asset",
         (a) => String(a.id),
         (a) => a.portal_url || `${a.host}:${a.port}`,
-        (a) => preselect?.assetId === a.id || !isSubsetPre
+        isAssetChecked
       ),
       renderSubGroup(
         "已授权数据库资产",
@@ -5076,7 +5116,7 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
         "pt-tok-asset",
         (a) => String(a.id),
         (a) => `${a.db_engine || a.protocol} · ${a.host}:${a.port}`,
-        (a) => preselect?.assetId === a.id || !isSubsetPre
+        isAssetChecked
       ),
       renderSubGroup(
         "已授权设备资产",
@@ -5084,15 +5124,30 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
         "pt-tok-asset",
         (a) => String(a.id),
         (a) => `${a.protocol} · ${a.host}:${a.port}`,
-        (a) => preselect?.assetId === a.id || !isSubsetPre
+        isAssetChecked
       ),
     ].join("") || `<div style="color:var(--text-muted);font-size:12.5px;">您当前暂无可勾选的授权资产，请联系管理员分配。</div>`;
 
+  const ttlOptions = isEdit
+    ? `
+      <option value="keep" selected>保持当前有效期不变${tok.expires_at ? `（至 ${escapeHtml(tok.expires_at)}）` : "（长期有效）"}</option>
+      <option value="30">重置为 30 天有效</option>
+      <option value="7">重置为 7 天有效</option>
+      <option value="90">重置为 90 天有效</option>
+      <option value="0">设为长期有效</option>
+    `
+    : `
+      <option value="30" selected>30 天有效（推荐定期轮换）</option>
+      <option value="7">7 天短期有效</option>
+      <option value="90">90 天有效</option>
+      <option value="0">长期有效（手动吊销前不过期）</option>
+    `;
+
   openModal(
-    "自助创建个人专属 MCP 接入令牌",
+    isEdit ? `编辑个人 MCP 令牌授权: ${tok.name}` : "自助创建个人专属 MCP 接入令牌",
     `
     <div class="login-arch-note" style="margin-top:0;margin-bottom:14px;">
-      零越权安全机制：明文令牌仅在您创建时单次生成并展示（管理员亦无法查看明文），自动绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，最高等级不超过 <strong>${escapeHtml(effRisk)}</strong>。
+      零越权安全机制：个人令牌自动绑定您的实名账号 <code>${escapeHtml(u.username || "")}</code>，最高风险等级不超过 <strong>${escapeHtml(effRisk)}</strong>；仅可访问您勾选的授权资产及其对应的运维 SOP。
     </div>
     <div class="form-row">
       <div class="form-group">
@@ -5108,46 +5163,47 @@ window.openCreatePersonalTokenModal = function (preselect = null) {
       <div class="form-group">
         <label>令牌访问资产范围策略</label>
         <select id="pt-tok-scope-mode" onchange="onPortalTokenScopeModeChange()">
-          <option value="all" ${!isSubsetPre ? "selected" : ""}>跟随本人全部已授权资产（推荐，管理员新增授权自动同步）</option>
-          <option value="subset" ${isSubsetPre ? "selected" : ""}>仅限勾选的指定业务系统 / MCP / 数据库 / 设备子集</option>
+          <option value="subset" ${defaultScopeMode === "subset" ? "selected" : ""}>仅限下方勾选的指定业务系统 / MCP / 数据库 / 设备（推荐最小权限）</option>
+          <option value="all" ${defaultScopeMode === "all" ? "selected" : ""}>跟随本人全部已授权资产（含后续管理员新增授权）</option>
         </select>
       </div>
       <div class="form-group">
         <label>令牌有效期</label>
-        <select id="pt-tok-ttl">
-          <option value="30" selected>30 天有效（推荐定期轮换）</option>
-          <option value="7">7 天短期有效</option>
-          <option value="90">90 天有效</option>
-          <option value="0">长期有效（手动吊销前不过期）</option>
-        </select>
+        <select id="pt-tok-ttl">${ttlOptions}</select>
       </div>
     </div>
-    <div id="pt-tok-subset-box" class="form-group ${isSubsetPre ? "" : "hidden"}">
-      <label>勾选该令牌允许访问的个人授权资产子集</label>
+    <div id="pt-tok-subset-box" class="form-group ${defaultScopeMode === "subset" ? "" : "hidden"}">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <label style="margin:0;">勾选该令牌允许访问的个人授权资产子集</label>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(true)">全选</button>
+          <button type="button" class="org-mini-btn" onclick="toggleAllPortalTokenChecks(false)">清空</button>
+        </div>
+      </div>
       ${subsetHtml}
     </div>
     <div class="form-group">
       <label>用途备注（可选）</label>
-      <input type="text" id="pt-tok-desc" placeholder="如 日常业务系统接口查询与数据库只读排障" />
+      <input type="text" id="pt-tok-desc" value="${escapeHtml(tok?.description || "")}" placeholder="如 日常业务系统接口查询与数据库只读排障" />
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">取消</button>
-      <button class="btn btn-primary" onclick="submitCreatePersonalToken()">立即创建并生成密钥</button>
+      <button class="btn btn-primary" onclick="submitPersonalTokenForm(${isEdit ? tok.id : "null"})">${isEdit ? "保存授权修改" : "立即创建并生成密钥"}</button>
     </div>
     `,
     true
   );
-};
+}
 
-window.submitCreatePersonalToken = async function () {
+window.submitPersonalTokenForm = async function (editTokenId = null) {
   const name = document.getElementById("pt-tok-name")?.value.trim() || "";
   if (name.length < 2) {
     showToast("请输入至少 2 个字符的令牌名称");
     return;
   }
   const max_risk_level = document.getElementById("pt-tok-risk")?.value || "L1";
-  const expires_in_days = Number(document.getElementById("pt-tok-ttl")?.value || 0);
-  const scopeMode = document.getElementById("pt-tok-scope-mode")?.value || "all";
+  const ttlRaw = document.getElementById("pt-tok-ttl")?.value ?? "30";
+  const scopeMode = document.getElementById("pt-tok-scope-mode")?.value || "subset";
   const description = document.getElementById("pt-tok-desc")?.value.trim() || "";
 
   let allowed_asset_ids = ["*"];
@@ -5162,20 +5218,40 @@ window.submitCreatePersonalToken = async function () {
   }
 
   try {
-    const created = await portalFetch("/api/portal/tokens", {
-      method: "POST",
-      body: JSON.stringify({
+    if (editTokenId) {
+      const patchBody = {
         name,
         max_risk_level,
         allowed_asset_ids,
         allowed_mcp_tools,
-        expires_in_days,
         description,
-      }),
-    });
-    await loadPortalDashboard();
-    switchPortalTab("tokens");
-    renderPersonalTokenSecretModal(created.name, created.plain_token, "个人专属 MCP 接入令牌创建成功");
+      };
+      if (ttlRaw !== "keep") {
+        patchBody.expires_in_days = Number(ttlRaw);
+      }
+      await portalFetch(`/api/portal/tokens/${editTokenId}`, {
+        method: "PUT",
+        body: JSON.stringify(patchBody),
+      });
+      closeModal();
+      showToast("个人 MCP 令牌授权范围与配置已更新");
+      await loadPortalDashboard();
+    } else {
+      const created = await portalFetch("/api/portal/tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          max_risk_level,
+          allowed_asset_ids,
+          allowed_mcp_tools,
+          expires_in_days: Number(ttlRaw),
+          description,
+        }),
+      });
+      await loadPortalDashboard();
+      switchPortalTab("tokens");
+      renderPersonalTokenSecretModal(created.name, created.plain_token, "个人专属 MCP 接入令牌创建成功");
+    }
   } catch (err) {
     showToast(err.message);
   }

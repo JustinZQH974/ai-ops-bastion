@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.0.1"
+        assert h.json()["version"] == "2.0.2"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -989,7 +989,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.0.1"
+        assert data["version"] == "v2.0.2"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1567,9 +1567,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.0.1"
-        assert len(about_json["release_notes"]) >= 20
-        assert about_json["release_notes"][0]["version"] == "v2.0.1"
+        assert about_json["tag"] == "v2.0.2"
+        assert len(about_json["release_notes"]) >= 21
+        assert about_json["release_notes"][0]["version"] == "v2.0.2"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3809,4 +3809,186 @@ for line in sys.stdin:
         chain = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()
         assert chain["valid"] is True
         assert chain["tampered_count"] == 0
+
+
+def test_v202_personal_token_asset_skill_scoping_and_portal_token_edit():
+    """Verify v2.0.2:
+    1) Personal MCP tokens scoped to specific assets (e.g. Windows WS-AD204) only see those assets AND only see matching Ops Skill categories (not Linux/Database/Network SOPs).
+    2) User-level JIT grants do not bypass a token's explicit allowed_asset_ids subset.
+    3) Portal users can edit an existing personal token's authorized assets/MCP servers/expiry via PUT /api/portal/tokens/{id} and audit logs record it.
+    4) Portal UI includes openEditPersonalTokenModal & submitPersonalTokenForm, and defaults new tokens to subset mode.
+    """
+    from app.auth import create_portal_user_jwt
+    from app.database import get_conn
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Create two distinct-category assets: Windows (winrm) and Linux (ssh)
+        win_res = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "WS-AD204-Test",
+                "category": "windows",
+                "host": "192.0.2.204",
+                "port": 5985,
+                "protocol": "winrm",
+                "zone": "prod",
+                "tags": "windows,ad",
+                "credentials": {"username": "ops", "password": "DummyWinPass#1"},
+            },
+        )
+        assert win_res.status_code in (200, 201), win_res.text
+        win_id = win_res.json()["id"]
+
+        lnx_res = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "LNX-WEB01-Test",
+                "category": "linux",
+                "host": "192.0.2.101",
+                "port": 22,
+                "protocol": "ssh",
+                "zone": "prod",
+                "tags": "linux,web",
+                "credentials": {"username": "ops", "password": "DummyLnxPass#1"},
+            },
+        )
+        assert lnx_res.status_code in (200, 201), lnx_res.text
+        lnx_id = lnx_res.json()["id"]
+
+        # 2. Bind both assets to a directory user
+        u_res = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "scope.tester",
+                "display_name": "Scope Tester",
+                "identity_source": "ad",
+                "department": "基础架构组",
+                "email": "scope.tester@corp.example.com",
+                "max_risk_level": "L2",
+                "allowed_mcp_tools": [],
+                "allowed_asset_ids": [win_id, lnx_id],
+            },
+        )
+        assert u_res.status_code in (200, 201), u_res.text
+        user_obj = u_res.json()
+
+        portal_jwt = create_portal_user_jwt(user_obj)
+        portal_hdr = {"Authorization": f"Bearer {portal_jwt}"}
+
+        # 3. Create a personal MCP token scoped ONLY to WS-AD204-Test
+        tok_res = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={
+                "name": "仅WS-AD204测试令牌",
+                "allowed_asset_ids": [win_id],
+                "allowed_mcp_tools": [],
+                "expires_in_days": 30,
+            },
+        )
+        assert tok_res.status_code in (200, 201), tok_res.text
+        tok_data = tok_res.json()
+        mcp_hdr = {"Authorization": f"Bearer {tok_data['plain_token']}"}
+
+        # 4. Grant user-level JIT on LNX-WEB01-Test -> token's explicit [win_id] subset MUST still block LNX-WEB01-Test
+        jit_res = client.post(
+            "/api/jit-grants",
+            headers=admin_hdr,
+            json={
+                "grantee_type": "user",
+                "grantee_ident": "scope.tester",
+                "asset_ids": [lnx_id],
+                "elevated_risk_level": "L2",
+                "duration_minutes": 30,
+                "reason": "test jit isolation",
+            },
+        )
+        assert jit_res.status_code in (200, 201), jit_res.text
+
+        # 5. bastion_list_assets must return ONLY WS-AD204-Test
+        assets_call = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+        ).json()["result"]
+        listed_assets = json.loads(assets_call["content"][0]["text"])["authorized_assets"]
+        listed_ids = {a["asset_id"] for a in listed_assets}
+        assert listed_ids == {win_id}, f"Expected only {[win_id]}, got {listed_ids}"
+
+        # 6. bastion_list_skills & prompts/list must return ONLY windows SOPs (no linux/database/network)
+        skills_call = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "bastion_list_skills", "arguments": {}}},
+        ).json()["result"]
+        listed_skills = json.loads(skills_call["content"][0]["text"])["skills"]
+        assert len(listed_skills) >= 1
+        assert {s["category"] for s in listed_skills} == {"windows"}, f"Unexpected skill categories: {listed_skills}"
+
+        prompts_res = client.post("/mcp", headers=mcp_hdr, json={"jsonrpc": "2.0", "id": 103, "method": "prompts/list"}).json()["result"]
+        assert len(prompts_res["prompts"]) >= 1
+        assert all(p["name"].startswith("win-") or "windows" in p["description"].lower() or p["name"] in {s["slug"] for s in listed_skills} for p in prompts_res["prompts"])
+
+        # Reading a Linux SOP directly must be denied
+        deny_skill = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "bastion_get_skill", "arguments": {"slug": "linux-sys-diag"}}},
+        ).json()["result"]
+        assert deny_skill["isError"] is True
+
+        # 7. Edit personal token via PUT /api/portal/tokens/{id} to add LNX-WEB01-Test & update expires_in_days=90
+        upd_res = client.put(
+            f"/api/portal/tokens/{tok_data['id']}",
+            headers=portal_hdr,
+            json={
+                "name": "WS-AD204+LNX双机令牌",
+                "allowed_asset_ids": [win_id, lnx_id],
+                "allowed_mcp_tools": [],
+                "expires_in_days": 90,
+            },
+        )
+        assert upd_res.status_code == 200, upd_res.text
+        upd_data = upd_res.json()
+        assert set(upd_data["allowed_asset_ids"]) == {win_id, lnx_id}
+        assert "WS-AD204+LNX双机令牌" in upd_data["name"]
+
+        # Now MCP sees both assets and both windows & linux SOPs
+        assets_after = json.loads(
+            client.post(
+                "/mcp",
+                headers=mcp_hdr,
+                json={"jsonrpc": "2.0", "id": 105, "method": "tools/call", "params": {"name": "bastion_list_assets", "arguments": {}}},
+            ).json()["result"]["content"][0]["text"]
+        )["authorized_assets"]
+        assert {a["asset_id"] for a in assets_after} == {win_id, lnx_id}
+
+        skills_after = json.loads(
+            client.post(
+                "/mcp",
+                headers=mcp_hdr,
+                json={"jsonrpc": "2.0", "id": 106, "method": "tools/call", "params": {"name": "bastion_list_skills", "arguments": {}}},
+            ).json()["result"]["content"][0]["text"]
+        )["skills"]
+        assert {"windows", "linux"}.issubset({s["category"] for s in skills_after})
+
+        # Audit log recorded portal_token_update
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT tool_name, action_summary FROM audit_logs WHERE tool_name = 'portal_token_update' ORDER BY id DESC LIMIT 1").fetchone()
+            assert row is not None
+        finally:
+            conn.close()
+
+        # 8. Verify frontend JS contains edit token modal handlers
+        app_js = client.get("/static/app.js").text
+        assert "openEditPersonalTokenModal" in app_js
+        assert "submitPersonalTokenForm" in app_js
+
 

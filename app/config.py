@@ -5,11 +5,22 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户查阅个人业务系统并自助签发子集化 MCP 接入令牌的企业级安全平台"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.0.2",
+        "date": "2026-12-04",
+        "title": "个人门户 MCP 令牌按资产与运维 SOP 严格隔离及在线编辑授权",
+        "highlights": [
+            "修复个人 MCP 令牌子集化授权在智能体调用时未按绑定资产类型过滤运维 SOP（Skills）的漏洞：当令牌或用户存在资产白名单限制时，bastion_list_skills / bastion_get_skill / prompts/list 与 resources/list 自动收敛至对应资产类别的 SOP（如仅授权 Windows 资产则仅可见 Windows 运维 SOP）",
+            "修复用户级 JIT 临时授权可能绕过个人 MCP 令牌显式 allowed_asset_ids 资产子集的问题，确保令牌本身仍是严格的权限边界",
+            "优化个人门户签发 MCP 令牌弹窗：默认选中「按资产/MCP 服务子集授权」并默认展开复选框清单，避免误签发全量 [*] 权限",
+            "新增个人 MCP 令牌「编辑授权」功能：支持在个人门户在线修改已签发令牌的名称、有效期、可访问设备/数据库/业务系统及可调用 MCP 服务，并记录审计日志",
+        ],
+    },
     {
         "version": "v2.0.1",
         "date": "2026-12-03",

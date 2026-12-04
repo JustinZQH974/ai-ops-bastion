@@ -5,7 +5,7 @@ import hashlib
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -421,6 +421,65 @@ def _actor_audit_label(agent: Dict[str, Any], dir_user: Optional[Dict[str, Any]]
     return agent["name"]
 
 
+_ASSET_TO_SKILL_CATEGORY: Dict[str, str] = {
+    "linux": "linux",
+    "windows": "windows",
+    "network": "network",
+    "security": "security",
+    "database": "database",
+    "cloud": "cloud",
+    "virtualization": "cloud",
+    "business_system": "cloud",
+}
+
+
+def _compute_scoped_skill_categories(
+    agent: Dict[str, Any],
+    dir_user: Optional[Dict[str, Any]] = None,
+) -> Optional[Set[str]]:
+    """
+    When either the token (`agent`) or the employee (`dir_user`) is scoped to specific assets
+    (not wildcard `*`), restrict visible Ops Skills (SOPs) to the categories of those accessible assets.
+    Returns `None` only when both token and user have wildcard asset access.
+    """
+    agent_ids = agent.get("allowed_asset_ids")
+    agent_zones = agent.get("allowed_zones")
+    agent_wildcard = (agent_ids is None or "*" in agent_ids) and (agent_zones is None or "*" in agent_zones)
+
+    user_wildcard = True
+    if dir_user:
+        from app.iam import compute_effective_user_grants
+
+        eff = compute_effective_user_grants(dir_user)
+        user_wildcard = ("*" in eff["effective_asset_ids"]) or ("*" in eff["effective_zones"])
+
+    if agent_wildcard and user_wildcard:
+        return None
+
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM assets WHERE enabled = 1 AND is_honeypot = 0").fetchall()
+    finally:
+        conn.close()
+
+    cats: Set[str] = set()
+    for r in rows:
+        a = serialize_asset(r, include_cred_meta=False)
+        if not agent_can_access_asset(agent, a):
+            continue
+        if dir_user and not user_can_access_asset(dir_user, a):
+            continue
+        cat_raw = str(a.get("category") or "").strip().lower()
+        proto_raw = str(a.get("protocol") or "").strip().lower()
+        if proto_raw == "sql":
+            cats.add("database")
+        elif cat_raw in _ASSET_TO_SKILL_CATEGORY:
+            cats.add(_ASSET_TO_SKILL_CATEGORY[cat_raw])
+        elif cat_raw:
+            cats.add(cat_raw)
+    return cats
+
+
 def _agent_allowed_skills(
     agent: Dict[str, Any],
     dir_user: Optional[Dict[str, Any]] = None,
@@ -428,6 +487,8 @@ def _agent_allowed_skills(
 ) -> List[Dict[str, Any]]:
     allowed_cats = agent.get("allowed_skill_categories") or ["*"]
     user_cats = (dir_user.get("allowed_skill_categories") or ["*"]) if dir_user else ["*"]
+    scoped_asset_cats = _compute_scoped_skill_categories(agent, dir_user=dir_user)
+
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM skills WHERE enabled = 1 ORDER BY id ASC").fetchall()
@@ -437,6 +498,8 @@ def _agent_allowed_skills(
             if "*" not in allowed_cats and d["category"] not in allowed_cats:
                 continue
             if "*" not in user_cats and d["category"] not in user_cats:
+                continue
+            if scoped_asset_cats is not None and d["category"] not in scoped_asset_cats:
                 continue
             if category_filter and d["category"].lower() != category_filter.lower():
                 continue
@@ -1049,9 +1112,10 @@ async def execute_mcp_tool(
                     dir_username=dir_user["username"] if dir_user else "",
                     asset_id=a["id"],
                 )
-                if not jit_for_asset:
-                    if not agent_can_access_asset(agent, a):
+                if not agent_can_access_asset(agent, a):
+                    if not (jit_for_asset and jit_for_asset.get("grantee_type") == "agent"):
                         continue
+                if not jit_for_asset:
                     if dir_user and not user_can_access_asset(dir_user, a):
                         continue
                 if cat_filter and a["category"].lower() != cat_filter:
@@ -1216,12 +1280,12 @@ async def execute_mcp_tool(
                 f" 已自动熔断并冻结当前 Agent Token，事件已记入等保 2.0 不可篡改哈希链。"
             )
 
+        if not agent_can_access_asset(agent, target_asset):
+            if not (active_jit and active_jit.get("grantee_type") == "agent"):
+                record_agent_security_violation(agent["id"], agent["name"], f"越权探测资产 {target_asset['name']}")
+                return f"拒绝访问：智能体 [{agent['name']}] 无权操作资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
         if active_jit:
             return None
-
-        if not agent_can_access_asset(agent, target_asset):
-            record_agent_security_violation(agent["id"], agent["name"], f"越权探测资产 {target_asset['name']}")
-            return f"拒绝访问：智能体 [{agent['name']}] 无权操作资产 [{target_asset['name']}]（安全域: {target_asset['zone']}）"
         if dir_user and not user_can_access_asset(dir_user, target_asset):
             record_agent_security_violation(agent["id"], agent["name"], f"员工越权探测资产 {target_asset['name']}")
             return (
