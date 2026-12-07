@@ -5,11 +5,21 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 APP_TAG = f"v{APP_VERSION}"
-APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台按 1:1/1:N/全量模式自助创建与动态调整 MCP 接入令牌"
+APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.2.0",
+        "date": "2026-12-07",
+        "title": "架构精简：移除飞书身份源/组织架构对接，专注 AD 域目录同步并独立保留飞书 MFA 引擎",
+        "highlights": [
+            "全面移除飞书企业通讯录身份源（provider='feishu'）、飞书组织架构树同步（POST /api/directory/sync/feishu）及相关前后端配置界面与历史残留数据自动清理逻辑",
+            "独立保留飞书自建应用机器人一对一 MFA 引擎（app/mfa.py）：将飞书通讯录查找索引爬虫（feishu_bot_contacts）迁入 MFA 模块内部，不再依赖或回退飞书身份源配置",
+            "身份源架构更加清晰：企业人员组织架构统一由 Active Directory (LDAP) 同步与自建目录管理，飞书仅专注担任动态 MFA 二次认证、个人门户验证码登录及安全告警通道",
+        ],
+    },
     {
         "version": "v2.1.1",
         "date": "2026-12-07",

@@ -67,7 +67,6 @@ from app.iam import (
     serialize_directory_user,
     serialize_user,
     sync_ad_directory_users,
-    sync_feishu_directory_users,
     test_ad_connection,
     update_department_grant,
     update_provider_settings,
@@ -1268,25 +1267,6 @@ async def admin_sync_ad_directory(admin: Dict[str, Any] = Depends(require_admin)
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.post("/api/directory/sync/feishu")
-async def admin_sync_feishu_directory(admin: Dict[str, Any] = Depends(require_admin)):
-    try:
-        res = await asyncio.to_thread(sync_feishu_directory_users)
-        record_audit_log(
-            event_category="iam_rbac",
-            agent_id=None,
-            agent_name=f"管理员:{admin.get('sub', 'admin')}",
-            tool_name="directory_sync_feishu",
-            action_summary=f"从飞书通讯录同步组织架构与人员完成：部门节点 {res.get('departments_synced', 0)} 个，员工 {res['synced_total']} 人（新增 {res['created']}，更新 {res['updated']}）",
-            risk_level="L1",
-            decision="allowed",
-            status_code=200,
-        )
-        return res
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-
 @app.post("/api/directory/verify-ad")
 async def admin_verify_ad_employee(
     req: AdEmployeeVerifyRequest,
@@ -1463,7 +1443,6 @@ def update_platform_security_policies(req: SecurityPolicyRequest, admin: Dict[st
 def admin_get_auth_providers(_admin: Dict[str, Any] = Depends(require_admin)):
     return {
         "ad": get_provider_settings("ad", decrypt_secret=False),
-        "feishu": get_provider_settings("feishu", decrypt_secret=False),
         "mcp_mfa": get_mfa_settings(decrypt_secret=False),
     }
 
@@ -1477,8 +1456,8 @@ def admin_update_auth_provider(
     p = provider.lower().strip()
     if p == "mcp_mfa":
         return save_mfa_settings(req.enabled, req.config, req.secrets)
-    if p not in ("ad", "feishu"):
-        raise HTTPException(status_code=400, detail="不支持的认证提供方类型")
+    if p != "ad":
+        raise HTTPException(status_code=400, detail="不支持的认证提供方类型（仅支持 AD 域身份源与飞书 MFA）")
     updated = update_provider_settings(p, req.enabled, req.config, req.secrets)
     if not req.enabled:
         purged = purge_directory_source_data(p)
@@ -1821,7 +1800,6 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
     dg = get_danger_guard_settings()
     mfa = get_mfa_settings(decrypt_secret=False)
     ad = get_provider_settings("ad", decrypt_secret=False)
-    fs = get_provider_settings("feishu", decrypt_secret=False)
     ai_def = get_ai_defense_settings(decrypt_secret=False)["config"]
     lg = get_lateral_guard_settings()
     active_jits = len(list_jit_grants(active_only=True))
@@ -1962,7 +1940,6 @@ def dashboard_analytics(_user: Dict[str, Any] = Depends(require_viewer)):
                 "block_all_l3": bool(dg["config"].get("block_all_l3")),
                 "mcp_mfa_enabled": mfa["enabled"],
                 "ad_dir_enabled": ad["enabled"],
-                "feishu_dir_enabled": fs["enabled"],
                 "four_eyes_enabled": get_security_policy()["four_eyes_enabled"],
                 "mlps20_worm_active": True,
                 "panic_kill_switch": bool(ai_def.get("panic_kill_switch", False)),

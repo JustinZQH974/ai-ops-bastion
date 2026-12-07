@@ -30,7 +30,6 @@ import httpx
 from app.config import get_jwt_secret
 from app.database import get_conn, utc_now_iso
 from app.iam import (
-    fetch_feishu_org_and_users,
     get_provider_settings,
     normalize_person_name,
     update_provider_settings,
@@ -89,12 +88,9 @@ def get_mfa_settings(decrypt_secret: bool = False) -> Dict[str, Any]:
     merged["bot_mode"] = "app_bot"
     s["config"] = merged
 
-    # Also check if Feishu directory provider already holds shared app_id / app_secret
-    fs_prov = get_provider_settings("feishu", decrypt_secret=False)
-    fs_has_secret = bool((fs_prov.get("secret_summary") or {}).get("has_app_secret"))
     mfa_has_secret = bool((s.get("secret_summary") or {}).get("has_app_secret")) if not decrypt_secret else bool((s.get("secrets") or {}).get("app_secret"))
-    s["effective_app_id"] = (merged.get("app_id") or fs_prov.get("config", {}).get("app_id") or "").strip()
-    s["has_effective_app_secret"] = bool(mfa_has_secret or fs_has_secret)
+    s["effective_app_id"] = (merged.get("app_id") or "").strip()
+    s["has_effective_app_secret"] = bool(mfa_has_secret)
     s["contact_index"] = get_feishu_contact_index_stats()
     return s
 
@@ -128,16 +124,247 @@ def _resolve_feishu_bot_credentials(
     cfg = {**DEFAULT_MCP_MFA_CONFIG, **(stored.get("config") or {}), **(cfg_override or {})}
     sec = {**(stored.get("secrets") or {}), **(sec_override or {})}
 
-    fs_dir = get_provider_settings("feishu", decrypt_secret=True)
-    fs_cfg = fs_dir.get("config") or {}
-    fs_sec = fs_dir.get("secrets") or {}
-
-    feishu_base = (cfg.get("feishu_base_url") or fs_cfg.get("feishu_base_url") or "https://open.feishu.cn").rstrip("/")
-    app_id = (cfg.get("app_id") or fs_cfg.get("app_id") or "").strip()
-    app_secret = (sec.get("app_secret") or fs_sec.get("app_secret") or "").strip()
-    root_dept = str(cfg.get("contact_root_dept_id") or fs_cfg.get("department_id") or "0").strip() or "0"
+    feishu_base = (cfg.get("feishu_base_url") or "https://open.feishu.cn").rstrip("/")
+    app_id = (cfg.get("app_id") or "").strip()
+    app_secret = (sec.get("app_secret") or "").strip()
+    root_dept = str(cfg.get("contact_root_dept_id") or "0").strip() or "0"
     auto_sync = bool(cfg.get("auto_sync_on_miss", True))
     return feishu_base, app_id, app_secret, root_dept, auto_sync
+
+
+def _feishu_dept_id_type(did: str) -> str:
+    d = (did or "").strip()
+    if not d or d == "0" or d.startswith(("od-", "od_")):
+        return "open_department_id"
+    return "department_id"
+
+
+def fetch_feishu_org_and_users(
+    client: httpx.Client,
+    feishu_base: str,
+    tenant_token: str,
+    root_dept_id: str = "0",
+    root_label: str = "飞书通讯录索引",
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], str]:
+    """
+    Crawl Feishu Contact v3 departments and users with automatic `/contact/v3/scopes` fallback
+    for the MFA Bot contact lookup index (`feishu_bot_contacts`).
+    """
+    auth_hdr = {"Authorization": f"Bearer {tenant_token}"}
+    root_did = (root_dept_id or "0").strip() or "0"
+    init_root_name = root_label
+    if root_did != "0":
+        try:
+            rmeta = client.get(
+                f"{feishu_base}/open-apis/contact/v3/departments/{root_did}",
+                params={"department_id_type": _feishu_dept_id_type(root_did)},
+                headers=auth_hdr,
+            ).json()
+            if rmeta.get("code") == 0:
+                d_obj = (rmeta.get("data") or {}).get("department") or {}
+                if d_obj.get("name"):
+                    init_root_name = str(d_obj["name"]).strip()
+        except Exception:
+            pass
+
+    dept_meta: Dict[str, Dict[str, Any]] = {
+        root_did: {"key": f"fs:{root_did}", "name": init_root_name, "parent_id": "", "order": 0}
+    }
+
+    def _collect_children(parent_did: str) -> Tuple[bool, str]:
+        dept_page_tok = ""
+        last_err = ""
+        ok_flag = True
+        d_type = _feishu_dept_id_type(parent_did)
+        try:
+            while True:
+                d_params: Dict[str, Any] = {
+                    "fetch_child": "true",
+                    "page_size": 50,
+                    "department_id_type": d_type,
+                }
+                if dept_page_tok:
+                    d_params["page_token"] = dept_page_tok
+                d_resp = client.get(
+                    f"{feishu_base}/open-apis/contact/v3/departments/{parent_did}/children",
+                    params=d_params,
+                    headers=auth_hdr,
+                ).json()
+                if d_resp.get("code") != 0:
+                    ok_flag = False
+                    last_err = str(d_resp.get("msg") or d_resp.get("code") or "")
+                    break
+                d_data = d_resp.get("data") or {}
+                found_dept_item = False
+                for ditem in d_data.get("items") or []:
+                    od_id = str(ditem.get("open_department_id") or ditem.get("department_id") or "").strip()
+                    if not od_id or ("user_id" in ditem and "parent_department_id" not in ditem) or (
+                        "open_id" in ditem and "parent_department_id" not in ditem
+                    ):
+                        continue
+                    found_dept_item = True
+                    p_id = str(ditem.get("parent_department_id") or parent_did).strip()
+                    d_name = str(ditem.get("name") or od_id).strip()
+                    try:
+                        d_ord = int(ditem.get("order") or 0)
+                    except Exception:
+                        d_ord = 0
+                    dept_meta[od_id] = {
+                        "key": f"fs:{od_id}",
+                        "name": d_name,
+                        "parent_id": p_id,
+                        "order": d_ord,
+                    }
+                if not found_dept_item or not d_data.get("has_more"):
+                    break
+                dept_page_tok = d_data.get("page_token") or ""
+        except Exception as exc:
+            ok_flag = False
+            last_err = str(exc)
+        return ok_flag, last_err
+
+    root_child_ok, root_child_err = _collect_children(root_did)
+    query_dept_ids: List[str] = list(dept_meta.keys())
+    extra_scope_user_ids: List[str] = []
+
+    if not root_child_ok:
+        scope_dept_ids: List[str] = []
+        s_page_tok = ""
+        try:
+            while True:
+                s_params: Dict[str, Any] = {
+                    "department_id_type": "open_department_id",
+                    "user_id_type": "open_id",
+                    "page_size": 50,
+                }
+                if s_page_tok:
+                    s_params["page_token"] = s_page_tok
+                s_resp = client.get(
+                    f"{feishu_base}/open-apis/contact/v3/scopes",
+                    params=s_params,
+                    headers=auth_hdr,
+                ).json()
+                if s_resp.get("code") != 0:
+                    break
+                s_data = s_resp.get("data") or {}
+                for sd in s_data.get("department_ids") or []:
+                    sd_s = str(sd).strip()
+                    if sd_s and sd_s not in scope_dept_ids:
+                        scope_dept_ids.append(sd_s)
+                for su in s_data.get("user_ids") or []:
+                    su_s = str(su).strip()
+                    if su_s and su_s not in extra_scope_user_ids:
+                        extra_scope_user_ids.append(su_s)
+                if not s_data.get("has_more"):
+                    break
+                s_page_tok = s_data.get("page_token") or ""
+        except Exception:
+            pass
+
+        if scope_dept_ids or extra_scope_user_ids:
+            for sd in scope_dept_ids:
+                if sd not in dept_meta:
+                    d_name = sd
+                    p_id = ""
+                    try:
+                        meta_r = client.get(
+                            f"{feishu_base}/open-apis/contact/v3/departments/{sd}",
+                            params={"department_id_type": _feishu_dept_id_type(sd)},
+                            headers=auth_hdr,
+                        ).json()
+                        if meta_r.get("code") == 0:
+                            dept_obj = (meta_r.get("data") or {}).get("department") or {}
+                            d_name = str(dept_obj.get("name") or sd).strip()
+                            raw_pid = str(dept_obj.get("parent_department_id") or "").strip()
+                            p_id = raw_pid if raw_pid in scope_dept_ids else ""
+                    except Exception:
+                        pass
+                    dept_meta[sd] = {"key": f"fs:{sd}", "name": d_name, "parent_id": p_id, "order": 1}
+                _collect_children(sd)
+            query_dept_ids = [d for d in dept_meta.keys() if d != root_did] or list(dept_meta.keys())
+
+    users_by_oid: Dict[str, Dict[str, Any]] = {}
+    first_dept_err = ""
+    for q_did in query_dept_ids:
+        page_token = ""
+        d_type = _feishu_dept_id_type(q_did)
+        while True:
+            params: Dict[str, Any] = {
+                "department_id": q_did,
+                "department_id_type": d_type,
+                "user_id_type": "open_id",
+                "page_size": 50,
+            }
+            if page_token:
+                params["page_token"] = page_token
+            u_resp = client.get(
+                f"{feishu_base}/open-apis/contact/v3/users/find_by_department",
+                params=params,
+                headers=auth_hdr,
+            ).json()
+            if u_resp.get("code") != 0 or not isinstance(u_resp.get("data"), dict):
+                u_resp = client.get(
+                    f"{feishu_base}/open-apis/contact/v3/users",
+                    params=params,
+                    headers=auth_hdr,
+                ).json()
+            if u_resp.get("code") != 0:
+                if not first_dept_err:
+                    first_dept_err = str(u_resp.get("msg") or u_resp.get("code") or "")
+                break
+
+            data = u_resp.get("data") or {}
+            for item in data.get("items") or []:
+                oid = str(item.get("open_id") or "").strip()
+                uid = str(item.get("user_id") or "").strip()
+                key = oid or uid or str(item.get("email") or "").strip()
+                if not key:
+                    continue
+                item_copy = dict(item)
+                item_copy["_queried_dept_id"] = q_did
+                users_by_oid[key] = item_copy
+            if not data.get("has_more"):
+                break
+            page_token = data.get("page_token") or ""
+
+    for su in extra_scope_user_ids:
+        if su in users_by_oid:
+            continue
+        try:
+            ur = client.get(
+                f"{feishu_base}/open-apis/contact/v3/users/{su}",
+                params={"user_id_type": "open_id"},
+                headers=auth_hdr,
+            ).json()
+            if ur.get("code") == 0:
+                uobj = (ur.get("data") or {}).get("user") or {}
+                oid = str(uobj.get("open_id") or su).strip()
+                if oid:
+                    u_depts = [str(x).strip() for x in (uobj.get("department_ids") or []) if str(x).strip()]
+                    matched_d = next((d for d in reversed(u_depts) if d in dept_meta and d != root_did), "")
+                    u_copy = dict(uobj)
+                    u_copy["_queried_dept_id"] = matched_d or root_did
+                    users_by_oid[oid] = u_copy
+        except Exception:
+            pass
+
+    if not users_by_oid and (first_dept_err or (not root_child_ok and root_child_err)):
+        err_msg = first_dept_err or root_child_err
+        if "authority" in err_msg.lower():
+            raise ValueError(
+                f"读取飞书通讯录失败 ({err_msg})：当前飞书应用无权访问部门 [{root_did}] 且通讯录授权范围为空。"
+                "请在飞书开放平台「权限管理 → 数据权限/通讯录权限范围」设为「全部员工」（或指定授权部门）并重新发布应用版本后重试。"
+            )
+        raise ValueError(f"读取飞书通讯录成员失败: {err_msg}")
+
+    used_root_did = root_did
+    if not root_child_ok and root_did == "0" and len(dept_meta) > 1:
+        has_root_users = any(u.get("_queried_dept_id") == "0" for u in users_by_oid.values())
+        if not has_root_users:
+            dept_meta.pop("0", None)
+            used_root_did = next(iter(dept_meta.keys()))
+
+    return dept_meta, list(users_by_oid.values()), used_root_did
 
 
 def _get_feishu_tenant_token(client: httpx.Client, feishu_base: str, app_id: str, app_secret: str) -> Tuple[Optional[str], str]:

@@ -565,7 +565,7 @@ function renderSecurityPosture(posture, kpis) {
     {
       name: "多因素认证与 LDAP/AD 匹配",
       sub: `MCP 动态码:${posture.mcp_mfa_enabled ? "开" : "关"} · AD目录:${posture.ad_dir_enabled ? "开" : "关"}`,
-      on: !!(posture.mcp_mfa_enabled || posture.ad_dir_enabled || posture.feishu_dir_enabled),
+      on: !!(posture.mcp_mfa_enabled || posture.ad_dir_enabled),
       tab: "directory",
     },
   ];
@@ -2549,19 +2549,6 @@ function populateIdentityProviderForms(prov) {
     document.getElementById("ad-default-risk").value = adCfg.default_max_risk_level || "L1";
   }
 
-  const fs = prov.feishu || {};
-  const fsCfg = fs.config || {};
-  const fsEn = document.getElementById("fs-enabled");
-  if (fsEn) {
-    fsEn.checked = !!fs.enabled;
-    document.getElementById("fs-appid").value = fsCfg.app_id || "";
-    document.getElementById("fs-secret").value = "";
-    document.getElementById("fs-secret-hint").textContent = fs.secret_summary?.has_app_secret ? "(已加密配置)" : "";
-    document.getElementById("fs-dept").value = fsCfg.department_id || "0";
-    document.getElementById("fs-baseurl").value = fsCfg.feishu_base_url || "https://open.feishu.cn";
-    document.getElementById("fs-default-risk").value = fsCfg.default_max_risk_level || "L1";
-  }
-
   const mfa = prov.mcp_mfa || {};
   const mfaCfg = mfa.config || {};
   const mfaEn = document.getElementById("mfa-enabled");
@@ -2931,7 +2918,6 @@ window.openDirectoryUserModal = async function (personId = null) {
         <label>企业身份来源</label>
         <select id="du-source">
           <option value="ad" ${p?.identity_source === "ad" ? "selected" : ""}>Active Directory 域控员工</option>
-          <option value="feishu" ${p?.identity_source === "feishu" ? "selected" : ""}>飞书通讯录员工</option>
           <option value="manual" ${p?.identity_source === "manual" ? "selected" : ""}>手工录入预置人员</option>
         </select>
       </div>
@@ -3123,61 +3109,6 @@ window.syncAdDirectoryNow = async function () {
     const remPart = res.removed ? `，清理越界/移除 ${res.removed} 人` : "";
     showToast(
       `AD 同步成功：组织节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}${remPart}）`
-    );
-    if (!document.getElementById("tab-directory").classList.contains("hidden")) {
-      loadDirectoryCenter();
-    }
-  } catch (err) {
-    showToast(err.message);
-  }
-};
-
-window.saveFeishuSettings = async function () {
-  const secretVal = document.getElementById("fs-secret").value;
-  try {
-    await apiFetch("/api/iam/providers/feishu", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: document.getElementById("fs-enabled").checked,
-        config: {
-          app_id: document.getElementById("fs-appid").value.trim(),
-          department_id: document.getElementById("fs-dept").value.trim() || "0",
-          feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
-          default_max_risk_level: document.getElementById("fs-default-risk").value,
-        },
-        secrets: secretVal ? { app_secret: secretVal } : {},
-      }),
-    });
-    showToast("飞书通讯录身份源配置已保存");
-    loadSettingsCenter();
-  } catch (err) {
-    showToast(err.message);
-  }
-};
-
-window.syncFeishuDirectoryNow = async function () {
-  showToast("正在保存飞书配置并同步多级部门架构与成员...");
-  try {
-    if (document.getElementById("fs-appid")) {
-      const secretVal = document.getElementById("fs-secret").value;
-      await apiFetch("/api/iam/providers/feishu", {
-        method: "PUT",
-        body: JSON.stringify({
-          enabled: document.getElementById("fs-enabled").checked,
-          config: {
-            app_id: document.getElementById("fs-appid").value.trim(),
-            department_id: document.getElementById("fs-dept").value.trim() || "0",
-            feishu_base_url: document.getElementById("fs-baseurl").value.trim() || "https://open.feishu.cn",
-            default_max_risk_level: document.getElementById("fs-default-risk").value,
-          },
-          secrets: secretVal ? { app_secret: secretVal } : {},
-        }),
-      });
-    }
-    const res = await apiFetch("/api/directory/sync/feishu", { method: "POST" });
-    const remPart = res.removed ? `，清理范围外 ${res.removed} 人` : "";
-    showToast(
-      `飞书同步成功：部门节点 ${res.departments_synced ?? 1} 个，员工 ${res.synced_total} 人（新增 ${res.created}，更新 ${res.updated}${remPart}）`
     );
     if (!document.getElementById("tab-directory").classList.contains("hidden")) {
       loadDirectoryCenter();

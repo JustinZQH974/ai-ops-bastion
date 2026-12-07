@@ -130,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v2.1.1</span>
+            <span id="sidebar-version" class="version-pill">v2.2.0</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -578,12 +578,11 @@
           <div class="page-header">
             <div>
               <h2>组织架构与人员资产访问授权中心</h2>
-              <p>同步 AD 域与飞书多级部门树，管理员统一设定部门及员工对「接入的业务系统、MCP 服务、数据库、设备」四大类资产的访问权限（不直接创建令牌）</p>
+              <p>同步 AD 域多级 OU 组织架构，管理员统一设定部门及员工对「接入的业务系统、MCP 服务、数据库、设备」四大类资产的访问权限（不直接创建令牌）</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
               <button class="btn btn-secondary btn-sm" onclick="syncAdDirectoryNow()" title="立即从 AD 域拉取最新 OU 组织架构与人员">同步 AD 架构</button>
-              <button class="btn btn-secondary btn-sm" onclick="syncFeishuDirectoryNow()" title="立即从飞书通讯录拉取多级部门树与成员">同步飞书架构</button>
-              <button class="btn btn-secondary btn-sm" onclick="openSettingsSubtab('identity')">配置对接身份源</button>
+              <button class="btn btn-secondary btn-sm" onclick="openSettingsSubtab('identity')">配置 AD 身份源</button>
               <button id="btn-add-dir-user" class="btn btn-primary" onclick="openDirectoryUserModal()">+ 新增人员资产授权</button>
             </div>
           </div>
@@ -599,7 +598,6 @@
               <div class="org-source-tabs" role="tablist" aria-label="按身份源筛选组织树">
                 <button type="button" class="org-src-btn active" data-org-src="" onclick="selectOrgSourceFilter('')">全部</button>
                 <button type="button" class="org-src-btn" data-org-src="ad" onclick="selectOrgSourceFilter('ad')">AD域</button>
-                <button type="button" class="org-src-btn" data-org-src="feishu" onclick="selectOrgSourceFilter('feishu')">飞书</button>
                 <button type="button" class="org-src-btn" data-org-src="manual" onclick="selectOrgSourceFilter('manual')">自建</button>
               </div>
 
@@ -622,7 +620,6 @@
               <select id="dir-source-filter" class="hidden" onchange="loadDirectoryCenter()">
                 <option value="">全部</option>
                 <option value="ad">AD</option>
-                <option value="feishu">飞书</option>
                 <option value="manual">自建</option>
               </select>
 
@@ -1375,50 +1372,6 @@
                   </div>
                 </div>
               </div>
-
-              <div class="panel-box">
-                <div class="panel-title">
-                  <span>飞书企业通讯录 (Contact v3) 多级部门树与成员同步</span>
-                  <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text-main);">
-                    <input type="checkbox" id="fs-enabled" /> 启用飞书身份源
-                  </label>
-                </div>
-                <div class="form-row">
-                  <div class="form-group">
-                    <label>飞书企业自建应用 App ID</label>
-                    <input type="text" id="fs-appid" placeholder="cli_xxxxxxxxxxxx" />
-                  </div>
-                  <div class="form-group">
-                    <label>飞书 App Secret <span id="fs-secret-hint" style="color:var(--emerald);"></span></label>
-                    <input type="password" id="fs-secret" placeholder="留空则保持已加密密钥不变" />
-                  </div>
-                </div>
-                <div class="form-row">
-                  <div class="form-group">
-                    <label>同步根部门 ID（0 代表全公司；可填指定最高部门 open_department_id 如 od-xxx 或 department_id）</label>
-                    <input type="text" id="fs-dept" value="0" placeholder="0 或 od-xxxxxxxx" />
-                  </div>
-                  <div class="form-group">
-                    <label>飞书开放平台接口地址</label>
-                    <input type="text" id="fs-baseurl" value="https://open.feishu.cn" />
-                  </div>
-                </div>
-                <div class="form-group">
-                  <label>新同步飞书成员默认最高风险等级（自动记录所属部门路径与 open_id）</label>
-                  <select id="fs-default-risk">
-                    <option value="L1">L1 — 仅只读诊断</option>
-                    <option value="L2">L2 — 允许探测预检</option>
-                    <option value="L3">L3 — 允许提交变更</option>
-                  </select>
-                </div>
-                <div class="login-arch-note" style="margin-top:6px;">
-                  提示：请为飞书应用开通读取部门架构（<code>contact:department.base:readonly</code>）与通讯录成员（<code>contact:user.base:readonly</code>）权限，系统将自动同步完整树状组织架构并与飞书保持一致。
-                </div>
-                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-                  <button class="btn btn-secondary" onclick="saveFeishuSettings()">保存飞书配置</button>
-                  <button class="btn btn-primary" onclick="syncFeishuDirectoryNow()">同步飞书组织架构与人员</button>
-                </div>
-              </div>
             </div>
 
             <div class="panel-box">
@@ -1610,7 +1563,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人门户工作台</span>
-            <span id="portal-version-pill" class="version-pill">v2.1.1</span>
+            <span id="portal-version-pill" class="version-pill">v2.2.0</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">访问个人业务系统 · 查看授权 MCP / 数据库 / 设备资产 · 自助创建 MCP 接入令牌</div>
         </div>
