@@ -5,11 +5,22 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台按 1:1/1:N/全量模式自助创建与动态调整 MCP 接入令牌"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.1.1",
+        "date": "2026-12-07",
+        "title": "安全边界加固：JIT 防绕过令牌工具集、内置工具按绑定资产协议收敛与管理端状态对齐",
+        "highlights": [
+            "修复 tools/list 与 tools/call 中用户级 JIT 临时提权可能绕过个人令牌 allowed_mcp_tools 范围的边界问题，确保用户级 JIT 不突破令牌自身的工具子集限制",
+            "内置协议工具（bastion_exec_command / bastion_exec_sql / bastion_call_api / 文件传输）在 tools/list 与个人门户「能力与接入」预览中按令牌实际绑定资产的协议自动收敛，做到所见即所能调",
+            "管理员控制台「用户令牌监管与吊销」表格同步展示主体类型（智能体/人员）、绑定模式（1:1/1:N/全量/未绑定）并区分「员工已暂停」与「管理员冻结」",
+            "完善零绑定边缘态的 binding_mode 识别（无绑定资产/MCP 时返回 none）",
+        ],
+    },
     {
         "version": "v2.1.0",
         "date": "2026-12-04",

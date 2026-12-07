@@ -912,10 +912,11 @@ def portal_preview_personal_token(
                 "description": srv.get("description", ""),
             })
 
+    bound_protos = {str(a.get("protocol") or "").strip().lower() for a in bound_assets if a.get("protocol")}
     available_tools = []
     for t in MCP_TOOLS_SCHEMA:
         tname = t["name"]
-        if agent_can_use_mcp_tool(token_obj, tname) and user_can_use_mcp_tool(me, tname):
+        if agent_can_use_mcp_tool(token_obj, tname, accessible_protocols=bound_protos) and user_can_use_mcp_tool(me, tname):
             available_tools.append({
                 "name": tname,
                 "source": "bastion_builtin",

@@ -1443,9 +1443,25 @@ async function loadAgents() {
              <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(bu.dept_full_path || bu.department || bu.username)}</div>`
           : `<span class="pill pill-l2">历史遗留未绑定</span>`;
 
+        const pType = ag.principal_type || "agent";
+        const pPill =
+          pType === "human"
+            ? '<span class="pill pill-l2" style="font-size:10px;">👤 人员</span>'
+            : '<span class="pill pill-proto" style="font-size:10px;">🤖 智能体</span>';
+
+        const bMode = ag.binding_mode || "one_to_many";
+        const bPill =
+          bMode === "all"
+            ? '<span class="pill pill-l3" style="font-size:10px;">全量继承 (*)</span>'
+            : bMode === "one_to_one"
+            ? '<span class="pill pill-l1" style="font-size:10px;">1:1 专属</span>'
+            : bMode === "none"
+            ? '<span class="pill pill-blocked" style="font-size:10px;">未绑定</span>'
+            : '<span class="pill pill-proto" style="font-size:10px;">1:N 组合</span>';
+
         const aIds = (ag.allowed_asset_ids || []).map(String);
         const mTools = (ag.allowed_mcp_tools || []).map(String);
-        const scopeBadges = [];
+        const scopeBadges = [bPill];
         if (aIds.includes("*")) {
           scopeBadges.push('<span class="pill pill-l1">本人获批资产</span>');
         } else if (aIds.length) {
@@ -1466,15 +1482,23 @@ async function loadAgents() {
           ? `<span class="mono" style="font-size:11.5px;">${escapeHtml(ag.expires_at)}</span>`
           : `<span class="pill pill-proto">长期有效</span>`;
 
-        const statusHtml = ag.is_expired
+        const statusHtml = ag.admin_frozen
+          ? '<span class="pill pill-blocked">管理员冻结</span>'
+          : ag.is_expired
           ? '<span class="pill pill-blocked">已到期失效</span>'
           : ag.enabled
           ? '<span class="pill pill-l1">生效中</span>'
-          : '<span class="pill pill-blocked">已冻结</span>';
+          : '<span class="pill pill-l2">员工已暂停</span>';
 
         return `<tr>
           <td class="mono">#${ag.id}</td>
-          <td><strong>${escapeHtml(ag.name)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ag.description || "")}</div></td>
+          <td>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong>${escapeHtml(ag.name)}</strong>
+              ${pPill}
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(ag.description || "")}</div>
+          </td>
           <td>${ownerHtml}</td>
           <td class="mono"><code>${escapeHtml(ag.token_prefix)}</code></td>
           <td>${riskPill(ag.max_risk_level)}</td>

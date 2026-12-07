@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.1.0"
+        assert h.json()["version"] == "2.1.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -989,7 +989,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.1.0"
+        assert data["version"] == "v2.1.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1567,9 +1567,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.1.0"
-        assert len(about_json["release_notes"]) >= 22
-        assert about_json["release_notes"][0]["version"] == "v2.1.0"
+        assert about_json["tag"] == "v2.1.1"
+        assert len(about_json["release_notes"]) >= 23
+        assert about_json["release_notes"][0]["version"] == "v2.1.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -4136,6 +4136,148 @@ def test_v210_portal_workbench_redesign_principal_type_bindings_and_scope_editin
         assert 'id="pt-tok-principal-filter"' in html_doc
         assert 'id="pt-pane-caps"' not in html_doc
         assert "updatePortalTokenModalPreview" in js_doc
+
+
+def test_v211_jit_mcp_boundary_protocol_scoping_and_admin_badges():
+    """Verify v2.1.1 fixes:
+    1) User-level JIT does NOT bypass token's allowed_mcp_tools subset in tools/list or tools/call.
+    2) Built-in protocol tools (bastion_exec_sql / bastion_call_api / bastion_exec_command) are filtered by bound asset protocols in both tools/list and /preview.
+    3) Zero-bound token reports binding_mode == 'none'.
+    4) Admin UI loadAgents() renders 员工已暂停 / 管理员冻结 / principal_type / binding_mode.
+    """
+    from app.auth import create_portal_user_jwt
+
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
+        admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+        # 1. Create Windows asset (winrm) + Database asset (sql) + Custom MCP Server
+        win_a = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "v211-WIN-01",
+                "category": "windows",
+                "host": "192.0.2.215",
+                "port": 5985,
+                "protocol": "winrm",
+                "zone": "prod",
+                "credentials": {"username": "ops", "password": "DummyWinPass#1"},
+            },
+        ).json()
+        sql_a = client.post(
+            "/api/assets",
+            headers=admin_hdr,
+            json={
+                "name": "v211-DB-01",
+                "category": "database",
+                "host": "192.0.2.216",
+                "port": 5432,
+                "protocol": "sql",
+                "zone": "prod",
+                "credentials": {"username": "db", "password": "DummyDbPass#1"},
+            },
+        ).json()
+        mcp_srv = client.post(
+            "/api/mcp-hub/servers",
+            headers=admin_hdr,
+            json={
+                "slug": "v211_cmdb_mcp",
+                "name": "v211 CMDB MCP",
+                "transport_type": "streamable_http",
+                "endpoint_url": "https://cmdb-mcp.example.com/mcp",
+                "manual_tools_json": json.dumps([
+                    {
+                        "name": "get_ci",
+                        "description": "Query CI",
+                        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    }
+                ]),
+            },
+        )
+        assert mcp_srv.status_code in (200, 201), mcp_srv.text
+
+        u_obj = client.post(
+            "/api/directory/users",
+            headers=admin_hdr,
+            json={
+                "username": "v211.tester",
+                "display_name": "v211 Tester",
+                "identity_source": "ad",
+                "department": "基础架构组",
+                "email": "v211.tester@corp.example.com",
+                "max_risk_level": "L2",
+                "allowed_mcp_tools": ["mcp_server:v211_cmdb_mcp"],
+                "allowed_asset_ids": [win_a["id"], sql_a["id"]],
+            },
+        ).json()
+
+        portal_hdr = {"Authorization": f"Bearer {create_portal_user_jwt(u_obj)}"}
+
+        # 2. Create 1:1 token bound ONLY to win_a (no sql_a, no v211_cmdb_mcp)
+        tok = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={
+                "name": "仅WIN-01令牌",
+                "principal_type": "agent",
+                "max_risk_level": "L1",
+                "allowed_asset_ids": [win_a["id"]],
+                "allowed_mcp_tools": [],
+            },
+        ).json()
+        mcp_hdr = {"Authorization": f"Bearer {tok['plain_token']}"}
+
+        # 3. Grant user-level JIT -> must NOT leak v211_cmdb_mcp__get_ci or bastion_exec_sql into tools/list or tools/call
+        client.post(
+            "/api/jit-grants",
+            headers=admin_hdr,
+            json={
+                "grantee_type": "user",
+                "grantee_ident": "v211.tester",
+                "asset_ids": [sql_a["id"]],
+                "elevated_risk_level": "L2",
+                "duration_minutes": 30,
+                "reason": "v211 jit boundary check",
+            },
+        )
+
+        tools_res = client.post("/mcp", headers=mcp_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["result"]["tools"]
+        tool_names = {t["name"] for t in tools_res}
+        assert "bastion_exec_command" in tool_names
+        assert "bastion_exec_sql" not in tool_names
+        assert "bastion_call_api" not in tool_names
+        assert "v211_cmdb_mcp__get_ci" not in tool_names
+
+        # Preview endpoint also hides bastion_exec_sql / bastion_call_api
+        pv = client.get(f"/api/portal/tokens/{tok['id']}/preview", headers=portal_hdr).json()
+        pv_tools = {t["name"] for t in pv["available_mcp_tools"]}
+        assert "bastion_exec_command" in pv_tools
+        assert "bastion_exec_sql" not in pv_tools
+        assert "bastion_call_api" not in pv_tools
+
+        # tools/call to v211_cmdb_mcp__get_ci must still be blocked
+        call_blk = client.post(
+            "/mcp",
+            headers=mcp_hdr,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "v211_cmdb_mcp__get_ci", "arguments": {"id": "1"}}},
+        ).json()["result"]
+        assert call_blk["isError"] is True
+        assert "个人令牌范围收敛拦截" in call_blk["content"][0]["text"]
+
+        # 4. Zero-bound token reports binding_mode == 'none'
+        tok_none = client.post(
+            "/api/portal/tokens",
+            headers=portal_hdr,
+            json={"name": "零绑定令牌", "allowed_asset_ids": [], "allowed_mcp_tools": []},
+        ).json()
+        assert tok_none["binding_mode"] == "none"
+
+        # 5. Admin UI renders 员工已暂停 & 管理员冻结
+        js_doc = client.get("/static/app.js").text
+        assert "员工已暂停" in js_doc
+        assert "管理员冻结" in js_doc
+
 
 
 

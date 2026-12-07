@@ -735,7 +735,9 @@ def serialize_agent(row: sqlite3.Row) -> Dict[str, Any]:
     is_all = ("*" in d["allowed_asset_ids"]) or ("*" in d["allowed_mcp_tools"])
     bound_mcp_count = len([x for x in d["allowed_mcp_tools"] if str(x).startswith("mcp_server:")])
     bound_count = len(d["allowed_asset_ids"]) + bound_mcp_count
-    d["binding_mode"] = "all" if is_all else ("one_to_one" if bound_count == 1 else "one_to_many")
+    d["binding_mode"] = (
+        "all" if is_all else ("one_to_one" if bound_count == 1 else ("none" if bound_count == 0 else "one_to_many"))
+    )
     return d
 
 
@@ -777,7 +779,11 @@ def agent_can_access_asset(agent: Dict[str, Any], asset: Dict[str, Any]) -> bool
     return True
 
 
-def agent_can_use_mcp_tool(agent: Dict[str, Any], tool_name: str) -> bool:
+def agent_can_use_mcp_tool(
+    agent: Dict[str, Any],
+    tool_name: str,
+    accessible_protocols: Optional[Any] = None,
+) -> bool:
     """Check whether a personal MCP token (`agent`) itself allows `tool_name` within its scoped subset."""
     if tool_name in (
         "bastion_verify_mfa",
@@ -798,7 +804,17 @@ def agent_can_use_mcp_tool(agent: Dict[str, Any], tool_name: str) -> bool:
     ):
         raw_ids = agent.get("allowed_asset_ids")
         allowed_ids = ["*"] if raw_ids is None else raw_ids
-        return len(allowed_ids) > 0
+        if len(allowed_ids) == 0:
+            return False
+        if accessible_protocols is not None:
+            protos = {str(p).strip().lower() for p in accessible_protocols if p}
+            if tool_name in ("bastion_exec_command", "bastion_download_file", "bastion_upload_file"):
+                return bool(protos & {"ssh", "winrm", "telnet"})
+            if tool_name == "bastion_exec_sql":
+                return "sql" in protos
+            if tool_name == "bastion_call_api":
+                return bool(protos & {"api", "http", "https"})
+        return True
     raw_mcp = agent.get("allowed_mcp_tools")
     allowed_mcp = ["*"] if raw_mcp is None else [str(x) for x in raw_mcp]
     if "*" in allowed_mcp or tool_name in allowed_mcp:

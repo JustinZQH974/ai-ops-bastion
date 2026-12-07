@@ -885,7 +885,8 @@ async def execute_mcp_tool(
         actor_label = f"{actor_label} [JIT:{active_jit['ticket_no']}]"
 
     # 0D. Enforce Token-Level Subset Scope + Per-User Allowed MCP Tool Scope & Identity Verification Mode
-    if not agent_can_use_mcp_tool(agent, tool_name) and not active_jit:
+    is_agent_jit = bool(active_jit and active_jit.get("grantee_type") == "agent")
+    if not agent_can_use_mcp_tool(agent, tool_name) and not is_agent_jit:
         msg = f"个人令牌范围收敛拦截：当前 MCP 令牌 [{agent['name']}] 未开放工具或所属资产 [{tool_name}]"
         append_session_event(
             session_id=session_id,
@@ -2688,12 +2689,37 @@ async def handle_jsonrpc_message(
             all_tools = [*MCP_TOOLS_SCHEMA, *imported_clean]
 
             if dir_user:
-                has_jit = find_active_jit_grant(agent_id=agent["id"], dir_username=dir_user["username"]) is not None
+                jit_rec = find_active_jit_grant(agent_id=agent["id"], dir_username=dir_user["username"])
+                has_user_jit = jit_rec is not None
+                has_agent_jit = bool(jit_rec and jit_rec.get("grantee_type") == "agent")
+
+                conn = get_conn()
+                try:
+                    arows = conn.execute("SELECT * FROM assets WHERE enabled = 1").fetchall()
+                    accessible_protos: Set[str] = set()
+                    for ar in arows:
+                        a = serialize_asset(ar, include_cred_meta=False)
+                        if not agent_can_access_asset(agent, a):
+                            if not has_agent_jit:
+                                continue
+                        jit_a = find_active_jit_grant(
+                            agent_id=agent["id"], dir_username=dir_user["username"], asset_id=a["id"]
+                        )
+                        if not jit_a and not user_can_access_asset(dir_user, a):
+                            continue
+                        if a.get("protocol"):
+                            accessible_protos.add(str(a["protocol"]).strip().lower())
+                finally:
+                    conn.close()
+
                 filtered_tools = [
                     t
                     for t in all_tools
-                    if (has_jit or agent_can_use_mcp_tool(agent, t["name"]))
-                    and (has_jit or user_can_use_mcp_tool(dir_user, t["name"]))
+                    if (
+                        has_agent_jit
+                        or agent_can_use_mcp_tool(agent, t["name"], accessible_protocols=accessible_protos)
+                    )
+                    and (has_user_jit or user_can_use_mcp_tool(dir_user, t["name"]))
                 ]
             elif agent.get("require_user_match") or header_user_hint:
                 filtered_tools = [t for t in MCP_TOOLS_SCHEMA if t["name"] in ("bastion_authenticate_user", "bastion_verify_mfa")]
