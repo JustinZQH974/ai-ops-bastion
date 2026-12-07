@@ -5,11 +5,19 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.2.2",
+        "date": "2026-12-07",
+        "title": "AD 组织架构严格按真实 OU 层级展示，不再将员工 department 属性拆分为子部门",
+        "highlights": [
+            "移除 AD 同步逻辑中将员工 department 属性拼接为 ad:ou 子节点的操作，确保组织架构树严格忠实于 Active Directory 真实的 OU（组织单位）层级",
+        ],
+    },
     {
         "version": "v2.2.1",
         "date": "2026-12-07",

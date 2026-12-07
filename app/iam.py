@@ -353,7 +353,7 @@ def _register_ad_dn_hierarchy(
     seen_keys: Set[str],
 ) -> Tuple[str, str, str]:
     """
-    Build exact AD Organizational Unit (OU) + Department chain from an LDAP Distinguished Name.
+    Build exact AD Organizational Unit (OU) chain strictly from LDAP Distinguished Name.
     Returns (leaf_dept_name, leaf_dept_key, leaf_full_path).
     """
     root_name = _domain_label_from_base_dn(base_dn)
@@ -392,25 +392,7 @@ def _register_ad_dn_hierarchy(
         seen_keys.add(cur_k)
         parent_k = cur_k
 
-    dept_segs = [s.strip() for s in re.split(r"[\\/＞>]+", dept_attr or "") if s.strip()]
-    for idx, d_seg in enumerate(dept_segs):
-        if path_labels and path_labels[-1].lower() == d_seg.lower():
-            continue
-        ou_acc.append(d_seg)
-        cur_k = f"ad:ou:{'/'.join(ou_acc)}"
-        path_labels.append(d_seg)
-        _upsert_department(
-            identity_source="ad",
-            dept_key=cur_k,
-            name=d_seg,
-            parent_key=parent_k,
-            full_path=" / ".join(path_labels),
-            order_no=len(ous_top_down) + idx + 1,
-        )
-        seen_keys.add(cur_k)
-        parent_k = cur_k
-
-    leaf_name = path_labels[-1] if len(path_labels) > 1 else (dept_attr.strip() or root_name)
+    leaf_name = path_labels[-1] if len(path_labels) > 1 else root_name
     return leaf_name, parent_k, " / ".join(path_labels)
 
 
@@ -585,8 +567,8 @@ def _collect_ad_dn_hierarchy_in_memory(
     dept_map: Dict[str, Dict[str, Any]],
 ) -> Tuple[str, str, str]:
     """
-    Parse LDAP Distinguished Name (OU chain) + department attribute in memory without per-row DB fsyncs.
-    Deduplicates repeated ancestor labels so multi-level AD trees stay crisp and clean.
+    Parse LDAP Distinguished Name (strict real OU chain only) in memory without per-row DB fsyncs.
+    Strips ancestor OUs above BaseDN so multi-level AD trees reflect exact real OUs.
     """
     root_key = "ad:root"
     rdns = re.findall(r"(OU|CN|DC)\s*=\s*([^,]+)", dn or "", re.I)
@@ -622,26 +604,7 @@ def _collect_ad_dn_hierarchy_in_memory(
             existing_node["external_dn"] = ext_dn
         parent_k = cur_k
 
-    dept_segs = [s.strip() for s in re.split(r"[\\/＞>]+", dept_attr or "") if s.strip()]
-    for idx, d_seg in enumerate(dept_segs):
-        # Skip if segment already appears anywhere in the OU ancestor chain
-        if any(p.lower() == d_seg.lower() for p in path_labels):
-            continue
-        ou_acc.append(d_seg)
-        cur_k = f"ad:ou:{'/'.join(ou_acc)}"
-        path_labels.append(d_seg)
-        if cur_k not in dept_map:
-            dept_map[cur_k] = {
-                "dept_key": cur_k,
-                "name": d_seg,
-                "parent_key": parent_k,
-                "full_path": " / ".join(path_labels),
-                "order_no": len(ous_top_down) + idx + 1,
-                "external_dn": "",
-            }
-        parent_k = cur_k
-
-    leaf_name = path_labels[-1] if len(path_labels) > 1 else (dept_attr.strip() or root_name)
+    leaf_name = path_labels[-1] if len(path_labels) > 1 else root_name
     return leaf_name, parent_k, " / ".join(path_labels)
 
 
