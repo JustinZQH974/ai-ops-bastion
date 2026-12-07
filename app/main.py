@@ -1188,7 +1188,10 @@ def update_directory_user(
         new_dept = req.department.strip() if req.department is not None else c["department"]
         new_dk = c.get("dept_key") or ""
         new_dfp = c.get("dept_full_path") or ""
-        if req.department is not None or not new_dk:
+        if new_src == "ad" and new_dk.startswith(("ad:ou:", "ad:root")):
+            # Preserve real AD OU hierarchy binding when editing an AD employee's asset grants
+            new_dept = c["department"]
+        elif req.department is not None or not new_dk:
             new_dk, new_dfp = ensure_manual_department_hierarchy(new_src, new_dept)
 
         conn.execute(

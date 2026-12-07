@@ -306,10 +306,70 @@ def _purge_stale_departments(identity_source: str, active_keys: Set[str]) -> Non
 
 
 def ensure_manual_department_hierarchy(identity_source: str, department_text: str) -> Tuple[str, str]:
-    """Ensure slash-delimited department hierarchy nodes exist and return (leaf_dept_key, full_path)."""
+    """Ensure slash-delimited department hierarchy nodes exist and return (leaf_dept_key, full_path).
+    For `ad`, strictly match existing real `ad:ou:...` nodes first and never create duplicate `ad:path:...` nodes or overwrite `ad:root`.
+    """
     src = (identity_source or "manual").strip().lower()
     raw = (department_text or "").strip()
-    root_names = {"ad": "AD 域组织架构", "manual": "自建组织目录"}
+
+    if src == "ad":
+        conn = get_conn()
+        try:
+            root_row = conn.execute(
+                "SELECT dept_key, name, full_path FROM directory_departments WHERE identity_source = 'ad' AND dept_key = 'ad:root'"
+            ).fetchone()
+            if root_row:
+                root_label = root_row["name"]
+            else:
+                ad_cfg = (get_provider_settings("ad", decrypt_secret=False).get("config") or {})
+                root_label = _domain_label_from_base_dn(ad_cfg.get("base_dn") or "") or "AD 域组织架构"
+                _upsert_department(
+                    identity_source="ad",
+                    dept_key="ad:root",
+                    name=root_label,
+                    parent_key="",
+                    full_path=root_label,
+                    order_no=0,
+                )
+            if not raw:
+                return "ad:root", root_label
+            parts = [p.strip() for p in re.split(r"[\\/＞>]+", raw) if p.strip()]
+            if not parts:
+                return "ad:root", root_label
+            leaf_seg = parts[-1]
+            existing_ou = conn.execute(
+                """
+                SELECT dept_key, full_path FROM directory_departments
+                WHERE identity_source = 'ad' AND dept_key LIKE 'ad:ou:%' AND LOWER(name) = LOWER(?)
+                ORDER BY LENGTH(dept_key) ASC LIMIT 1
+                """,
+                (leaf_seg,),
+            ).fetchone()
+            if existing_ou:
+                return existing_ou["dept_key"], existing_ou["full_path"]
+        finally:
+            conn.close()
+
+        parent_k = "ad:root"
+        acc_segments: List[str] = []
+        full_labels: List[str] = [root_label]
+        for idx, seg in enumerate(parts):
+            acc_segments.append(seg)
+            cur_k = f"ad:ou:{'/'.join(acc_segments)}"
+            full_labels.append(seg)
+            cur_full = " / ".join(full_labels)
+            _upsert_department(
+                identity_source="ad",
+                dept_key=cur_k,
+                name=seg,
+                parent_key=parent_k,
+                full_path=cur_full,
+                order_no=idx + 1,
+            )
+            parent_k = cur_k
+        return parent_k, " / ".join(full_labels)
+
+    root_names = {"manual": "自建组织目录"}
     root_key = f"{src}:root"
     root_label = root_names.get(src, "企业组织")
     _upsert_department(identity_source=src, dept_key=root_key, name=root_label, parent_key="", full_path=root_label, order_no=0)
@@ -322,8 +382,8 @@ def ensure_manual_department_hierarchy(identity_source: str, department_text: st
         return root_key, root_label
 
     parent_k = root_key
-    acc_segments: List[str] = []
-    full_labels: List[str] = [root_label]
+    acc_segments = []
+    full_labels = [root_label]
     for idx, seg in enumerate(parts):
         acc_segments.append(seg)
         cur_k = f"{src}:path:{'/'.join(acc_segments)}"

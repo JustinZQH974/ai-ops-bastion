@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.2.2"
+        assert h.json()["version"] == "2.2.3"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -978,7 +978,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.2.2"
+        assert data["version"] == "v2.2.3"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1556,9 +1556,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.2.2"
-        assert len(about_json["release_notes"]) >= 26
-        assert about_json["release_notes"][0]["version"] == "v2.2.2"
+        assert about_json["tag"] == "v2.2.3"
+        assert len(about_json["release_notes"]) >= 27
+        assert about_json["release_notes"][0]["version"] == "v2.2.3"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -1613,6 +1613,18 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         assert any(u["username"] == "sunqi" and u["dept_full_path"].endswith("Infra / DBA") for u in infra_users)
         dba_node = next(ch for ch in infra_node["children"] if ch["name"] == "DBA")
         assert dba_node["children"] == []
+
+        # Editing an AD-synced user's permissions MUST preserve their real ad:ou dept_key and never create a duplicate ad:path node!
+        sunqi_obj = next(u for u in infra_users if u["username"] == "sunqi")
+        upd_sunqi = client.put(
+            f"/api/directory/users/{sunqi_obj['id']}",
+            headers=admin_hdr,
+            json={"department": "DBA", "max_risk_level": "L2"},
+        ).json()
+        assert upd_sunqi["dept_key"] == "ad:ou:Infra/DBA"
+        ad_tree_after_edit = client.get("/api/directory/org-tree?source=ad", headers=admin_hdr).json()
+        assert "ad:path:" not in json.dumps(ad_tree_after_edit)
+        assert ad_tree_after_edit["trees"][0]["name"] == "example.com"
 
         # 3. Verify Multi-Level Feishu Contact v3 Department Tree Sync
         mock_fs = MagicMock()
@@ -2551,13 +2563,13 @@ for line in sys.stdin:
             },
         ).json()
 
-        # Configure batch grant on PARENT department `ad:path:IT支持部` -> child department employee inherits automatically!
+        # Configure batch grant on PARENT department `ad:ou:IT支持部` -> child department employee inherits automatically!
         dept_grant_res = client.put(
             "/api/directory/departments/grant",
             headers=admin_hdr,
             json={
                 "identity_source": "ad",
-                "dept_key": "ad:path:IT支持部",
+                "dept_key": "ad:ou:IT支持部",
                 "allowed_mcp_tools": [
                     "win_ad_mcp__ad_query_user",
                     "win_ad_mcp__ad_create_user",

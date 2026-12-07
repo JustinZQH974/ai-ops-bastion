@@ -2911,14 +2911,14 @@ window.openDirectoryUserModal = async function (personId = null) {
     <div class="form-row">
       <div class="form-group">
         <label>企业身份来源</label>
-        <select id="du-source">
+        <select id="du-source" ${isEdit && p?.identity_source === "ad" ? "disabled" : ""}>
           <option value="ad" ${p?.identity_source === "ad" ? "selected" : ""}>Active Directory 域控员工</option>
           <option value="manual" ${p?.identity_source === "manual" ? "selected" : ""}>手工录入预置人员</option>
         </select>
       </div>
       <div class="form-group">
-        <label>所属部门</label>
-        <input type="text" id="du-dept" value="${escapeHtml(p?.department || "")}" placeholder="如 基础架构部 / DBA组" />
+        <label>所属部门${isEdit && p?.identity_source === "ad" ? "（由 AD 真实 OU 自动同步）" : ""}</label>
+        <input type="text" id="du-dept" value="${escapeHtml(isEdit && p?.identity_source === "ad" ? (p?.dept_full_path || p?.department || "") : (p?.department || ""))}" ${isEdit && p?.identity_source === "ad" ? "disabled" : ""} placeholder="如 基础架构部 / DBA组" />
       </div>
     </div>
     <div class="form-row">
@@ -2986,11 +2986,11 @@ window.submitDirectoryUser = async function (personId = null) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const deptInput = document.getElementById("du-dept");
+  const srcInput = document.getElementById("du-source");
   const payload = {
     username: document.getElementById("du-username").value.trim(),
     display_name: document.getElementById("du-disp").value.trim(),
-    identity_source: document.getElementById("du-source").value,
-    department: document.getElementById("du-dept").value.trim(),
     email: document.getElementById("du-email").value.trim(),
     feishu_open_id: document.getElementById("du-open-id").value.trim(),
     max_risk_level: document.getElementById("du-risk").value,
@@ -3000,6 +3000,8 @@ window.submitDirectoryUser = async function (personId = null) {
     allowed_zones: zones,
     enabled: document.getElementById("du-enabled").value === "true",
   };
+  if (!srcInput.disabled) payload.identity_source = srcInput.value;
+  if (!deptInput.disabled) payload.department = deptInput.value.trim();
 
   try {
     if (personId) {

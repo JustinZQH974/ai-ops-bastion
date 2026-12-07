@@ -5,11 +5,20 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.2.3",
+        "date": "2026-12-07",
+        "title": "修复编辑 AD 员工授权时重复生成同名 ad:path 部门节点的缺陷",
+        "highlights": [
+            "修复管理员在弹窗中编辑 AD 同步员工授权保存时误触发 ensure_manual_department_hierarchy 生成 ad:path 同名重复部门并覆盖 ad:root 名称的缺陷",
+            "前端编辑 AD 员工弹窗将身份来源与所属部门锁定为只读，后端强制保留真实 ad:ou 部门绑定",
+        ],
+    },
     {
         "version": "v2.2.2",
         "date": "2026-12-07",
