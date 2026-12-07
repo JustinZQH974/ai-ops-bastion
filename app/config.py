@@ -5,11 +5,20 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.2.1",
+        "date": "2026-12-07",
+        "title": "彻底清理组织架构与系统配置中的飞书身份源残留文案与提示",
+        "highlights": [
+            "清理「组织架构与人员授权」空树提示、人员弹窗账号标识与邮箱说明中的飞书身份源字样",
+            "清理「系统配置中心」飞书 MFA 卡片中不再适用的「自动复用上方飞书应用」提示",
+        ],
+    },
     {
         "version": "v2.2.0",
         "date": "2026-12-07",

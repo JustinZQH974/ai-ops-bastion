@@ -2521,7 +2521,7 @@ function renderOrgTreeView() {
         : `<div style="font-size:12px;color:var(--text-muted);padding:16px 8px;text-align:center;">${
             rawTrees.length
               ? "没有匹配当前搜索或过滤条件的部门节点"
-              : "暂无已同步组织节点，可在「系统配置 -> 对接身份源」配置后同步 AD 或飞书架构"
+              : "暂无已同步组织节点，可在「系统配置 -> AD 域与飞书 MFA」配置后同步 AD 架构"
           }</div>`
     }
   `;
@@ -2563,16 +2563,11 @@ function populateIdentityProviderForms(prov) {
     if (baseEl) baseEl.value = mfaCfg.feishu_base_url || "https://open.feishu.cn";
     const appIdHintEl = document.getElementById("mfa-appid-hint");
     if (appIdHintEl) {
-      appIdHintEl.textContent =
-        !mfaCfg.app_id && mfa.effective_app_id ? `(当前自动复用飞书应用 ${mfa.effective_app_id})` : "";
+      appIdHintEl.textContent = mfaCfg.app_id ? "(已配置)" : "";
     }
     const secHintEl = document.getElementById("mfa-appsec-hint");
     if (secHintEl) {
-      secHintEl.textContent = mfa.secret_summary?.has_app_secret
-        ? "(已加密配置)"
-        : mfa.has_effective_app_secret
-          ? "(自动复用飞书应用密钥)"
-          : "";
+      secHintEl.textContent = mfa.secret_summary?.has_app_secret ? "(已加密配置)" : "";
     }
     document.getElementById("mfa-default-rec").value = mfaCfg.default_recipient || "";
     renderMfaContactIndexStats(mfa.contact_index);
@@ -2905,7 +2900,7 @@ window.openDirectoryUserModal = async function (personId = null) {
     </div>
     <div class="form-row">
       <div class="form-group">
-        <label>员工账号标识（AD sAMAccountName / 飞书前缀）</label>
+        <label>员工账号标识（AD sAMAccountName / 自建账号）</label>
         <input type="text" id="du-username" value="${escapeHtml(p?.username || "")}" ${isEdit ? "readonly" : ""} placeholder="如 wangwei / liming" />
       </div>
       <div class="form-group">
@@ -2928,7 +2923,7 @@ window.openDirectoryUserModal = async function (personId = null) {
     </div>
     <div class="form-row">
       <div class="form-group">
-        <label>企业邮箱（支持跨 AD/飞书自动同人权限归并与飞书通知）</label>
+        <label>企业邮箱（用于飞书 MFA 查找与通知）</label>
         <input type="text" id="du-email" value="${escapeHtml(p?.email || "")}" placeholder="如 wangwei@example.com" />
       </div>
       <div class="form-group">
@@ -4148,7 +4143,7 @@ window.openCreateJitModal = async function () {
       <div class="form-group">
         <label>授权对象类型</label>
         <select id="jit-gtype">
-          <option value="user">企业目录员工账号 (AD / 飞书 Username)</option>
+          <option value="user">企业目录员工账号 (AD / 自建 Username)</option>
           <option value="agent">对外智能体 ID (Agent ID)</option>
         </select>
       </div>

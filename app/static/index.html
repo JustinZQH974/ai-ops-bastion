@@ -114,7 +114,7 @@
         </form>
 
         <div class="login-arch-note">
-          等保 2.0 架构说明：平台管控台采用「自建 RBAC 角色 + 飞书机器人一对一动态令牌 / TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域与飞书身份支持按员工姓名自动匹配推送动态令牌。
+          等保 2.0 架构说明：平台管控台采用「自建 RBAC 角色 + 飞书机器人一对一动态令牌 / TOTP 双因子」鉴权并全程写入哈希链审计；企业 AD 域员工支持按姓名自动匹配飞书 MFA 推送动态令牌。
         </div>
       </div>
     </div>
@@ -130,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v2.2.0</span>
+            <span id="sidebar-version" class="version-pill">v2.2.1</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -1168,7 +1168,7 @@
           <div class="page-header">
             <div>
               <h2>系统配置中心</h2>
-              <p>集中管理平台自身安全合规基线、AI 原生防御与网关参数、AD/飞书身份源与动态 MFA 对接、UI 主题外观，以及系统关于与版本演进说明</p>
+              <p>集中管理平台自身安全合规基线、AI 原生防御与网关参数、AD 域身份源与飞书动态 MFA 对接、UI 主题外观，以及系统关于与版本演进说明</p>
             </div>
           </div>
 
@@ -1409,12 +1409,12 @@
 
               <div class="form-row">
                 <div class="form-group">
-                  <label>飞书自建应用机器人 App ID（若上方飞书卡片已填可留空自动复用） <span id="mfa-appid-hint" style="color:var(--emerald);"></span></label>
+                  <label>飞书自建应用机器人 App ID <span id="mfa-appid-hint" style="color:var(--emerald);"></span></label>
                   <input type="text" id="mfa-appid" placeholder="cli_xxxxxxxxxxxx" />
                 </div>
                 <div class="form-group">
                   <label>飞书自建应用机器人 App Secret <span id="mfa-appsec-hint" style="color:var(--emerald);"></span></label>
-                  <input type="password" id="mfa-appsecret" placeholder="留空保持已加密密钥不变（或自动复用上方飞书应用密钥）" />
+                  <input type="password" id="mfa-appsecret" placeholder="留空保持已加密密钥不变" />
                 </div>
               </div>
 
@@ -1563,7 +1563,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人门户工作台</span>
-            <span id="portal-version-pill" class="version-pill">v2.2.0</span>
+            <span id="portal-version-pill" class="version-pill">v2.2.1</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">访问个人业务系统 · 查看授权 MCP / 数据库 / 设备资产 · 自助创建 MCP 接入令牌</div>
         </div>
