@@ -130,7 +130,7 @@
           </div>
           <div>
             <h1>AI Ops Bastion</h1>
-            <span id="sidebar-version" class="version-pill">v2.3.0</span>
+            <span id="sidebar-version" class="version-pill">v2.3.1</span>
           </div>
         </div>
         <ul class="nav-list">
@@ -544,6 +544,28 @@
               <span>接入的 MCP 服务</span>
               <span id="ac-cnt-mcp" class="subtab-count-badge">0</span>
             </button>
+          </div>
+
+          <div id="asset-filter-bar" class="panel-box" style="padding:12px 16px;margin-bottom:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div id="asset-cat-pills" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+              <span id="asset-filter-stats" class="mono" style="font-size:12px;color:var(--text-muted);">共 0 条</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="asset-filter-proto" onchange="onAssetFilterChange()" style="width:auto;min-width:130px;">
+                <option value="">全部协议</option>
+              </select>
+              <select id="asset-filter-zone" onchange="onAssetFilterChange()" style="width:auto;min-width:130px;">
+                <option value="">全部安全域</option>
+              </select>
+              <select id="asset-filter-status" onchange="onAssetFilterChange()" style="width:auto;min-width:115px;">
+                <option value="">全部状态</option>
+                <option value="enabled">仅已启用</option>
+                <option value="disabled">仅已停用</option>
+              </select>
+              <input type="text" id="asset-filter-kw" placeholder="搜索资产名称 / 地址 / 标签 / 用途..." oninput="onAssetFilterChange()" style="flex:1;min-width:200px;" />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="resetAssetFilters()">重置筛选</button>
+            </div>
           </div>
 
           <div id="asset-pane-infra">
@@ -1564,7 +1586,7 @@
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:16px;">AI Ops Bastion</strong>
             <span class="pill pill-proto">个人门户工作台</span>
-            <span id="portal-version-pill" class="version-pill">v2.3.0</span>
+            <span id="portal-version-pill" class="version-pill">v2.3.1</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">访问个人业务系统 · 查看授权 MCP / 数据库 / 设备资产 · 自助创建 MCP 接入令牌</div>
         </div>

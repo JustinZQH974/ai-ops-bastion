@@ -5,11 +5,20 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.3.1",
+        "date": "2026-12-07",
+        "title": "统一资产管理中心支持按子类别、协议、安全域、状态与关键字多维筛选",
+        "highlights": [
+            "在统一资产管理中心 4 大类 Tab 下方新增动态子类别胶囊（linux/windows/network/security/cloud 等含数量徽章）、协议下拉、安全域下拉、状态筛选、关键字搜索与一键重置",
+            "切换至「接入的 MCP 服务」Tab 时自动切换为传输类型胶囊（stdio / streamable_http / sse），筛选条件变化时自动回第 1 页并实时显示命中总数",
+        ],
+    },
     {
         "version": "v2.3.0",
         "date": "2026-12-07",

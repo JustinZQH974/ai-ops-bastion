@@ -713,9 +713,154 @@ let activeAssetGroup = ["device", "database", "system", "mcp"].includes(localSto
   : "device";
 let cachedAssetCatalog = null;
 
+let assetFilterState = {
+  category: "",
+  protocol: "",
+  zone: "",
+  status: "",
+  keyword: "",
+};
+
+const ASSET_CATEGORY_LABELS = {
+  linux: "Linux 主机",
+  windows: "Windows 主机",
+  network: "网络设备",
+  security: "安全设备",
+  cloud: "云与虚拟化",
+  database: "数据库",
+  business_system: "业务系统",
+  portal: "Web 门户",
+  stdio: "Stdio 本地进程",
+  streamable_http: "Streamable HTTP",
+  sse: "HTTP + SSE",
+};
+
+function _assetCatLabel(cat) {
+  return ASSET_CATEGORY_LABELS[cat] || cat;
+}
+
+window.buildAssetFilterControls = function () {
+  const pillsBox = document.getElementById("asset-cat-pills");
+  const protoSel = document.getElementById("asset-filter-proto");
+  const zoneSel = document.getElementById("asset-filter-zone");
+  if (!pillsBox) return;
+
+  const isMcp = activeAssetGroup === "mcp";
+  if (protoSel) protoSel.classList.toggle("hidden", isMcp);
+  if (zoneSel) zoneSel.classList.toggle("hidden", isMcp);
+
+  if (isMcp) {
+    const servers = cachedMcpHubServers || [];
+    const counts = {};
+    servers.forEach((s) => {
+      const k = String(s.transport_type || "streamable_http").toLowerCase();
+      counts[k] = (counts[k] || 0) + 1;
+    });
+    const keys = Object.keys(counts);
+    if (assetFilterState.category && !counts[assetFilterState.category]) {
+      assetFilterState.category = "";
+    }
+    pillsBox.innerHTML = [
+      `<button type="button" class="asset-group-pill ${assetFilterState.category === "" ? "active" : ""}" onclick="selectAssetCategoryFilter('')">全部类型 (${servers.length})</button>`,
+      ...keys.map(
+        (k) =>
+          `<button type="button" class="asset-group-pill ${assetFilterState.category === k ? "active" : ""}" onclick="selectAssetCategoryFilter('${escapeHtml(k)}')">${escapeHtml(_assetCatLabel(k))} (${counts[k]})</button>`
+      ),
+    ].join("");
+    return;
+  }
+
+  const groupAssets = cachedAssets.filter((a) => (a.asset_group || "device") === activeAssetGroup);
+  const catCounts = {};
+  const protoSet = new Set();
+  const zoneSet = new Set();
+  groupAssets.forEach((a) => {
+    const cat = String(a.category || "other").toLowerCase();
+    catCounts[cat] = (catCounts[cat] || 0) + 1;
+    if (a.protocol) protoSet.add(String(a.protocol).toLowerCase());
+    if (a.zone) zoneSet.add(String(a.zone));
+  });
+
+  if (assetFilterState.category && !catCounts[assetFilterState.category]) {
+    assetFilterState.category = "";
+  }
+  const catKeys = Object.keys(catCounts).sort((a, b) => catCounts[b] - catCounts[a]);
+  pillsBox.innerHTML = [
+    `<button type="button" class="asset-group-pill ${assetFilterState.category === "" ? "active" : ""}" onclick="selectAssetCategoryFilter('')">全部类别 (${groupAssets.length})</button>`,
+    ...catKeys.map(
+      (k) =>
+        `<button type="button" class="asset-group-pill ${assetFilterState.category === k ? "active" : ""}" onclick="selectAssetCategoryFilter('${escapeHtml(k)}')">${escapeHtml(_assetCatLabel(k))} (${catCounts[k]})</button>`
+    ),
+  ].join("");
+
+  if (protoSel) {
+    const prevProto = assetFilterState.protocol || "";
+    const protos = Array.from(protoSet).sort();
+    protoSel.innerHTML = `<option value="">全部协议</option>` + protos.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p.toUpperCase())}</option>`).join("");
+    protoSel.value = protos.includes(prevProto) ? prevProto : "";
+    assetFilterState.protocol = protoSel.value;
+  }
+  if (zoneSel) {
+    const prevZone = assetFilterState.zone || "";
+    const zones = Array.from(zoneSet).sort();
+    zoneSel.innerHTML = `<option value="">全部安全域</option>` + zones.map((z) => `<option value="${escapeHtml(z)}">${escapeHtml(z)}</option>`).join("");
+    zoneSel.value = zones.includes(prevZone) ? prevZone : "";
+    assetFilterState.zone = zoneSel.value;
+  }
+};
+
+window.selectAssetCategoryFilter = function (cat) {
+  assetFilterState.category = cat || "";
+  if (ENHANCED_TABLE_STATE["assets-tbody"]) ENHANCED_TABLE_STATE["assets-tbody"].page = 1;
+  buildAssetFilterControls();
+  if (activeAssetGroup === "mcp") {
+    renderMcpHubServersList();
+  } else {
+    renderInfraAssetsTable();
+  }
+};
+
+window.onAssetFilterChange = function () {
+  assetFilterState.protocol = document.getElementById("asset-filter-proto")?.value || "";
+  assetFilterState.zone = document.getElementById("asset-filter-zone")?.value || "";
+  assetFilterState.status = document.getElementById("asset-filter-status")?.value || "";
+  assetFilterState.keyword = (document.getElementById("asset-filter-kw")?.value || "").trim().toLowerCase();
+  if (ENHANCED_TABLE_STATE["assets-tbody"]) ENHANCED_TABLE_STATE["assets-tbody"].page = 1;
+  if (activeAssetGroup === "mcp") {
+    renderMcpHubServersList();
+  } else {
+    renderInfraAssetsTable();
+  }
+};
+
+window.resetAssetFilters = function () {
+  assetFilterState = { category: "", protocol: "", zone: "", status: "", keyword: "" };
+  const pEl = document.getElementById("asset-filter-proto");
+  const zEl = document.getElementById("asset-filter-zone");
+  const sEl = document.getElementById("asset-filter-status");
+  const kEl = document.getElementById("asset-filter-kw");
+  if (pEl) pEl.value = "";
+  if (zEl) zEl.value = "";
+  if (sEl) sEl.value = "";
+  if (kEl) kEl.value = "";
+  if (ENHANCED_TABLE_STATE["assets-tbody"]) ENHANCED_TABLE_STATE["assets-tbody"].page = 1;
+  buildAssetFilterControls();
+  if (activeAssetGroup === "mcp") {
+    renderMcpHubServersList();
+  } else {
+    renderInfraAssetsTable();
+  }
+};
+
 window.switchAssetGroupTab = function (grp) {
   activeAssetGroup = ["device", "database", "system", "mcp"].includes(grp) ? grp : "device";
   localStorage.setItem("bastion_asset_group", activeAssetGroup);
+  assetFilterState.category = "";
+  assetFilterState.protocol = "";
+  const pEl = document.getElementById("asset-filter-proto");
+  if (pEl) pEl.value = "";
+  if (ENHANCED_TABLE_STATE["assets-tbody"]) ENHANCED_TABLE_STATE["assets-tbody"].page = 1;
+
   document.querySelectorAll(".asset-group-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.agroup === activeAssetGroup);
   });
@@ -735,6 +880,7 @@ window.switchAssetGroupTab = function (grp) {
     addBtn.textContent = labelMap[activeAssetGroup] || "+ 纳管新资产";
   }
 
+  buildAssetFilterControls();
   if (isMcp) {
     renderMcpHubServersList();
   } else {
@@ -782,7 +928,26 @@ function renderInfraAssetsTable() {
   const canEdit = userHasPerm("assets:write") || userHasPerm("iam:manage");
   const tbody = document.getElementById("assets-tbody");
   if (!tbody) return;
-  const list = cachedAssets.filter((a) => (a.asset_group || "device") === activeAssetGroup);
+  const groupList = cachedAssets.filter((a) => (a.asset_group || "device") === activeAssetGroup);
+  const kw = assetFilterState.keyword;
+  const list = groupList.filter((a) => {
+    if (assetFilterState.category && String(a.category || "").toLowerCase() !== assetFilterState.category) return false;
+    if (assetFilterState.protocol && String(a.protocol || "").toLowerCase() !== assetFilterState.protocol) return false;
+    if (assetFilterState.zone && String(a.zone || "") !== assetFilterState.zone) return false;
+    if (assetFilterState.status === "enabled" && !a.enabled) return false;
+    if (assetFilterState.status === "disabled" && a.enabled) return false;
+    if (kw) {
+      const ext = a.extra_config || {};
+      const hay = [a.name, a.host, a.port, a.category, a.protocol, a.zone, a.tags, a.description, ext.portal_url, ext.base_url]
+        .map((v) => String(v || "").toLowerCase())
+        .join(" ");
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+
+  const statsEl = document.getElementById("asset-filter-stats");
+  if (statsEl) statsEl.textContent = `命中 ${list.length} / 共 ${groupList.length} 条`;
 
   const emptyHintMap = {
     device: "尚未纳管任何服务器、网络或安全设备资产，请点击右上角「+ 纳管新设备资产」或批量导入",
@@ -791,7 +956,8 @@ function renderInfraAssetsTable() {
   };
 
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:24px;">${escapeHtml(emptyHintMap[activeAssetGroup] || "暂无资产记录")}</td></tr>`;
+    const msg = groupList.length ? "当前筛选条件下无匹配资产，请调整筛选条件或点击「重置筛选」" : (emptyHintMap[activeAssetGroup] || "暂无资产记录");
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:24px;">${escapeHtml(msg)}</td></tr>`;
     return;
   }
 
@@ -5716,9 +5882,23 @@ window.loadMcpHub = async function () {
 function renderMcpHubServersList() {
   const box = document.getElementById("mcphub-servers-container");
   if (!box) return;
-  const servers = cachedMcpHubServers || [];
+  const allServers = cachedMcpHubServers || [];
+  const kw = assetFilterState.keyword;
+  const servers = allServers.filter((s) => {
+    if (assetFilterState.category && String(s.transport_type || "").toLowerCase() !== assetFilterState.category) return false;
+    if (assetFilterState.status === "enabled" && !s.enabled) return false;
+    if (assetFilterState.status === "disabled" && s.enabled) return false;
+    if (kw) {
+      const hay = [s.name, s.slug, s.description, s.endpoint_url, s.command].map((v) => String(v || "").toLowerCase()).join(" ");
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+  const statsEl = document.getElementById("asset-filter-stats");
+  if (statsEl) statsEl.textContent = `命中 ${servers.length} / 共 ${allServers.length} 条`;
+
   try {
-    if (!servers.length) {
+    if (!allServers.length) {
       box.innerHTML = `
         <div class="panel-box" style="text-align:center;padding:38px 24px;">
           <h3 style="margin-bottom:8px;">尚未导入自定义 MCP 服务</h3>
@@ -5729,6 +5909,14 @@ function renderMcpHubServersList() {
             <button class="btn btn-secondary" onclick="openImportMcpJsonModal()">粘贴 mcp.json 批量导入</button>
             <button class="btn btn-primary" onclick="openUpsertMcpServerModal()">+ 新建 / 托管自定义 MCP（含 AD 示例模板）</button>
           </div>
+        </div>
+      `;
+      return;
+    }
+    if (!servers.length) {
+      box.innerHTML = `
+        <div class="panel-box" style="text-align:center;padding:28px 20px;color:var(--text-muted);">
+          当前筛选条件下无匹配的 MCP 服务，请调整条件或点击「重置筛选」。
         </div>
       `;
       return;

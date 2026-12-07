@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.3.0"
+        assert h.json()["version"] == "2.3.1"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -978,7 +978,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.3.0"
+        assert data["version"] == "v2.3.1"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1556,9 +1556,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.3.0"
-        assert len(about_json["release_notes"]) >= 29
-        assert about_json["release_notes"][0]["version"] == "v2.3.0"
+        assert about_json["tag"] == "v2.3.1"
+        assert len(about_json["release_notes"]) >= 30
+        assert about_json["release_notes"][0]["version"] == "v2.3.1"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -4283,6 +4283,32 @@ def test_v230_universal_table_pagination_resizing_and_log_limits():
 
         for cls in (".col-resize-handle", ".table-height-resizer", ".table-pager-bar", "table.is-col-resized"):
             assert cls in css_doc
+
+
+def test_v231_asset_center_category_protocol_zone_filtering():
+    """Verify v2.3.1 unified asset center supports multi-dim filtering (category pills, protocol, zone, status, keyword)."""
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        js_doc = client.get("/static/app.js").text
+
+        for dom_id in (
+            'id="asset-filter-bar"',
+            'id="asset-cat-pills"',
+            'id="asset-filter-stats"',
+            'id="asset-filter-proto"',
+            'id="asset-filter-zone"',
+            'id="asset-filter-status"',
+            'id="asset-filter-kw"',
+        ):
+            assert dom_id in html_doc
+
+        for fn in (
+            "buildAssetFilterControls",
+            "selectAssetCategoryFilter",
+            "onAssetFilterChange",
+            "resetAssetFilters",
+        ):
+            assert fn in js_doc
 
 
 
