@@ -2606,23 +2606,75 @@ window.goToDirPage = function (targetPage) {
   loadDirectoryUsersOnly();
 };
 
+function _getTablePrefs(tbodyId) {
+  try {
+    const raw = localStorage.getItem(`bastion_tbl_prefs:${tbodyId}`);
+    return raw ? JSON.parse(raw) : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+function _saveTablePrefs(tbodyId, patch) {
+  try {
+    const cur = _getTablePrefs(tbodyId);
+    localStorage.setItem(`bastion_tbl_prefs:${tbodyId}`, JSON.stringify({ ...cur, ...patch }));
+  } catch (_e) {}
+}
+
+function _buildPageNumbers(cur, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = new Set([1, 2, cur - 1, cur, cur + 1, total - 1, total]);
+  const sorted = Array.from(pages).filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) out.push("...");
+    out.push(sorted[i]);
+  }
+  return out;
+}
+
+window.onDirPageSizeChange = function () {
+  const sel = document.getElementById("dir-page-size");
+  const ps = Number(sel?.value || 20);
+  _saveTablePrefs("dir-users-tbody", { pageSize: [10, 20, 50, 100].includes(ps) ? ps : 20 });
+  resetDirPageAndLoad();
+};
+
 function renderDirPaginationBar(total, page, pageSize, totalPages) {
   const bar = document.getElementById("dir-pagination-bar");
   if (!bar) return;
+  bar.className = "table-pager-bar";
   if (!total) {
-    bar.innerHTML = "";
+    bar.innerHTML = `
+      <div>共 <strong class="mono">0</strong> 名员工</div>
+      <div class="table-pager-controls">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="resetTableLayoutPrefs('dir-users-tbody')">重置列宽/高度</button>
+      </div>
+    `;
     return;
   }
   const startIdx = (page - 1) * pageSize + 1;
   const endIdx = Math.min(total, page * pageSize);
+  const nums = _buildPageNumbers(page, totalPages)
+    .map((p) =>
+      p === "..."
+        ? `<span style="padding:0 4px;">...</span>`
+        : `<button type="button" class="table-page-num-btn ${p === page ? "active" : ""}" onclick="goToDirPage(${p})">${p}</button>`
+    )
+    .join("");
   bar.innerHTML = `
-    <div>显示第 <strong class="mono">${startIdx} - ${endIdx}</strong> 条 · 共 <strong class="mono">${total}</strong> 名员工</div>
-    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+    <div>显示第 <strong class="mono">${startIdx} - ${endIdx}</strong> 条 · 共 <strong class="mono">${total}</strong> 名员工 · 第 <strong class="mono">${page} / ${totalPages}</strong> 页</div>
+    <div class="table-pager-controls">
       <button type="button" class="btn btn-secondary btn-sm" ${page <= 1 ? "disabled" : ""} onclick="goToDirPage(1)">首页</button>
       <button type="button" class="btn btn-secondary btn-sm" ${page <= 1 ? "disabled" : ""} onclick="goToDirPage(${page - 1})">上一页</button>
-      <span class="mono" style="padding:0 6px;">第 <strong>${page}</strong> / ${totalPages} 页</span>
+      ${nums}
       <button type="button" class="btn btn-secondary btn-sm" ${page >= totalPages ? "disabled" : ""} onclick="goToDirPage(${page + 1})">下一页</button>
       <button type="button" class="btn btn-secondary btn-sm" ${page >= totalPages ? "disabled" : ""} onclick="goToDirPage(${totalPages})">末页</button>
+      <span style="display:inline-flex;align-items:center;gap:4px;">
+        跳至 <input type="number" min="1" max="${totalPages}" value="${page}" class="table-pager-jump" onkeydown="if(event.key==='Enter'){goToDirPage(this.value)}" /> 页
+      </span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="resetTableLayoutPrefs('dir-users-tbody')">重置列宽/高度</button>
     </div>
   `;
 }
@@ -2632,7 +2684,15 @@ window.loadDirectoryUsersOnly = async function (overrideSource = null) {
     const src = overrideSource !== null ? overrideSource : selectedOrgSource;
     const kw = document.getElementById("dir-kw-filter")?.value.trim() || "";
     const onlyGranted = !!document.getElementById("dir-only-granted")?.checked;
-    const pageSize = Number(document.getElementById("dir-page-size")?.value || 50);
+    const sizeSel = document.getElementById("dir-page-size");
+    const savedPs = _getTablePrefs("dir-users-tbody").pageSize;
+    if (sizeSel && !sizeSel.dataset.prefLoaded) {
+      if ([10, 20, 50, 100].includes(Number(savedPs))) {
+        sizeSel.value = String(savedPs);
+      }
+      sizeSel.dataset.prefLoaded = "1";
+    }
+    const pageSize = Number(sizeSel?.value || 20);
 
     const qs = new URLSearchParams({
       page: String(dirCurrentPage),
@@ -6424,7 +6484,258 @@ window.submitDepartmentGrant = async function () {
   }
 };
 
+/* -------------------- Universal Table Resizer & Pagination Engine (v2.3.0) -------------------- */
+const ENHANCED_TABLE_STATE = {};
+
+function _applyTableSavedDimensions(tbodyId, table, wrap) {
+  const prefs = _getTablePrefs(tbodyId);
+  if (prefs.heightPx && wrap) {
+    const h = Math.max(160, Math.min(1200, Number(prefs.heightPx)));
+    wrap.style.height = `${h}px`;
+    wrap.style.maxHeight = `${h}px`;
+  } else if (wrap) {
+    wrap.style.height = "";
+    wrap.style.maxHeight = "";
+  }
+
+  const ths = Array.from(table.querySelectorAll("thead th"));
+  if (Array.isArray(prefs.colWidths) && prefs.colWidths.length === ths.length) {
+    table.classList.add("is-col-resized");
+    let totalW = 0;
+    ths.forEach((th, idx) => {
+      const w = Math.max(56, Number(prefs.colWidths[idx]) || 120);
+      th.style.width = `${w}px`;
+      th.style.minWidth = `${w}px`;
+      totalW += w;
+    });
+    table.style.width = `${totalW}px`;
+  } else {
+    table.classList.remove("is-col-resized");
+    table.style.width = "";
+    ths.forEach((th) => {
+      th.style.width = "";
+      th.style.minWidth = "";
+    });
+  }
+}
+
+window.resetTableLayoutPrefs = function (tbodyId) {
+  const cur = _getTablePrefs(tbodyId);
+  _saveTablePrefs(tbodyId, { colWidths: null, heightPx: null, pageSize: cur.pageSize || 20 });
+  const tbody = document.getElementById(tbodyId);
+  const table = tbody?.closest("table");
+  const wrap = table?.closest(".table-wrap");
+  if (table && wrap) {
+    _applyTableSavedDimensions(tbodyId, table, wrap);
+  }
+  showToast("表格列宽与高度已恢复默认");
+};
+
+function _attachColumnResizers(tbodyId, table) {
+  const ths = Array.from(table.querySelectorAll("thead th"));
+  ths.forEach((th, colIdx) => {
+    if (th.querySelector(".col-resize-handle")) return;
+    const handle = document.createElement("div");
+    handle.className = "col-resize-handle";
+    handle.title = "左右拖拽调整列宽";
+    th.appendChild(handle);
+
+    handle.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handle.classList.add("active");
+
+      // Snapshot current rendered widths of ALL columns before locking table-layout: fixed
+      const widths = ths.map((cell) => Math.max(56, Math.round(cell.getBoundingClientRect().width)));
+      table.classList.add("is-col-resized");
+      ths.forEach((cell, i) => {
+        cell.style.width = `${widths[i]}px`;
+        cell.style.minWidth = `${widths[i]}px`;
+      });
+
+      const startX = e.clientX;
+      const startColW = widths[colIdx];
+
+      const onMove = (ev) => {
+        const delta = ev.clientX - startX;
+        const nextW = Math.max(56, startColW + delta);
+        widths[colIdx] = nextW;
+        th.style.width = `${nextW}px`;
+        th.style.minWidth = `${nextW}px`;
+        const totalW = widths.reduce((acc, v) => acc + v, 0);
+        table.style.width = `${totalW}px`;
+      };
+
+      const onUp = () => {
+        handle.classList.remove("active");
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        _saveTablePrefs(tbodyId, { colWidths: widths });
+      };
+
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+  });
+}
+
+function _attachHeightResizer(tbodyId, wrap) {
+  if (wrap.nextElementSibling?.classList.contains("table-height-resizer")) {
+    return wrap.nextElementSibling;
+  }
+  const resizer = document.createElement("div");
+  resizer.className = "table-height-resizer";
+  resizer.title = "上下拖拽调整表格显示高度";
+  wrap.insertAdjacentElement("afterend", resizer);
+
+  resizer.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    resizer.classList.add("active");
+    const startY = e.clientY;
+    const startH = Math.max(160, Math.round(wrap.getBoundingClientRect().height));
+
+    const onMove = (ev) => {
+      const nextH = Math.max(160, Math.min(1200, startH + (ev.clientY - startY)));
+      wrap.style.height = `${nextH}px`;
+      wrap.style.maxHeight = `${nextH}px`;
+    };
+
+    const onUp = () => {
+      resizer.classList.remove("active");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      const finalH = Math.max(160, Math.round(wrap.getBoundingClientRect().height));
+      _saveTablePrefs(tbodyId, { heightPx: finalH });
+    };
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+  return resizer;
+}
+
+window.setEnhancedTablePage = function (tbodyId, nextPage) {
+  const st = ENHANCED_TABLE_STATE[tbodyId];
+  if (!st) return;
+  st.page = Math.max(1, Number(nextPage) || 1);
+  _renderEnhancedTablePage(tbodyId);
+};
+
+window.setEnhancedTablePageSize = function (tbodyId, nextSize) {
+  const st = ENHANCED_TABLE_STATE[tbodyId];
+  if (!st) return;
+  const ps = [10, 20, 50, 100].includes(Number(nextSize)) ? Number(nextSize) : 20;
+  st.pageSize = ps;
+  st.page = 1;
+  _saveTablePrefs(tbodyId, { pageSize: ps });
+  _renderEnhancedTablePage(tbodyId);
+};
+
+function _isEmptyPlaceholderRow(tr) {
+  const tds = tr.children;
+  return tds.length === 1 && Number(tds[0].getAttribute("colspan") || "1") > 1;
+}
+
+function _renderEnhancedTablePage(tbodyId) {
+  const st = ENHANCED_TABLE_STATE[tbodyId];
+  if (!st) return;
+  const { tbody, pagerEl } = st;
+  const allRows = Array.from(tbody.children).filter((el) => el.tagName === "TR");
+  const isPlaceholderOnly = allRows.length === 1 && _isEmptyPlaceholderRow(allRows[0]);
+  const dataRows = isPlaceholderOnly ? [] : allRows;
+  const total = dataRows.length;
+
+  const pageSize = st.pageSize || 20;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  if (st.page > totalPages) st.page = totalPages;
+  if (st.page < 1) st.page = 1;
+
+  if (!isPlaceholderOnly) {
+    const startIdx = (st.page - 1) * pageSize;
+    const endIdx = startIdx + pageSize;
+    dataRows.forEach((tr, idx) => {
+      tr.style.display = idx >= startIdx && idx < endIdx ? "" : "none";
+    });
+  } else {
+    allRows[0].style.display = "";
+  }
+
+  if (!pagerEl) return;
+  const showStart = total ? (st.page - 1) * pageSize + 1 : 0;
+  const showEnd = total ? Math.min(total, st.page * pageSize) : 0;
+  const nums = _buildPageNumbers(st.page, totalPages)
+    .map((p) =>
+      p === "..."
+        ? `<span style="padding:0 4px;">...</span>`
+        : `<button type="button" class="table-page-num-btn ${p === st.page ? "active" : ""}" onclick="setEnhancedTablePage('${tbodyId}', ${p})">${p}</button>`
+    )
+    .join("");
+
+  pagerEl.innerHTML = `
+    <div>${total ? `显示第 <strong class="mono">${showStart} - ${showEnd}</strong> 条 · ` : ""}共 <strong class="mono">${total}</strong> 条 · 第 <strong class="mono">${st.page} / ${totalPages}</strong> 页</div>
+    <div class="table-pager-controls">
+      <select class="table-pager-size" onchange="setEnhancedTablePageSize('${tbodyId}', this.value)" aria-label="每页显示条数">
+        <option value="10" ${pageSize === 10 ? "selected" : ""}>10 条 / 页</option>
+        <option value="20" ${pageSize === 20 ? "selected" : ""}>20 条 / 页</option>
+        <option value="50" ${pageSize === 50 ? "selected" : ""}>50 条 / 页</option>
+        <option value="100" ${pageSize === 100 ? "selected" : ""}>100 条 / 页</option>
+      </select>
+      <button type="button" class="btn btn-secondary btn-sm" ${st.page <= 1 ? "disabled" : ""} onclick="setEnhancedTablePage('${tbodyId}', 1)">首页</button>
+      <button type="button" class="btn btn-secondary btn-sm" ${st.page <= 1 ? "disabled" : ""} onclick="setEnhancedTablePage('${tbodyId}', ${st.page - 1})">上一页</button>
+      ${nums}
+      <button type="button" class="btn btn-secondary btn-sm" ${st.page >= totalPages ? "disabled" : ""} onclick="setEnhancedTablePage('${tbodyId}', ${st.page + 1})">下一页</button>
+      <button type="button" class="btn btn-secondary btn-sm" ${st.page >= totalPages ? "disabled" : ""} onclick="setEnhancedTablePage('${tbodyId}', ${totalPages})">末页</button>
+      <span style="display:inline-flex;align-items:center;gap:4px;">
+        跳至 <input type="number" min="1" max="${totalPages}" value="${st.page}" class="table-pager-jump" onkeydown="if(event.key==='Enter'){setEnhancedTablePage('${tbodyId}', this.value)}" /> 页
+      </span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="resetTableLayoutPrefs('${tbodyId}')">重置列宽/高度</button>
+    </div>
+  `;
+}
+
+window.initAllEnhancedTables = function () {
+  document.querySelectorAll(".table-wrap > table").forEach((table) => {
+    const tbody = table.querySelector("tbody[id]");
+    if (!tbody) return;
+    const tbodyId = tbody.id;
+    const wrap = table.closest(".table-wrap");
+    if (!wrap || table.dataset.enhanced === "1") return;
+    table.dataset.enhanced = "1";
+
+    _attachColumnResizers(tbodyId, table);
+    const heightResizer = _attachHeightResizer(tbodyId, wrap);
+    _applyTableSavedDimensions(tbodyId, table, wrap);
+
+    // `dir-users-tbody` uses server-side pagination (`#dir-pagination-bar`)
+    if (tbodyId === "dir-users-tbody") return;
+
+    const prefs = _getTablePrefs(tbodyId);
+    const initPageSize = [10, 20, 50, 100].includes(Number(prefs.pageSize)) ? Number(prefs.pageSize) : 20;
+
+    let pagerEl = heightResizer.nextElementSibling;
+    if (!pagerEl || !pagerEl.classList.contains("table-pager-bar")) {
+      pagerEl = document.createElement("div");
+      pagerEl.className = "table-pager-bar";
+      heightResizer.insertAdjacentElement("afterend", pagerEl);
+    }
+
+    ENHANCED_TABLE_STATE[tbodyId] = {
+      tbody,
+      pagerEl,
+      page: 1,
+      pageSize: initPageSize,
+    };
+
+    const obs = new MutationObserver(() => {
+      _renderEnhancedTablePage(tbodyId);
+    });
+    obs.observe(tbody, { childList: true });
+    _renderEnhancedTablePage(tbodyId);
+  });
+};
+
 /* Boot */
+initAllEnhancedTables();
 if (authToken) {
   enterApp();
 } else if (portalToken) {

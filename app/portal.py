@@ -1016,7 +1016,7 @@ def portal_list_my_audit_logs(me: Dict[str, Any] = Depends(require_portal_user))
                        tool_name, action_summary, risk_level, decision, duration_ms
                 FROM audit_logs
                 WHERE agent_id IN ({placeholders}) OR agent_name LIKE ? OR agent_name LIKE ?
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 500
                 """,
                 (*token_ids, user_tag, portal_tag),
             ).fetchall()
@@ -1027,7 +1027,7 @@ def portal_list_my_audit_logs(me: Dict[str, Any] = Depends(require_portal_user))
                        tool_name, action_summary, risk_level, decision, duration_ms
                 FROM audit_logs
                 WHERE agent_name LIKE ? OR agent_name LIKE ?
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 500
                 """,
                 (user_tag, portal_tag),
             ).fetchall()

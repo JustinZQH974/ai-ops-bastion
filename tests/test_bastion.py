@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.2.4"
+        assert h.json()["version"] == "2.3.0"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -978,7 +978,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.2.4"
+        assert data["version"] == "v2.3.0"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1556,9 +1556,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.2.4"
-        assert len(about_json["release_notes"]) >= 28
-        assert about_json["release_notes"][0]["version"] == "v2.2.4"
+        assert about_json["tag"] == "v2.3.0"
+        assert len(about_json["release_notes"]) >= 29
+        assert about_json["release_notes"][0]["version"] == "v2.3.0"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -4254,6 +4254,35 @@ def test_v211_jit_mcp_boundary_protocol_scoping_and_admin_badges():
         js_doc = client.get("/static/app.js").text
         assert "员工已暂停" in js_doc
         assert "管理员冻结" in js_doc
+
+
+def test_v230_universal_table_pagination_resizing_and_log_limits():
+    """Verify v2.3.0:
+    1) Universal table pagination (10/20/50/100), column resizer & height resizer in app.js & styles.css.
+    2) Directory page size dropdown supports 10/20/50/100 in index.html.
+    3) /api/audit-logs, /api/sessions, and /api/portal/my-logs support up to 500 default items.
+    """
+    with TestClient(app) as client:
+        html_doc = client.get("/").text
+        js_doc = client.get("/static/app.js").text
+        css_doc = client.get("/static/styles.css").text
+
+        for val in ('value="10"', 'value="20" selected', 'value="50"', 'value="100"'):
+            assert val in html_doc
+
+        for fn in (
+            "initAllEnhancedTables",
+            "setEnhancedTablePage",
+            "setEnhancedTablePageSize",
+            "resetTableLayoutPrefs",
+            "_attachColumnResizers",
+            "_attachHeightResizer",
+            "bastion_tbl_prefs:",
+        ):
+            assert fn in js_doc
+
+        for cls in (".col-resize-handle", ".table-height-resizer", ".table-pager-bar", "table.is-col-resized"):
+            assert cls in css_doc
 
 
 

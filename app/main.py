@@ -3211,7 +3211,7 @@ async def review_approval(
 
 @app.get("/api/mcp-sessions")
 def list_mcp_sessions(
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=500, ge=1, le=2000),
     agent_name: Optional[str] = Query(default=None),
     transport: Optional[str] = Query(default=None),
     has_blocked: Optional[bool] = Query(default=None),
@@ -3278,7 +3278,7 @@ def get_mcp_session_replay(session_id: str, _user: Dict[str, Any] = Depends(requ
 
 @app.get("/api/audit-logs")
 def list_audit_logs(
-    limit: int = Query(default=150, ge=1, le=1000),
+    limit: int = Query(default=500, ge=1, le=2000),
     event_category: Optional[str] = Query(default=None),
     decision: Optional[str] = Query(default=None),
     agent_name: Optional[str] = Query(default=None),
