@@ -5,11 +5,20 @@ import base64
 import os
 
 APP_NAME = "AI Ops Bastion"
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 APP_TAG = f"v{APP_VERSION}"
 APP_DESCRIPTION = "AI 时代的运维堡垒机 — 统一纳管设备、数据库、业务系统与 MCP 四大类资产，管理员按 AD 域组织与人员配置资产访问权限（不直接创建令牌），员工登录个人门户工作台自助创建与动态调整 MCP 接入令牌，支持飞书应用机器人一对一动态 MFA"
 
 RELEASE_NOTES = [
+    {
+        "version": "v2.2.4",
+        "date": "2026-12-07",
+        "title": "批量导入资产自动兼容 https/http 与 rdp 协议映射",
+        "highlights": [
+            "批量导入资产自动将 https/http 协议映射为 api（自动补全 scheme、默认端口 443/80、base_url 与 portal_url），直接兼容 BMC/iDRAC/iBMC、vCenter、深信服、360 防火墙/WAF 等 Web/API 管理口批量纳管",
+            "批量导入资产自动将 rdp 协议映射为 winrm（默认端口 3389 自动切换为 WinRM 5985），便于 Windows 服务器一键导入并在开启 WinRM 后无缝接入 AI 运维",
+        ],
+    },
     {
         "version": "v2.2.3",
         "date": "2026-12-07",

@@ -199,7 +199,7 @@ def test_mcp_session_recording_replay_and_audit_export():
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "2.2.3"
+        assert h.json()["version"] == "2.2.4"
         assert h.json()["mlps_20_audit_chain"] is True
 
         login = client.post("/api/auth/login", json={"username": "admin", "password": "TestAdminPass123!"})
@@ -978,7 +978,7 @@ def test_executive_dashboard_analytics_and_multi_theme_ui():
         analytics = client.get("/api/dashboard/analytics", headers=admin_hdr)
         assert analytics.status_code == 200
         data = analytics.json()
-        assert data["version"] == "v2.2.3"
+        assert data["version"] == "v2.2.4"
         assert len(data["hourly_trend"]) == 12
         assert set(data["by_protocol"].keys()) == {"ssh", "winrm", "sql", "api", "telnet"}
         assert set(data["by_risk_level"].keys()) == {"L1", "L2", "L3", "BLOCKED"}
@@ -1556,9 +1556,9 @@ def test_v110_system_settings_menu_ad_feishu_org_tree_sync_and_asset_edit():
         about = client.get("/api/system/about", headers=admin_hdr)
         assert about.status_code == 200
         about_json = about.json()
-        assert about_json["tag"] == "v2.2.3"
-        assert len(about_json["release_notes"]) >= 27
-        assert about_json["release_notes"][0]["version"] == "v2.2.3"
+        assert about_json["tag"] == "v2.2.4"
+        assert len(about_json["release_notes"]) >= 28
+        assert about_json["release_notes"][0]["version"] == "v2.2.4"
 
         # 2. Verify Multi-Level AD Organizational Unit (OU) Hierarchy Sync
         ou_infra = MagicMock()
@@ -3294,7 +3294,7 @@ def test_v160_batch_asset_import_csv_json_file_dry_run_and_conflict_modes():
             "name,category,protocol,host,port,zone,username,password,db_engine,database",
             "batch-ssh-01,linux,ssh,198.51.100.61,22,dmz,ops_batch,BatchSecret01!,,",
             "batch-pg-01,database,sql,198.51.100.62,,db-zone,dba_ro,BatchDb02!,postgresql,analytics",
-            "batch-bad-01,linux,rdp,198.51.100.63,3389,dmz,u,p,,",
+            "batch-bad-01,linux,ftp,198.51.100.63,21,dmz,u,p,,",
         ])
         dry = client.post(
             "/api/assets/import",
@@ -3367,6 +3367,32 @@ def test_v160_batch_asset_import_csv_json_file_dry_run_and_conflict_modes():
         )
         assert f_res.status_code == 200
         assert f_res.json()["created_count"] == 1
+
+        # 5b. Verify v2.2.4 auto-mapping for https / http -> api and rdp(3389) -> winrm(5985)
+        alias_res = client.post(
+            "/api/assets/import",
+            headers=admin_hdr,
+            json={
+                "items": [
+                    {"name": "bmc-alias-01", "protocol": "https", "host": "198.51.100.81"},
+                    {"name": "web-alias-01", "protocol": "http", "host": "198.51.100.82"},
+                    {"name": "win-rdp-alias-01", "protocol": "rdp", "host": "198.51.100.83", "port": 3389},
+                ],
+                "conflict_mode": "skip",
+            },
+        ).json()
+        assert alias_res["created_count"] == 3
+        assert alias_res["failed_count"] == 0
+        all_assets_map = {a["name"]: a for a in client.get("/api/assets", headers=admin_hdr).json()}
+        assert all_assets_map["bmc-alias-01"]["protocol"] == "api"
+        assert all_assets_map["bmc-alias-01"]["port"] == 443
+        assert all_assets_map["bmc-alias-01"]["extra_config"]["scheme"] == "https"
+        assert all_assets_map["web-alias-01"]["protocol"] == "api"
+        assert all_assets_map["web-alias-01"]["port"] == 80
+        assert all_assets_map["web-alias-01"]["extra_config"]["scheme"] == "http"
+        assert all_assets_map["win-rdp-alias-01"]["protocol"] == "winrm"
+        assert all_assets_map["win-rdp-alias-01"]["port"] == 5985
+        assert all_assets_map["win-rdp-alias-01"]["extra_config"]["imported_from_protocol"] == "rdp"
 
         # 6. Verify MLPS 2.0 audit hash chain intact
         chain_check = client.get("/api/audit-logs/verify-chain", headers=admin_hdr).json()

@@ -2213,7 +2213,16 @@ def _execute_batch_asset_import(
         for idx, raw in enumerate(raw_rows, start=1):
             name = str(raw.get("name") or raw.get("资产名称") or "").strip()
             host = str(raw.get("host") or raw.get("主机地址") or raw.get("ip") or "").strip()
-            proto = str(raw.get("protocol") or raw.get("协议") or "ssh").strip().lower()
+            orig_proto = str(raw.get("protocol") or raw.get("协议") or "ssh").strip().lower()
+
+            forced_scheme = ""
+            if orig_proto in ("http", "https"):
+                proto = "api"
+                forced_scheme = orig_proto
+            elif orig_proto == "rdp":
+                proto = "winrm"
+            else:
+                proto = orig_proto
 
             if not name or not host:
                 failed_cnt += 1
@@ -2221,7 +2230,7 @@ def _execute_batch_asset_import(
                 continue
             if proto not in CONNECTORS:
                 failed_cnt += 1
-                errors.append({"row": idx, "name": name, "reason": f"不支持的协议 [{proto}]，仅支持 ssh/winrm/sql/api/telnet"})
+                errors.append({"row": idx, "name": name, "reason": f"不支持的协议 [{orig_proto}]，仅支持 ssh/winrm/sql/api/portal/telnet（自动兼容 http/https/rdp）"})
                 continue
 
             db_engine = str(raw.get("db_engine") or "").strip().lower()
@@ -2229,6 +2238,12 @@ def _execute_batch_asset_import(
             try:
                 if raw_port not in (None, ""):
                     port = int(str(raw_port).strip())
+                    if orig_proto == "rdp" and port == 3389:
+                        port = 5985
+                elif orig_proto == "http":
+                    port = 80
+                elif orig_proto == "https":
+                    port = 443
                 elif proto == "sql" and db_engine in _SQL_ENGINE_DEFAULT_PORTS:
                     port = _SQL_ENGINE_DEFAULT_PORTS[db_engine]
                 else:
@@ -2272,17 +2287,24 @@ def _execute_batch_asset_import(
                 if raw.get("service_name"):
                     extra_cfg["service_name"] = str(raw["service_name"]).strip()
             elif proto == "api":
+                scheme = forced_scheme or ("http" if port in (80, 8080, 8000, 8688) else "https")
+                extra_cfg.setdefault("scheme", scheme)
                 if raw.get("base_url"):
                     extra_cfg["base_url"] = str(raw["base_url"]).strip()
                 elif "base_url" not in extra_cfg:
-                    scheme = "http" if port in (80, 8080, 8000, 8688) else "https"
-                    extra_cfg["base_url"] = f"{scheme}://{host}:{port}"
+                    default_port_match = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+                    extra_cfg["base_url"] = f"{scheme}://{host}" if default_port_match else f"{scheme}://{host}:{port}"
+                extra_cfg.setdefault("portal_url", extra_cfg["base_url"])
+                if orig_proto in ("http", "https"):
+                    extra_cfg["imported_from_protocol"] = orig_proto
                 if raw.get("verify_ssl") not in (None, ""):
                     extra_cfg["verify_ssl"] = _parse_bool_cell(raw.get("verify_ssl"), False)
             elif proto in ("ssh", "telnet") and raw.get("device_vendor"):
                 extra_cfg["device_vendor"] = str(raw["device_vendor"]).strip()
             elif proto == "winrm":
                 extra_cfg.setdefault("use_ssl", port == 5986)
+                if orig_proto == "rdp":
+                    extra_cfg["imported_from_protocol"] = "rdp"
 
             existing = existing_by_name.get(name.lower())
             if existing:
